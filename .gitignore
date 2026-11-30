@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & Local Data
+.env
+data/
+*.db
+*.sqlite3
+
+# Temp audio files
+*.mp3
+*.wav
+temp_audio/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
