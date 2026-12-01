@@ -12,6 +12,8 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools
+from brain import chat_store, db, life_engine
+from brain.live2d import register_live2d
 from brain.process_manager import process_manager
 from brain.webui_store import (
     PROJECT_ROOT,
@@ -528,6 +530,7 @@ async def api_greet_test(payload: GreetTestPayload, request: Request):
 
 def register_webui(app: FastAPI) -> None:
     app.include_router(router)
+    register_live2d(app)
 
     @app.get("/", include_in_schema=False)
     async def webui_root():

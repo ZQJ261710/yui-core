@@ -6,6 +6,8 @@ venv/
 
 # Secrets & Local Data
 .env
+.env.*
+!/.env.example
 data/
 *.db
 *.sqlite3
@@ -17,6 +19,7 @@ temp_audio/
 
 # IDE & OS
 .vscode/
+*.code-workspace
 .idea/
 .DS_Store
 Thumbs.db

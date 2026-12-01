@@ -68,6 +68,22 @@ python probe_pc/windows_probe.py
 python voice_discord/bot.py
 ```
 
+## Live2D 模型与口型测试
+
+在 Windows 上运行 `start.bat`，从控制台侧栏打开 **海边小屋**，或访问 `http://127.0.0.1:8000/live2d-test`。编辑 Yui 的台词并点击「试听」即可测试 Edge TTS 和口型。语音合成需要联网，无需配置 LLM 密钥或 Discord。
+
+右上角的「角色」可切换本机已导入的鲨鱼修女、神宫白子和简。首次打开默认选择鲨鱼修女，之后记住本浏览器上次成功加载的角色。切换时可以继续播放当前台词。鲨鱼修女的模型作者为いちごミルク。[模型下载与使用条款](https://booth.pm/zh-tw/items/4499251)
+
+将原包导入对应角色后刷新页面。在仓库根目录运行（替换示例路径，Windows 使用系统 tar 读取 RAR）：
+
+```powershell
+.\.venv\Scripts\python.exe -m brain.live2d --id same-sister "D:\Models\Same_Sister.zip"
+.\.venv\Scripts\python.exe -m brain.live2d --id kamiyahakuko "D:\Models\神宫白子.zip"
+.\.venv\Scripts\python.exe -m brain.live2d --id jian "D:\Models\简__1_.rar"
+```
+
+首次准备会下载并校验网页运行库。模型保存在 `data/live2d/models/<角色 ID>/` 下，`source/` 保留原包，网页从 `runtime/` 加载。旧版已导入的鲨鱼修女会自动迁入。模型和原包均在 Git 忽略范围内。
+
 ## 隐私说明
 
 本项目涉及本地窗口标题采集，**默认所有原始日志仅存储在本地 SQLite 数据库中**，不会上传至任何第三方统计服务。`.gitignore` 已默认屏蔽数据库文件与环境变量配置。
