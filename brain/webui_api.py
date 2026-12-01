@@ -1,6 +1,6 @@
-import re
-
+import asyncio
 import atexit
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
@@ -11,12 +11,14 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from brain import chat_store, db, life_engine
 from brain.process_manager import process_manager
 from brain.webui_store import (
     PROJECT_ROOT,
     activate_persona,
     delete_persona,
     get_active_persona,
+    get_life_config,
     load_config,
     save_config,
     upsert_persona,
@@ -30,6 +32,7 @@ class PersonaPayload(BaseModel):
     name: str
     description: str = ""
     system_prompt: str
+    life_profile: str = ""
 
 
 class TTSPreviewPayload(BaseModel):
@@ -46,6 +49,7 @@ class ConfigUpdatePayload(BaseModel):
     tts: dict[str, Any] | None = None
     discord: dict[str, Any] | None = None
     probe: dict[str, Any] | None = None
+    life: dict[str, Any] | None = None
     restart_services: bool = False
 
 
@@ -55,6 +59,8 @@ router = APIRouter(prefix="/api", tags=["webui"])
 @router.get("/status")
 async def api_status():
     active = get_active_persona()
+    life_state = life_engine.get_life_state(active["id"])
+    life_events = life_engine.get_recent_life_events(active["id"], limit=5, hours=24)
     return {
         "brain": {"running": True, "label": "Yui 大脑核心"},
         "services": process_manager.status_all(),
@@ -63,7 +69,48 @@ async def api_status():
             "name": active["name"],
             "description": active.get("description", ""),
         },
+        "user_state": db.get_user_state(),
+        "life": {
+            "state": life_state,
+            "events": life_events,
+            "config": get_life_config(),
+        },
     }
+
+
+@router.get("/life")
+async def api_life():
+    active = get_active_persona()
+    return {
+        "persona": {
+            "id": active["id"],
+            "name": active["name"],
+        },
+        "state": life_engine.get_life_state(active["id"]),
+        "events": life_engine.get_recent_life_events(active["id"], limit=8, hours=24),
+        "config": get_life_config(),
+    }
+
+
+@router.post("/life/tick")
+async def api_life_tick():
+    recent_chat = chat_store.get_recent_messages(limit=8)
+    user_state = db.get_user_state()
+    state, events = await asyncio.to_thread(
+        life_engine.ensure_life_up_to_date,
+        True,
+        recent_chat,
+        user_state,
+    )
+    return {"ok": True, "state": state, "events": events}
+
+
+@router.post("/life/reset")
+async def api_life_reset():
+    active = get_active_persona()
+    life_engine.clear_life_state(active["id"])
+    process_manager.add_log("brain", f"[LIFE] 已重置人设「{active['name']}」的今日生活状态")
+    return {"ok": True}
 
 
 @router.post("/services/{name}/{action}")
@@ -109,6 +156,8 @@ async def api_update_config(payload: ConfigUpdatePayload):
         cfg["discord"].update(payload.discord)
     if payload.probe is not None:
         cfg["probe"].update(payload.probe)
+    if payload.life is not None:
+        cfg.setdefault("life", {}).update(payload.life)
 
     save_config(cfg, sync_env=True)
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")
@@ -142,6 +191,7 @@ async def api_save_persona(payload: PersonaPayload):
         description=payload.description,
         system_prompt=payload.system_prompt,
         persona_id=payload.id,
+        life_profile=payload.life_profile,
     )
     process_manager.add_log("brain", f"[PERSONA] 已保存人设：{saved['name']}")
     return {"ok": True, "persona": saved}
@@ -168,12 +218,26 @@ async def api_activate_persona(persona_id: str):
 
 
 def _clean_text_for_tts(text: str) -> str:
+    # 1. 保留 **加粗词** 或 ＊＊加粗词＊＊ 的正文
+    text = re.sub(r"([*＊])\1(.*?)\1\1", r"\2", text)
+    # 2. 剔除单星号包裹的动作（兼容半角 * 和全角 ＊）
+    text = re.sub(r"[*＊][^*＊\n]+?[*＊]", "", text)
+    # 3. 剔除独立的全角/半角括号动作描写
     text = re.sub(r"（[\s\S]*?）", "", text)
     text = re.sub(r"\([\s\S]*?\)", "", text)
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"\*[^*\n]+?\*", "", text)
-    text = re.sub(r"[`#>]", "", text)
-    return re.sub(r"\s+", " ", text).strip()
+    # 4. 兜底清理所有半角/全角星号及残留 Markdown 符号
+    text = re.sub(r"[*＊﹡✱★☆_~`#>]", "", text)
+    # 5. 把破折号、省略号、换行整理成自然停顿
+    text = re.sub(r"[—─]{2,}", "，", text)
+    text = re.sub(r"[…\.]{3,}", "，", text)
+    text = re.sub(r"\r?\n+", "。", text)
+    # 6. 去掉中文之间残留的多余空格和重复标点
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"([。！？!?])[，。]+", r"\1", text)
+    text = re.sub(r"[，,]{2,}", "，", text)
+    text = re.sub(r"[。]{2,}", "。", text)
+    return text.lstrip(" ，。").strip()
 
 
 @router.post("/tts/preview")

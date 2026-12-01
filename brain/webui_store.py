@@ -66,8 +66,13 @@ def _default_config() -> dict[str, Any]:
                     "你是 Yui，一个自然、松弛、有共情力的语音陪伴伙伴。"
                     "你会根据对方刚刚在电脑上的活动自然搭话，像熟人连麦一样简短口语化，不要像客服或汇报机器人。"
                 ),
+                "life_profile": "",
             }
         ],
+        "life": {
+            "enabled": True,
+            "interval_minutes": 60,
+        },
         "llm": {
             "base_url": pick(base_url_name, "https://api.openai.com/v1"),
             "api_key": pick(api_key_name, ""),
@@ -205,11 +210,28 @@ def get_cooldown_minutes(fallback: int = 10) -> int:
         return fallback
 
 
+def get_life_config() -> dict[str, Any]:
+    cfg = load_config()
+    life = cfg.get("life", {})
+    if not isinstance(life, dict):
+        life = {}
+    enabled = bool(life.get("enabled", True))
+    try:
+        interval_minutes = max(10, int(life.get("interval_minutes", 60)))
+    except (TypeError, ValueError):
+        interval_minutes = 60
+    return {
+        "enabled": enabled,
+        "interval_minutes": interval_minutes,
+    }
+
+
 def upsert_persona(
     name: str,
     system_prompt: str,
     description: str = "",
     persona_id: str | None = None,
+    life_profile: str = "",
 ) -> dict[str, Any]:
     cfg = load_config()
     personas: list[dict[str, Any]] = cfg.setdefault("personas", [])
@@ -220,6 +242,7 @@ def upsert_persona(
                 p["name"] = name.strip() or p["name"]
                 p["description"] = description.strip()
                 p["system_prompt"] = system_prompt
+                p["life_profile"] = life_profile.strip()
                 save_config(cfg, sync_env=False)
                 return p
 
@@ -228,6 +251,7 @@ def upsert_persona(
         "name": name.strip() or "未命名人设",
         "description": description.strip(),
         "system_prompt": system_prompt,
+        "life_profile": life_profile.strip(),
     }
     personas.append(new_persona)
     save_config(cfg, sync_env=False)

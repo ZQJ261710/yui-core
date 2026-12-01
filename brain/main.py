@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from typing import Literal, Optional
 
@@ -8,7 +9,7 @@ from pydantic import BaseModel
 
 load_dotenv()
 
-from brain import chat_store, db, llm
+from brain import chat_store, db, life_engine, llm, time_utils
 from brain.process_manager import process_manager
 from brain.webui_api import register_webui
 from brain.webui_store import get_cooldown_minutes
@@ -16,11 +17,38 @@ from brain.webui_store import get_cooldown_minutes
 COOLDOWN_MINUTES = 10
 
 
+async def _life_scheduler_loop() -> None:
+    try:
+        await asyncio.sleep(3)
+        while True:
+            try:
+                recent_chat = chat_store.get_recent_messages(limit=8)
+                user_state = db.get_user_state()
+                await asyncio.to_thread(
+                    life_engine.ensure_life_up_to_date,
+                    False,
+                    recent_chat,
+                    user_state,
+                )
+            except Exception as exc:
+                process_manager.add_log("brain", f"[LIFE WARN] 定时推演异常: {exc}")
+            await asyncio.sleep(600)
+    except asyncio.CancelledError:
+        raise
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
     chat_store.init_chat_db()
-    yield
+    life_engine.init_life_db()
+    life_task = asyncio.create_task(_life_scheduler_loop())
+    try:
+        yield
+    finally:
+        life_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await life_task
 
 
 app = FastAPI(title="Yui-Core Brain", version="0.1.0", lifespan=lifespan)
@@ -98,14 +126,46 @@ def voice_greet(payload: GreetPayload):
         if now - last_greet < timedelta(minutes=cooldown):
             return {"should_speak": False, "reason": "cooldown", "text": ""}
 
-    latest_mem = db.get_latest_short_term_memory(minutes=60)
+    latest_mem = db.get_latest_short_term_memory(minutes=120)
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = [] if summary else db.get_recent_activities(minutes=60)
+    history = chat_store.get_recent_messages(limit=20)
+    last_msg = history[-1] if history else None
+    now_loc = time_utils.now_local()
 
-    greeting = llm.generate_greeting(summary, recent_logs, payload.channel_name)
+    life_state, life_events = life_engine.ensure_life_up_to_date(
+        force=False,
+        recent_chat=history[-8:],
+        user_state=state,
+    )
+    time_context = time_utils.build_time_awareness_block(
+        now_loc, state, last_msg, latest_mem
+    )
+    life_context = life_engine.format_life_context_block(
+        life_state, life_events, now_loc
+    )
+
+    greeting = llm.generate_greeting(
+        summary=summary,
+        recent_logs=recent_logs,
+        channel_name=payload.channel_name,
+        history=history,
+        time_context=time_context,
+        life_context=life_context,
+    )
     db.update_last_greeted(ts)
 
-    return {"should_speak": True, "reason": "ok", "text": greeting}
+    if greeting:
+        chat_store.add_message(
+            "assistant",
+            greeting,
+            source="voice_greet",
+            meta={"channel_name": payload.channel_name},
+        )
+        process_manager.add_log("brain", f"[GREET:{payload.channel_name}] {greeting}")
+        return {"should_speak": True, "reason": "ok", "text": greeting}
+
+    return {"should_speak": False, "reason": "empty", "text": ""}
 
 
 @app.post("/chat")
@@ -114,10 +174,25 @@ def chat_endpoint(payload: ChatPayload):
     if not user_text:
         raise HTTPException(status_code=400, detail="消息不能为空")
 
-    latest_mem = db.get_latest_short_term_memory(minutes=60)
+    state = db.get_user_state()
+    latest_mem = db.get_latest_short_term_memory(minutes=120)
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = db.get_recent_activities(minutes=30)
     history = chat_store.get_recent_messages(limit=20)
+    last_msg = history[-1] if history else None
+    now_loc = time_utils.now_local()
+
+    life_state, life_events = life_engine.ensure_life_up_to_date(
+        force=False,
+        recent_chat=history[-8:],
+        user_state=state,
+    )
+    time_context = time_utils.build_time_awareness_block(
+        now_loc, state, last_msg, latest_mem
+    )
+    life_context = life_engine.format_life_context_block(
+        life_state, life_events, now_loc
+    )
 
     try:
         reply = llm.generate_chat_reply(
@@ -126,6 +201,8 @@ def chat_endpoint(payload: ChatPayload):
             summary=summary,
             recent_logs=recent_logs,
             source=payload.source,
+            time_context=time_context,
+            life_context=life_context,
         )
     except Exception as exc:
         process_manager.add_log("brain", f"[CHAT ERROR] {exc}")
@@ -139,7 +216,12 @@ def chat_endpoint(payload: ChatPayload):
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
 
-    return {"ok": True, "reply": reply, "user_message": user_msg, "assistant_message": bot_msg}
+    return {
+        "ok": True,
+        "reply": reply,
+        "user_message": user_msg,
+        "assistant_message": bot_msg,
+    }
 
 
 @app.get("/chat/history")

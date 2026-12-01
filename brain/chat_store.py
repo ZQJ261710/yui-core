@@ -1,7 +1,8 @@
+import json
 import sqlite3
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -11,9 +12,22 @@ CHAT_DB_PATH = DATA_DIR / "chat_history.db"
 
 
 def _connect() -> sqlite3.Connection:
+    CHAT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(CHAT_DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _parse_meta(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
 
 
 def init_chat_db() -> None:
@@ -25,20 +39,36 @@ def init_chat_db() -> None:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 source TEXT NOT NULL DEFAULT 'webui',
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                meta TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()
+        }
+        if "meta" not in cols:
+            conn.execute(
+                "ALTER TABLE chat_messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''"
+            )
         conn.commit()
 
 
-def add_message(role: str, content: str, source: str = "webui") -> dict[str, Any]:
+def add_message(
+    role: str,
+    content: str,
+    source: str = "webui",
+    meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     init_chat_db()
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    meta_json = json.dumps(meta_dict, ensure_ascii=False) if meta_dict else ""
     with _connect() as conn:
         cur = conn.execute(
-            "INSERT INTO chat_messages (role, content, source, created_at) VALUES (?, ?, ?, ?)",
-            (role, content, source, now),
+            "INSERT INTO chat_messages (role, content, source, created_at, meta) VALUES (?, ?, ?, ?, ?)",
+            (role, content, source, now, meta_json),
         )
         conn.commit()
         msg_id = cur.lastrowid
@@ -48,7 +78,14 @@ def add_message(role: str, content: str, source: str = "webui") -> dict[str, Any
         "content": content,
         "source": source,
         "created_at": now,
+        "meta": meta_dict,
     }
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["meta"] = _parse_meta(data.get("meta"))
+    return data
 
 
 def get_recent_messages(limit: int = 30) -> list[dict[str, Any]]:
@@ -56,14 +93,28 @@ def get_recent_messages(limit: int = 30) -> list[dict[str, Any]]:
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT id, role, content, source, created_at
+            SELECT id, role, content, source, created_at, meta
             FROM chat_messages
             ORDER BY id DESC
             LIMIT ?
             """,
             (limit,),
         ).fetchall()
-    return [dict(r) for r in reversed(rows)]
+    return [_row_to_dict(r) for r in reversed(rows)]
+
+
+def get_last_message() -> Optional[dict[str, Any]]:
+    init_chat_db()
+    with _connect() as conn:
+        row = conn.execute(
+            """
+            SELECT id, role, content, source, created_at, meta
+            FROM chat_messages
+            ORDER BY id DESC
+            LIMIT 1
+            """
+        ).fetchone()
+    return _row_to_dict(row) if row else None
 
 
 def clear_messages() -> None:

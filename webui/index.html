@@ -207,6 +207,36 @@
     }
     .persona-item-desc { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
 
+    /* Life state & Chat time enhancements */
+    .life-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+    .life-activity { font-size: 15px; font-weight: 600; color: var(--text); }
+    .life-mood-pill {
+      font-size: 11px; padding: 2px 9px; border-radius: 999px;
+      background: rgba(108,123,255,.18); color: #c7d2fe; border: 1px solid rgba(108,123,255,.35);
+    }
+    .life-meta { font-size: 12px; color: var(--muted); margin-left: auto; }
+    .life-thought { font-size: 13px; color: #cbd5e1; margin-bottom: 10px; line-height: 1.5; }
+    .life-events {
+      border-top: 1px dashed var(--border); padding-top: 10px; margin-top: 6px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .life-event-item { font-size: 12px; color: var(--muted); line-height: 1.45; }
+    .life-event-time { color: #818cf8; margin-right: 6px; font-family: Consolas, monospace; }
+    .chat-life-banner {
+      padding: 8px 16px; background: rgba(16,23,43,.85); border-bottom: 1px solid var(--border);
+      font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    }
+    .chat-life-banner strong { color: #c7d2fe; font-weight: 600; }
+    .chat-time-divider {
+      align-self: center; font-size: 11px; color: var(--muted);
+      background: rgba(255,255,255,.04); border: 1px solid rgba(38,50,82,.7);
+      padding: 3px 10px; border-radius: 999px; margin: 4px 0;
+    }
+    .msg-row.voice-greet .msg-bubble {
+      border-color: rgba(168,85,247,.45);
+      background: rgba(168,85,247,.10);
+    }
+
     /* Toast */
     .toast {
       position: fixed; right: 24px; bottom: 24px; z-index: 99;
@@ -279,6 +309,23 @@
         </div>
       </div>
 
+      <div class="card" id="lifeStateCard">
+        <h3>
+          <span>她的此刻生活</span>
+          <div class="btn-row">
+            <button id="lifeTickBtn" class="btn sm primary" onclick="tickLife()">✨ 推进此刻生活</button>
+            <button class="btn sm danger" onclick="resetLife()">重置今日状态</button>
+          </div>
+        </h3>
+        <div class="life-head">
+          <span id="lifeActivityText" class="life-activity">尚未生成生活状态，点击右侧按钮或开始对话后自动推演</span>
+          <span id="lifeMoodBadge" class="life-mood-pill" style="display:none;"></span>
+          <span id="lifeUpdatedAt" class="life-meta"></span>
+        </div>
+        <div id="lifeThoughtText" class="life-thought" style="display:none;"></div>
+        <div id="lifeEventsList" class="life-events" style="display:none;"></div>
+      </div>
+
       <div class="card" id="greetTestCard" style="display:none;">
         <h3>模拟问候结果 <button class="btn sm" onclick="playGreetAudio()">🔊 网页试听这句话</button></h3>
         <div id="greetTestText" style="font-size:15px; line-height:1.6;"></div>
@@ -306,8 +353,8 @@
     <section id="tab-chat" class="page">
       <div class="page-head">
         <div>
-          <h2>在线聊天（与 Discord 记忆互通）</h2>
-          <p>自动附带你的 PC 近期活动记录；在 Discord 私信或 @机器人 也会同步显示在这里</p>
+          <h2>在线聊天（全端记忆互通）</h2>
+          <p>WebUI、Discord 文字与语音问候共享同一条时间线，自动感知 PC 状态、时间流逝与她的此刻生活</p>
         </div>
         <div class="btn-row">
           <label class="checkbox-row" style="margin:0;">
@@ -320,6 +367,7 @@
       </div>
 
       <div class="chat-shell">
+        <div id="chatLifeBanner" class="chat-life-banner" style="display:none;"></div>
         <div id="chatMessages" class="chat-messages">
           <div class="chat-empty">还没有对话记录，发句话打个招呼吧。</div>
         </div>
@@ -372,6 +420,10 @@
           <div class="field">
             <label>System Prompt 全文</label>
             <textarea id="pPrompt" placeholder="把你写好的完整 System Prompt 粘贴到这里..."></textarea>
+          </div>
+          <div class="field">
+            <label>日常作息与生活习惯（可选，留空则自动根据 System Prompt 推演）</label>
+            <textarea id="pLifeProfile" style="min-height: 96px;" placeholder="例如：习惯晚睡，下午喜欢窝在窗边喝冰美式看小说，下雨天容易犯困..."></textarea>
           </div>
         </div>
       </div>
@@ -494,6 +546,18 @@
           启动主程序时自动拉起 Windows 感知探针
         </label>
       </div>
+
+      <div class="card">
+        <h3>自主生活与时间流逝引擎</h3>
+        <div class="field">
+          <label>生活状态自然推进间隔（分钟，最小 10，默认 60）</label>
+          <input id="lifeIntervalMinutes" type="number" min="10" value="60" />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="lifeEnabled" />
+          开启 AI 自主生活状态推演（后台与对话时随时间自动推进）
+        </label>
+      </div>
     </section>
   </main>
 
@@ -569,7 +633,91 @@
             txt.textContent = s.last_exit_code !== null ? `已停止 (code=${s.last_exit_code})` : "未运行";
           }
         }
+        renderLifeState(data.life);
       } catch (e) {}
+    }
+
+    function renderLifeState(lifeData) {
+      const actEl = document.getElementById("lifeActivityText");
+      const moodEl = document.getElementById("lifeMoodBadge");
+      const updEl = document.getElementById("lifeUpdatedAt");
+      const thoughtEl = document.getElementById("lifeThoughtText");
+      const eventsEl = document.getElementById("lifeEventsList");
+      const bannerEl = document.getElementById("chatLifeBanner");
+
+      const st = lifeData?.state;
+      const events = lifeData?.events || [];
+
+      if (!st) {
+        actEl.textContent = "尚未生成生活状态，点击右侧按钮或开始对话后自动推演";
+        moodEl.style.display = "none";
+        updEl.textContent = "";
+        thoughtEl.style.display = "none";
+        eventsEl.style.display = "none";
+        eventsEl.innerHTML = "";
+        bannerEl.style.display = "none";
+        return;
+      }
+
+      actEl.textContent = st.activity || "";
+      if (st.mood) {
+        moodEl.textContent = `心情：${st.mood}`;
+        moodEl.style.display = "inline-block";
+      } else {
+        moodEl.style.display = "none";
+      }
+      const shortUpd = (st.updated_at || "").slice(5, 16);
+      updEl.textContent = shortUpd ? `${st.day_period || ""} · 更新于 ${shortUpd}` : "";
+
+      if (st.thought) {
+        thoughtEl.textContent = `💭 “${st.thought}”`;
+        thoughtEl.style.display = "block";
+      } else {
+        thoughtEl.style.display = "none";
+      }
+
+      if (events.length) {
+        eventsEl.innerHTML = events.slice().reverse().map(ev => {
+          const t = (ev.created_at || "").slice(11, 16);
+          return `<div class="life-event-item"><span class="life-event-time">[${escapeHtml(t)} ${escapeHtml(ev.day_period || "")}]</span>${escapeHtml(ev.diary_note || ev.activity)}</div>`;
+        }).join("");
+        eventsEl.style.display = "flex";
+      } else {
+        eventsEl.style.display = "none";
+        eventsEl.innerHTML = "";
+      }
+
+      bannerEl.innerHTML = `<span>此刻状态：<strong>${escapeHtml(st.activity)}</strong></span>${st.mood ? `<span class="life-mood-pill">${escapeHtml(st.mood)}</span>` : ""}${st.thought ? `<span style="margin-left:auto;color:#94a3b8;">💭 ${escapeHtml(st.thought)}</span>` : ""}`;
+      bannerEl.style.display = "flex";
+    }
+
+    async function tickLife() {
+      const btn = document.getElementById("lifeTickBtn");
+      btn.disabled = true;
+      btn.textContent = "推演中...";
+      try {
+        const res = await api("/api/life/tick", { method: "POST" });
+        renderLifeState({ state: res.state, events: res.events });
+        await refreshLogs();
+        toast("已推进她的此刻生活状态");
+      } catch (e) {
+        toast("推进失败：" + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✨ 推进此刻生活";
+      }
+    }
+
+    async function resetLife() {
+      if (!confirm("确定清空当前人设的今日生活状态与轨迹吗？")) return;
+      try {
+        await api("/api/life/reset", { method: "POST" });
+        await refreshStatus();
+        await refreshLogs();
+        toast("已重置生活状态");
+      } catch (e) {
+        toast("重置失败：" + e.message);
+      }
     }
 
     async function svcAction(name, action) {
@@ -606,28 +754,73 @@
     }
 
     /* Chat */
+    function parseChatDate(str) {
+      if (!str) return null;
+      const d = new Date(str.replace(" ", "T"));
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+
+    function formatGapLabel(ms) {
+      const sec = Math.max(0, Math.floor(ms / 1000));
+      if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`;
+      if (sec < 86400) {
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        return m > 0 ? `${h} 小时 ${m} 分钟` : `${h} 小时`;
+      }
+      const d = Math.floor(sec / 86400);
+      const h = Math.floor((sec % 86400) / 3600);
+      return h > 0 ? `${d} 天 ${h} 小时` : `${d} 天`;
+    }
+
     function renderChatMessages(scrollToBottom = true) {
       const box = document.getElementById("chatMessages");
       if (!state.chatMessages.length) {
-        box.innerHTML = `<div class="chat-empty">还没有对话记录，发句话打个招呼吧。<br>在 Discord 私信或 @机器人 的聊天也会同步在这里。</div>`;
+        box.innerHTML = `<div class="chat-empty">还没有对话记录，发句话打个招呼吧。<br>在 Discord 私信、@机器人或语音连线问候的记忆都会同步在这里。</div>`;
         return;
       }
-      box.innerHTML = state.chatMessages.map((m, idx) => {
+      let prevDate = null;
+      const chunks = [];
+      state.chatMessages.forEach((m, idx) => {
         const isUser = m.role === "user";
-        const srcLabel = m.source === "discord" ? "Discord" : "WebUI";
-        const timeStr = (m.created_at || "").slice(11, 16);
-        return `
-          <div class="msg-row ${isUser ? "user" : "assistant"}">
+        const curDate = parseChatDate(m.created_at);
+        if (curDate && prevDate) {
+          const diffMs = curDate - prevDate;
+          const sameDay = curDate.toDateString() === prevDate.toDateString();
+          if (diffMs >= 30 * 60 * 1000 || !sameDay) {
+            const label = !sameDay
+              ? `${m.created_at.slice(5, 16)}（相隔 ${formatGapLabel(diffMs)}）`
+              : `相隔 ${formatGapLabel(diffMs)}`;
+            chunks.push(`<div class="chat-time-divider">${escapeHtml(label)}</div>`);
+          }
+        } else if (curDate && !prevDate && idx === 0) {
+          chunks.push(`<div class="chat-time-divider">${escapeHtml(m.created_at.slice(5, 16))}</div>`);
+        }
+        if (curDate) prevDate = curDate;
+
+        let srcLabel = "WebUI";
+        let rowExtraClass = "";
+        if (m.source === "discord") {
+          srcLabel = "Discord";
+        } else if (m.source === "voice_greet") {
+          const ch = m.meta?.channel_name;
+          srcLabel = ch ? `🎙️ 语音问候（${ch}）` : "🎙️ 语音问候";
+          rowExtraClass = "voice-greet";
+        }
+        const timeStr = (m.created_at || "").slice(5, 16);
+        chunks.push(`
+          <div class="msg-row ${isUser ? "user" : "assistant"} ${rowExtraClass}">
             <div class="msg-meta">
               <span>${isUser ? "你" : escapeHtml(document.getElementById("sidebarPersonaName").textContent || "AI")}</span>
-              <span>· ${srcLabel}</span>
+              <span>· ${escapeHtml(srcLabel)}</span>
               ${timeStr ? `<span>· ${escapeHtml(timeStr)}</span>` : ""}
             </div>
             <div class="msg-bubble">${escapeHtml(m.content)}</div>
             ${!isUser ? `<div class="msg-actions"><button class="msg-play-btn" onclick="playChatMsg(${idx})">🔊 朗读</button></div>` : ""}
           </div>
-        `;
-      }).join("");
+        `);
+      });
+      box.innerHTML = chunks.join("");
       if (scrollToBottom) box.scrollTop = box.scrollHeight;
     }
 
@@ -733,6 +926,9 @@
       document.getElementById("probeCooldown").value = cfg.probe?.cooldown_minutes ?? 10;
       document.getElementById("probeAutoStart").checked = cfg.probe?.auto_start !== false;
 
+      document.getElementById("lifeIntervalMinutes").value = cfg.life?.interval_minutes ?? 60;
+      document.getElementById("lifeEnabled").checked = cfg.life?.enabled !== false;
+
       renderPersonas();
     }
 
@@ -758,6 +954,7 @@
         document.getElementById("pName").value = current.name || "";
         document.getElementById("pDesc").value = current.description || "";
         document.getElementById("pPrompt").value = current.system_prompt || "";
+        document.getElementById("pLifeProfile").value = current.life_profile || "";
       }
     }
 
@@ -772,6 +969,7 @@
       document.getElementById("pName").value = "";
       document.getElementById("pDesc").value = "";
       document.getElementById("pPrompt").value = "";
+      document.getElementById("pLifeProfile").value = "";
       document.getElementById("pName").focus();
     }
 
@@ -794,6 +992,7 @@
       const name = document.getElementById("pName").value.trim();
       const description = document.getElementById("pDesc").value.trim();
       const system_prompt = document.getElementById("pPrompt").value;
+      const life_profile = document.getElementById("pLifeProfile").value.trim();
       if (!name || !system_prompt.trim()) {
         toast("请填写人设名称和 System Prompt");
         return;
@@ -806,6 +1005,7 @@
             name,
             description,
             system_prompt,
+            life_profile,
           }),
         });
         state.selectedPersonaId = res.persona.id;
@@ -884,6 +1084,10 @@
               cooldown_minutes: Number(document.getElementById("probeCooldown").value) || 0,
               auto_start: document.getElementById("probeAutoStart").checked,
             },
+            life: {
+              enabled: document.getElementById("lifeEnabled").checked,
+              interval_minutes: Math.max(10, Number(document.getElementById("lifeIntervalMinutes").value) || 60),
+            },
             restart_services: restart,
           }),
         });
@@ -936,6 +1140,8 @@
         document.getElementById("greetTestText").textContent = state.lastGreetText;
         document.getElementById("greetTestCard").style.display = "block";
         document.getElementById("greetAudioPlayer").style.display = "none";
+        await loadChatHistory();
+        await refreshStatus();
       } catch (e) {
         toast(e.message);
       }

@@ -61,18 +61,22 @@ def enable_windows_hi_res_timer() -> None:
 
 
 def clean_text_for_tts(text: str) -> str:
-    # 剔除全角/半角括号内的动作与心理描写
+    # 1. 保留 **加粗词** 或 ＊＊加粗词＊＊ 的正文
+    text = re.sub(r"([*＊])\1(.*?)\1\1", r"\2", text)
+    # 2. 剔除星号包裹的括号动作（兼容跨行及全角/半角）
+    text = re.sub(r"[*＊]\s*[（(][\s\S]*?[）)]\s*[*＊]", "", text)
+    # 3. 剔除单星号包裹的动作（兼容半角 * 和全角 ＊）
+    text = re.sub(r"[*＊][^*＊\n]+?[*＊]", "", text)
+    # 4. 剔除独立的全角/半角括号动作描写
     text = re.sub(r"（[\s\S]*?）", "", text)
     text = re.sub(r"\([\s\S]*?\)", "", text)
-    # 保留 **加粗词** 的正文，剔除单星号 *动作*
-    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
-    text = re.sub(r"\*[^*\n]+?\*", "", text)
-    text = re.sub(r"[`#>]", "", text)
-    # 把破折号、省略号、换行整理成自然停顿，避免朗读卡顿断句
+    # 5. 兜底清理所有半角/全角星号及残留 Markdown 符号
+    text = re.sub(r"[*＊﹡✱★☆✦✧_~`#>]", "", text)
+    # 6. 把破折号、省略号、换行整理成自然停顿
     text = re.sub(r"[—─]{2,}", "，", text)
     text = re.sub(r"[…\.]{3,}", "，", text)
     text = re.sub(r"\r?\n+", "。", text)
-    # 去掉中文之间残留的多余空格
+    # 7. 去掉中文之间残留的多余空格和重复标点
     text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
     text = re.sub(r"\s+", " ", text)
     text = re.sub(r"([。！？!?])[，。]+", r"\1", text)
@@ -209,6 +213,7 @@ async def fetch_chat_reply(message_text: str, channel_name: str = "") -> str:
 
 async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
     spoken_text = clean_text_for_tts(text)
+    print(f"[TTS CLEAN] {spoken_text!r}")
     if not spoken_text:
         print("[TTS] 过滤动作描写后无可朗读台词，跳过播放")
         return
