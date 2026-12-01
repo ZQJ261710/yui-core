@@ -21,7 +21,7 @@ Use four spaces in Python, `snake_case` for modules and functions, and `PascalCa
 
 ## Testing
 
-There is no checked-in test suite or coverage threshold. With the server running, use `Invoke-RestMethod http://127.0.0.1:8000/health` and confirm `ok` is true. Exercise the changed flow as well. For chat persistence, send a message through the console, reload it, and verify that the exchange reappears.
+Run `.\.venv\Scripts\python.exe -m unittest discover -s tests` for the Live2D import and asset-serving tests. With the server running, use `Invoke-RestMethod http://127.0.0.1:8000/health` and confirm `ok` is true. Exercise the changed flow as well. For chat persistence, send a message through the console, reload it, and verify that the exchange reappears.
 
 ## Commits and Pull Requests
 

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yui 的海边小屋 · Yui Core</title>
+  <link rel="stylesheet" href="/live2d/ui/test.css">
+  <script type="module" src="/live2d/ui/test.js"></script>
+</head>
+<body>
+  <main class="cottage">
+    <div id="viewport"><canvas id="avatar" aria-label="Live2D 角色"></canvas></div>
+    <header>
+      <a class="back" href="/"><span aria-hidden="true">←</span> 返回控制台</a>
+      <h1>海边小屋</h1>
+      <label class="picker">角色 <select id="character" disabled></select></label>
+    </header>
+    <div class="portrait" id="portrait">
+      <div id="diagnostics">
+        <p id="model-status" role="status">正在加载 Yui…</p>
+        <div id="import-help" hidden>
+          <p>从模型作者页面下载 <code>Same_Sister.zip</code>，放入 <code>data/live2d/</code>。在项目根目录运行以下命令，然后刷新页面。</p>
+          <code>.\.venv\Scripts\python.exe -m brain.live2d</code>
+        </div>
+      </div>
+    </div>
+    <section class="dialogue" aria-labelledby="name">
+      <form id="speech-form">
+        <div class="byline"><h2 id="name" lang="en">Yui</h2><label for="phrase">朗读台词</label></div>
+        <textarea id="phrase" rows="2" required spellcheck="false">你好呀，我是 Yui。听，窗外的海风停了一下。</textarea>
+        <button id="speak" type="submit"><span aria-hidden="true">▶</span> <span id="action">试听</span></button>
+      </form>
+      <p id="audio-status" role="status"></p>
+      <audio id="player" aria-label="试听播放控制" controls preload="none" hidden></audio>
+    </section>
+    <footer id="credit"></footer>
+  </main>
+</body>
+</html>

@@ -1,0 +1,86 @@
+:root {
+  color-scheme: light;
+  font: 16px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #233e39;
+  background: #e4d7bf;
+  --ink: #244b43;
+}
+* { box-sizing: border-box; }
+body, h1, h2, p { margin: 0; }
+[hidden] { display: none !important; }
+a { color: inherit; text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: .25em; }
+.cottage {
+  isolation: isolate;
+  position: relative;
+  min-height: 100svh;
+  padding: clamp(16px, 3vw, 40px) clamp(18px, 4vw, 68px) 18px;
+  background-color: #e5d7bd;
+}
+.cottage::before {
+  content: ""; position: fixed; inset: 0; z-index: -2;
+  background: #e5d7bd url("/live2d/ui/seaside.webp") center / cover no-repeat;
+}
+#viewport {
+  position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
+  mask-image: linear-gradient(to bottom, black var(--fade-start, 100%), transparent calc(var(--fade-start, 100%) + 95px));
+}
+canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+header, footer { display: flex; align-items: center; justify-content: space-between; }
+header h1, .back, footer a, footer span, .picker {
+  background: #fffcf0ec; border: 1px solid #faf5e3; border-radius: 999px;
+  box-shadow: 0 2px 12px #49402a12;
+}
+.back, footer a { font-size: .82rem; padding: 6px 13px; }
+.back span { margin-right: .25em; }
+h1 { font-size: .95rem; font-weight: 600; letter-spacing: .12em; padding: 5px 15px; }
+.portrait {
+  height: clamp(300px, calc(100svh - 285px), 790px);
+  display: grid; align-items: center; justify-items: end;
+}
+#diagnostics {
+  width: min(390px, 100%); background: #fffaf0f5; color: #334641;
+  padding: 14px 18px; border-radius: 10px; font-size: .92rem;
+  overflow-wrap: anywhere;
+}
+#diagnostics.ready { position: absolute; width: 1px; height: 1px; overflow: hidden; padding: 0; clip-path: inset(50%); }
+#import-help p { margin: .6em 0; }
+.dialogue {
+  width: min(100%, 840px); margin: 0 auto; padding: 16px clamp(18px, 3vw, 38px) 18px;
+  background: #fffaf0f7; border: 1px solid #fffdf2; border-radius: 14px;
+  box-shadow: 0 8px 36px #46311c33;
+}
+form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 20px; align-items: center; }
+.byline { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 13px; }
+h2 { font: italic 600 2.3rem/1.05 Georgia, "Times New Roman", serif; color: #294d48; }
+label { font-size: .76rem; color: #5d6860; letter-spacing: .06em; }
+textarea {
+  display: block; width: 100%; min-width: 0; resize: none; border: 0;
+  border-bottom: 1px solid #baaa8d; border-radius: 0; color: #253e39; background: transparent;
+  padding: 6px 0; font: 500 1.06rem/1.55 "Microsoft YaHei", sans-serif;
+}
+button {
+  background: var(--ink); color: #fffdf1; cursor: pointer; border: 0;
+  border-radius: 999px; padding: 11px 22px; line-height: 1.4;
+  font-family: inherit; font-size: .95rem; font-weight: 600;
+}
+button:hover { background: #346259; }
+button span:first-child { font-size: .7em; margin-right: 4px; }
+#audio-status { font-size: .86rem; overflow-wrap: anywhere; }
+#audio-status:not(:empty), audio:not([hidden]) { margin-top: 8px; }
+audio { display: block; width: 100%; height: 36px; }
+footer { justify-content: flex-end; margin-top: 14px; }
+footer a, footer span { font-size: .74rem; padding: 6px 13px; }
+.picker { display: flex; align-items: center; gap: .3em; padding: 5px 10px; }
+.picker select { font: inherit; color: var(--ink); background: transparent; border: 0; cursor: pointer; }
+:focus-visible { outline: 3px solid #44776a; outline-offset: 3px; }
+@media (max-width: 640px) {
+  .cottage { padding: 14px 14px 16px; }
+  .cottage::before { background-position: 32% center; }
+  .portrait { height: clamp(280px, calc(100svh - 280px), 550px); }
+  .dialogue { padding: 15px 16px; }
+  form { gap: 7px 10px; }
+  button { padding: 10px 16px; }
+  textarea { font-size: 1rem; }
+  footer { margin-top: 10px; }
+}
