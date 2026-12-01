@@ -3,12 +3,15 @@ from datetime import timedelta
 from typing import Literal, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 load_dotenv()
 
-from brain import db, llm
+from brain import chat_store, db, llm
+from brain.process_manager import process_manager
+from brain.webui_api import register_webui
+from brain.webui_store import get_cooldown_minutes
 
 COOLDOWN_MINUTES = 10
 
@@ -16,10 +19,12 @@ COOLDOWN_MINUTES = 10
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
+    chat_store.init_chat_db()
     yield
 
 
 app = FastAPI(title="Yui-Core Brain", version="0.1.0", lifespan=lifespan)
+register_webui(app)
 
 
 @app.middleware("http")
@@ -46,6 +51,12 @@ class GreetPayload(BaseModel):
     channel_name: str = "private-room"
     timestamp: Optional[str] = None
     force: bool = False
+
+
+class ChatPayload(BaseModel):
+    message: str
+    source: str = "webui"
+    channel_name: str = ""
 
 
 @app.get("/health")
@@ -81,9 +92,10 @@ def voice_greet(payload: GreetPayload):
     ts = payload.timestamp or db.to_iso_utc(now)
     state = db.get_user_state()
 
-    if not payload.force and state.get("last_greeted_at"):
+    cooldown = get_cooldown_minutes(COOLDOWN_MINUTES)
+    if not payload.force and cooldown > 0 and state.get("last_greeted_at"):
         last_greet = db.parse_iso_utc(state["last_greeted_at"])
-        if now - last_greet < timedelta(minutes=COOLDOWN_MINUTES):
+        if now - last_greet < timedelta(minutes=cooldown):
             return {"should_speak": False, "reason": "cooldown", "text": ""}
 
     latest_mem = db.get_latest_short_term_memory(minutes=60)
@@ -94,3 +106,49 @@ def voice_greet(payload: GreetPayload):
     db.update_last_greeted(ts)
 
     return {"should_speak": True, "reason": "ok", "text": greeting}
+
+
+@app.post("/chat")
+def chat_endpoint(payload: ChatPayload):
+    user_text = payload.message.strip()
+    if not user_text:
+        raise HTTPException(status_code=400, detail="消息不能为空")
+
+    latest_mem = db.get_latest_short_term_memory(minutes=60)
+    summary = latest_mem["content"] if latest_mem else None
+    recent_logs = db.get_recent_activities(minutes=30)
+    history = chat_store.get_recent_messages(limit=20)
+
+    try:
+        reply = llm.generate_chat_reply(
+            user_message=user_text,
+            history=history,
+            summary=summary,
+            recent_logs=recent_logs,
+            source=payload.source,
+        )
+    except Exception as exc:
+        process_manager.add_log("brain", f"[CHAT ERROR] {exc}")
+        raise HTTPException(status_code=500, detail=f"生成回复失败: {exc}")
+
+    if not reply:
+        reply = "（刚才走神了一下，你再说一遍？）"
+
+    user_msg = chat_store.add_message("user", user_text, source=payload.source)
+    bot_msg = chat_store.add_message("assistant", reply, source=payload.source)
+    process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
+    process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
+
+    return {"ok": True, "reply": reply, "user_message": user_msg, "assistant_message": bot_msg}
+
+
+@app.get("/chat/history")
+def chat_history(limit: int = 50):
+    return {"messages": chat_store.get_recent_messages(limit=min(max(1, limit), 200))}
+
+
+@app.post("/chat/clear")
+def chat_clear():
+    chat_store.clear_messages()
+    process_manager.add_log("brain", "[CHAT] 已清空对话记忆")
+    return {"ok": True}

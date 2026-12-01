@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Yui Core · 控制台</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --sidebar: #11182c;
+      --card: #161f36;
+      --card-hover: #1c2744;
+      --border: #263252;
+      --text: #e6ecff;
+      --muted: #8b99bd;
+      --accent: #6c7bff;
+      --accent-hover: #5867f5;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      min-height: 100vh;
+    }
+    /* Sidebar */
+    .sidebar {
+      width: 232px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 10px 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .brand-logo {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, #6c7bff, #a855f7);
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 16px; color: #fff;
+    }
+    .brand h1 { font-size: 16px; font-weight: 700; }
+    .brand span { font-size: 11px; color: var(--muted); display: block; }
+    .nav-btn {
+      display: flex; align-items: center; gap: 10px;
+      width: 100%; padding: 11px 12px;
+      background: transparent; border: none; border-radius: 10px;
+      color: var(--muted); font-size: 14px; cursor: pointer;
+      text-align: left; transition: all .15s;
+    }
+    .nav-btn:hover { background: var(--card); color: var(--text); }
+    .nav-btn.active { background: rgba(108,123,255,.16); color: #fff; font-weight: 600; }
+    .sidebar-foot {
+      margin-top: auto; padding: 12px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; font-size: 12px; color: var(--muted);
+    }
+    .sidebar-foot strong { color: var(--text); display: block; margin-top: 4px; font-size: 13px; }
+
+    /* Main */
+    .main { flex: 1; padding: 26px 32px; max-width: 1220px; overflow-y: auto; }
+    .page { display: none; animation: fade .15s ease; }
+    .page.active { display: block; }
+    @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+    .page-head { margin-bottom: 22px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .page-head h2 { font-size: 22px; font-weight: 700; }
+    .page-head p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+
+    /* Cards & Grid */
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    .card h3 { font-size: 15px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; }
+
+    /* Status */
+    .status-row { display: flex; align-items: center; gap: 8px; margin: 10px 0 14px; font-size: 13px; color: var(--muted); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,.7); }
+    .dot.off { background: var(--red); }
+
+    /* Buttons */
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    button.btn {
+      padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: #1f2a47; color: var(--text); font-size: 13px; cursor: pointer;
+      transition: .15s;
+    }
+    button.btn:hover { background: #2a385d; }
+    button.btn:disabled { opacity: .55; cursor: not-allowed; }
+    button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.btn.primary:hover { background: var(--accent-hover); }
+    button.btn.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #fca5a5; }
+    button.btn.danger:hover { background: rgba(239,68,68,.28); }
+    button.btn.sm { padding: 5px 10px; font-size: 12px; }
+
+    /* Forms */
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    .field input, .field select, .field textarea {
+      width: 100%; background: #0e1528; border: 1px solid var(--border);
+      color: var(--text); border-radius: 8px; padding: 10px 12px;
+      font-size: 14px; font-family: inherit; outline: none;
+    }
+    .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--accent); }
+    .field textarea { min-height: 280px; resize: vertical; line-height: 1.6; font-family: Consolas, "Microsoft YaHei", monospace; }
+    .input-group { display: flex; gap: 8px; }
+    .input-group input { flex: 1; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); margin-bottom: 10px; cursor: pointer; }
+    .checkbox-row input { width: auto; }
+
+    /* Logs */
+    .log-box {
+      background: #080c17; border: 1px solid var(--border); border-radius: 10px;
+      height: 360px; overflow-y: auto; padding: 12px 14px;
+      font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; line-height: 1.55;
+    }
+    .log-line { margin-bottom: 3px; word-break: break-all; }
+    .log-time { color: #64748b; margin-right: 8px; }
+    .log-tag { padding: 1px 6px; border-radius: 4px; font-size: 11px; margin-right: 8px; font-weight: 600; }
+    .tag-brain { background: rgba(108,123,255,.22); color: #a5b4fc; }
+    .tag-probe { background: rgba(34,197,94,.2); color: #86efac; }
+    .tag-discord { background: rgba(168,85,247,.22); color: #d8b4fe; }
+
+    /* Chat */
+    .chat-shell {
+      display: flex; flex-direction: column;
+      height: calc(100vh - 155px); min-height: 460px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); overflow: hidden;
+    }
+    .chat-messages {
+      flex: 1; overflow-y: auto; padding: 18px 20px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .chat-empty {
+      margin: auto; text-align: center; color: var(--muted); font-size: 14px; line-height: 1.8;
+    }
+    .msg-row { display: flex; flex-direction: column; max-width: 78%; }
+    .msg-row.user { align-self: flex-end; align-items: flex-end; }
+    .msg-row.assistant { align-self: flex-start; align-items: flex-start; }
+    .msg-meta {
+      font-size: 11px; color: var(--muted); margin-bottom: 4px;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .msg-bubble {
+      padding: 11px 14px; border-radius: 12px;
+      font-size: 14px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+    }
+    .msg-row.user .msg-bubble {
+      background: var(--accent); color: #fff; border-bottom-right-radius: 4px;
+    }
+    .msg-row.assistant .msg-bubble {
+      background: #10172b; border: 1px solid var(--border); color: var(--text);
+      border-bottom-left-radius: 4px;
+    }
+    .msg-actions { margin-top: 5px; display: flex; gap: 6px; }
+    .msg-play-btn {
+      background: transparent; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
+    }
+    .msg-play-btn:hover { color: var(--text); border-color: var(--accent); }
+    .chat-composer {
+      border-top: 1px solid var(--border); background: #10172b;
+      padding: 12px 16px; display: flex; gap: 10px; align-items: flex-end;
+    }
+    .chat-composer textarea {
+      flex: 1; background: #0b1020; border: 1px solid var(--border);
+      color: var(--text); border-radius: 10px; padding: 10px 12px;
+      font-size: 14px; font-family: inherit; resize: none; outline: none;
+      min-height: 44px; max-height: 140px; line-height: 1.5;
+    }
+    .chat-composer textarea:focus { border-color: var(--accent); }
+
+    /* Persona layout */
+    .persona-layout { display: grid; grid-template-columns: 270px 1fr; gap: 18px; align-items: start; }
+    .persona-item {
+      padding: 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: #10172b; margin-bottom: 10px; cursor: pointer; transition: .15s;
+    }
+    .persona-item:hover { border-color: #3d4f7c; }
+    .persona-item.selected { border-color: var(--accent); background: rgba(108,123,255,.12); }
+    .persona-item-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .persona-item-name { font-weight: 600; font-size: 14px; }
+    .badge {
+      font-size: 11px; padding: 2px 7px; border-radius: 999px;
+      background: rgba(34,197,94,.2); color: #86efac;
+    }
+    .persona-item-desc { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
+
+    /* Toast */
+    .toast {
+      position: fixed; right: 24px; bottom: 24px; z-index: 99;
+      background: #1e293b; border: 1px solid var(--accent); color: #fff;
+      padding: 11px 16px; border-radius: 10px; font-size: 13px;
+      box-shadow: 0 10px 30px rgba(0,0,0,.45); display: none;
+    }
+    @media (max-width: 900px) {
+      .grid-3, .grid-2, .persona-layout { grid-template-columns: 1fr; }
+      .sidebar { width: 190px; }
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">Y</div>
+      <div>
+        <h1>Yui Core</h1>
+        <span>Voice Companion UI</span>
+      </div>
+    </div>
+    <button class="nav-btn active" onclick="switchTab('dashboard', this)">📊 控制台与日志</button>
+    <button class="nav-btn" onclick="switchTab('chat', this)">💬 在线聊天</button>
+    <button class="nav-btn" onclick="switchTab('persona', this)">🎭 人格工坊</button>
+    <button class="nav-btn" onclick="switchTab('model', this)">🧠 模型与语音</button>
+    <button class="nav-btn" onclick="switchTab('platform', this)">🔌 平台与感知</button>
+    <div class="sidebar-foot">
+      当前激活人设
+      <strong id="sidebarPersonaName">加载中...</strong>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 1. Dashboard -->
+    <section id="tab-dashboard" class="page active">
+      <div class="page-head">
+        <div>
+          <h2>控制台与实时日志</h2>
+          <p>三端统一托管，无需手动开多个命令行窗口</p>
+        </div>
+        <button class="btn primary" onclick="refreshStatus()">刷新状态</button>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <h3>Yui 大脑核心</h3>
+          <div class="status-row"><span class="dot on"></span><span>运行中 · 127.0.0.1:8000</span></div>
+          <div class="btn-row">
+            <button class="btn sm" onclick="testGreet()">测试问候台词</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Windows 感知探针</h3>
+          <div class="status-row"><span id="dot-probe" class="dot off"></span><span id="txt-probe">检测中...</span></div>
+          <div class="btn-row">
+            <button class="btn sm primary" onclick="svcAction('probe','start')">启动</button>
+            <button class="btn sm" onclick="svcAction('probe','restart')">重启</button>
+            <button class="btn sm danger" onclick="svcAction('probe','stop')">停止</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Discord 语音端</h3>
+          <div class="status-row"><span id="dot-discord" class="dot off"></span><span id="txt-discord">检测中...</span></div>
+          <div class="btn-row">
+            <button class="btn sm primary" onclick="svcAction('discord','start')">启动</button>
+            <button class="btn sm" onclick="svcAction('discord','restart')">重启</button>
+            <button class="btn sm danger" onclick="svcAction('discord','stop')">停止</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="greetTestCard" style="display:none;">
+        <h3>模拟问候结果 <button class="btn sm" onclick="playGreetAudio()">🔊 网页试听这句话</button></h3>
+        <div id="greetTestText" style="font-size:15px; line-height:1.6;"></div>
+        <audio id="greetAudioPlayer" controls style="width:100%; margin-top:10px; display:none;"></audio>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>实时运行日志</span>
+          <div class="btn-row">
+            <select id="logFilter" onchange="refreshLogs()" style="background:#0e1528;color:#e6ecff;border:1px solid #263252;border-radius:6px;padding:4px 8px;font-size:12px;">
+              <option value="all">全部服务</option>
+              <option value="discord">仅 Discord</option>
+              <option value="probe">仅探针</option>
+              <option value="brain">仅大脑</option>
+            </select>
+            <button class="btn sm" onclick="clearLogs()">清空日志</button>
+          </div>
+        </h3>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </section>
+
+    <!-- 2. Online Chat -->
+    <section id="tab-chat" class="page">
+      <div class="page-head">
+        <div>
+          <h2>在线聊天（与 Discord 记忆互通）</h2>
+          <p>自动附带你的 PC 近期活动记录；在 Discord 私信或 @机器人 也会同步显示在这里</p>
+        </div>
+        <div class="btn-row">
+          <label class="checkbox-row" style="margin:0;">
+            <input type="checkbox" id="chatAutoTTS" />
+            自动朗读回复
+          </label>
+          <button class="btn sm" onclick="loadChatHistory()">刷新记录</button>
+          <button class="btn sm danger" onclick="clearChatHistory()">清空记忆</button>
+        </div>
+      </div>
+
+      <div class="chat-shell">
+        <div id="chatMessages" class="chat-messages">
+          <div class="chat-empty">还没有对话记录，发句话打个招呼吧。</div>
+        </div>
+        <audio id="chatAudioPlayer" style="display:none;"></audio>
+        <div class="chat-composer">
+          <textarea id="chatInput" rows="1" placeholder="说点什么...（Enter 发送，Shift+Enter 换行）" onkeydown="handleChatKey(event)"></textarea>
+          <button id="chatSendBtn" class="btn primary" onclick="sendChat()">发送</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Persona Studio -->
+    <section id="tab-persona" class="page">
+      <div class="page-head">
+        <div>
+          <h2>人格工坊（System Prompt）</h2>
+          <p>支持保存多套完整 System Prompt，一键切换，保存后立即对新对话生效</p>
+        </div>
+        <div class="btn-row">
+          <input type="file" id="promptFileInput" accept=".txt,.md" style="display:none;" onchange="importPromptFile(event)" />
+          <button class="btn" onclick="document.getElementById('promptFileInput').click()">📂 导入 .txt / .md</button>
+          <button class="btn primary" onclick="createNewPersona()">+ 新建人设</button>
+        </div>
+      </div>
+
+      <div class="persona-layout">
+        <div class="card" style="padding:14px;">
+          <h3>人设列表</h3>
+          <div id="personaList"></div>
+        </div>
+        <div class="card">
+          <h3>
+            <span id="editorTitle">编辑人设</span>
+            <div class="btn-row">
+              <button class="btn sm" onclick="activateSelectedPersona()">设为当前激活</button>
+              <button class="btn sm danger" onclick="deleteSelectedPersona()">删除</button>
+              <button class="btn sm primary" onclick="saveSelectedPersona()">保存人设</button>
+            </div>
+          </h3>
+          <div class="grid-2">
+            <div class="field">
+              <label>人设名称</label>
+              <input id="pName" placeholder="例如：Yui · 傲娇版" />
+            </div>
+            <div class="field">
+              <label>简短备注（可选）</label>
+              <input id="pDesc" placeholder="方便区分不同人设版本" />
+            </div>
+          </div>
+          <div class="field">
+            <label>System Prompt 全文</label>
+            <textarea id="pPrompt" placeholder="把你写好的完整 System Prompt 粘贴到这里..."></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Model & Voice -->
+    <section id="tab-model" class="page">
+      <div class="page-head">
+        <div>
+          <h2>模型与语音合成</h2>
+          <p>配置 OpenAI 兼容大语言模型接口，并挑选与在线试听 edge-tts 音色</p>
+        </div>
+        <button class="btn primary" onclick="saveModelAndTTS(true)">保存并热重载语音端</button>
+      </div>
+
+      <div class="card">
+        <h3>大语言模型（OpenAI 兼容接口）</h3>
+        <div class="field">
+          <label>API Base URL</label>
+          <input id="llmBaseUrl" placeholder="https://api.openai.com/v1" />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>API Key</label>
+            <div class="input-group">
+              <input id="llmApiKey" type="password" placeholder="sk-..." />
+              <button class="btn" onclick="toggleSecret('llmApiKey')">显示</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>模型名称（Model）</label>
+            <input id="llmModel" placeholder="例如：deepseek-chat / gpt-4o-mini" />
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>语音音色（edge-tts）</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label>常用中文 / 日文音色</label>
+            <select id="ttsVoiceSelect" onchange="document.getElementById('ttsVoice').value = this.value">
+              <option value="zh-CN-XiaoyiNeural">晓伊 zh-CN-XiaoyiNeural（活泼自然女声）</option>
+              <option value="zh-CN-XiaoxiaoNeural">晓晓 zh-CN-XiaoxiaoNeural（温柔通用女声）</option>
+              <option value="zh-TW-HsiaoChenNeural">晓臻 zh-TW-HsiaoChenNeural（软萌台湾女声）</option>
+              <option value="zh-CN-liaoning-XiaobeiNeural">晓北 zh-CN-liaoning-XiaobeiNeural（东北幽默女声）</option>
+              <option value="zh-CN-YunxiNeural">云希 zh-CN-YunxiNeural（清朗少年男声）</option>
+              <option value="ja-JP-NanamiNeural">七海 ja-JP-NanamiNeural（日语女声）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>实际生效音色 ID（支持手填任意 edge-tts 音色）</label>
+            <input id="ttsVoice" placeholder="zh-CN-XiaoyiNeural" />
+          </div>
+        </div>
+        <div class="field">
+          <label>在线试听文本</label>
+          <div class="input-group">
+            <input id="ttsPreviewText" value="刚写完代码抬头吧？先喝口水活动下脖子，别急着又钻回去。" />
+            <button class="btn primary" onclick="previewTTS()">🔊 网页试听</button>
+          </div>
+        </div>
+        <audio id="ttsAudioPlayer" controls style="width:100%; display:none;"></audio>
+      </div>
+    </section>
+
+    <!-- 5. Platform & Probe -->
+    <section id="tab-platform" class="page">
+      <div class="page-head">
+        <div>
+          <h2>平台接入与 PC 感知</h2>
+          <p>配置 Discord Bot 与离座检测参数，保存后自动同步 .env</p>
+        </div>
+        <button class="btn primary" onclick="savePlatformAndProbe(true)">保存并重启服务</button>
+      </div>
+
+      <div class="card">
+        <h3>Discord 机器人配置</h3>
+        <div class="field">
+          <label>Discord Bot Token</label>
+          <div class="input-group">
+            <input id="dcToken" type="password" placeholder="粘贴 Discord Developer Portal 的 Bot Token" />
+            <button class="btn" onclick="toggleSecret('dcToken')">显示</button>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>你的 Discord 用户 ID（TARGET_USER_ID）</label>
+            <input id="dcUserId" placeholder="18位数字用户ID" />
+          </div>
+          <div class="field">
+            <label>大脑服务地址（BRAIN_BASE_URL）</label>
+            <input id="dcBrainUrl" placeholder="http://127.0.0.1:8000" />
+          </div>
+        </div>
+        <div class="field">
+          <label>免 @ 专属聊天频道 ID（可填多个，用逗号分隔；留空则仅私信或 @ 触发）</label>
+          <input id="dcChatChannelIds" placeholder="在目标文字频道发 !channelid 获取，例如：1577072877977600144" />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="dcAutoStart" />
+          启动主程序时自动拉起 Discord 语音端
+        </label>
+      </div>
+
+      <div class="card">
+        <h3>Windows 活动感知与触发频率</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label>离座判定秒数（--idle-sec）</label>
+            <input id="probeIdleSec" type="number" min="5" value="15" />
+          </div>
+          <div class="field">
+            <label>主动问候冷却时间（分钟，设为 0 方便调试）</label>
+            <input id="probeCooldown" type="number" min="0" value="10" />
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="probeAutoStart" />
+          启动主程序时自动拉起 Windows 感知探针
+        </label>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let state = {
+      config: null,
+      personas: [],
+      activePersonaId: null,
+      selectedPersonaId: null,
+      lastGreetText: "",
+      audioUrl: null,
+      chatMessages: [],
+      sendingChat: false,
+    };
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      document.getElementById("tab-" + id).classList.add("active");
+      btn.classList.add("active");
+      if (id === "chat") loadChatHistory();
+    }
+
+    function toggleSecret(id) {
+      const input = document.getElementById(id);
+      input.type = input.type === "password" ? "text" : "password";
+    }
+
+    async function api(url, opts = {}) {
+      const resp = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts,
+      });
+      if (!resp.ok) {
+        let errText = "请求失败";
+        try { const d = await resp.json(); errText = d.detail || errText; } catch {}
+        throw new Error(errText);
+      }
+      return resp.json();
+    }
+
+    async function refreshStatus() {
+      try {
+        const data = await api("/api/status");
+        document.getElementById("sidebarPersonaName").textContent = data.active_persona?.name || "-";
+        for (const key of ["probe", "discord"]) {
+          const s = data.services[key];
+          const dot = document.getElementById("dot-" + key);
+          const txt = document.getElementById("txt-" + key);
+          if (s.running) {
+            dot.className = "dot on";
+            txt.textContent = `运行中 · PID ${s.pid} · 已运行 ${s.uptime_sec}s`;
+          } else {
+            dot.className = "dot off";
+            txt.textContent = s.last_exit_code !== null ? `已停止 (code=${s.last_exit_code})` : "未运行";
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function svcAction(name, action) {
+      try {
+        await api(`/api/services/${name}/${action}`, { method: "POST" });
+        toast(`已执行：${name} -> ${action}`);
+        await refreshStatus();
+        await refreshLogs();
+      } catch (e) {
+        toast("操作失败：" + e.message);
+      }
+    }
+
+    async function refreshLogs() {
+      try {
+        const filter = document.getElementById("logFilter").value;
+        const data = await api(`/api/logs?service=${filter}&limit=200`);
+        const box = document.getElementById("logBox");
+        const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+        box.innerHTML = data.logs.map(l => `
+          <div class="log-line">
+            <span class="log-time">${escapeHtml(l.time)}</span>
+            <span class="log-tag tag-${escapeHtml(l.service)}">${escapeHtml(l.service.toUpperCase())}</span>
+            <span>${escapeHtml(l.text)}</span>
+          </div>
+        `).join("") || `<div style="color:#64748b">暂无日志输出...</div>`;
+        if (atBottom) box.scrollTop = box.scrollHeight;
+      } catch (e) {}
+    }
+
+    async function clearLogs() {
+      await api("/api/logs/clear", { method: "POST" });
+      refreshLogs();
+    }
+
+    /* Chat */
+    function renderChatMessages(scrollToBottom = true) {
+      const box = document.getElementById("chatMessages");
+      if (!state.chatMessages.length) {
+        box.innerHTML = `<div class="chat-empty">还没有对话记录，发句话打个招呼吧。<br>在 Discord 私信或 @机器人 的聊天也会同步在这里。</div>`;
+        return;
+      }
+      box.innerHTML = state.chatMessages.map((m, idx) => {
+        const isUser = m.role === "user";
+        const srcLabel = m.source === "discord" ? "Discord" : "WebUI";
+        const timeStr = (m.created_at || "").slice(11, 16);
+        return `
+          <div class="msg-row ${isUser ? "user" : "assistant"}">
+            <div class="msg-meta">
+              <span>${isUser ? "你" : escapeHtml(document.getElementById("sidebarPersonaName").textContent || "AI")}</span>
+              <span>· ${srcLabel}</span>
+              ${timeStr ? `<span>· ${escapeHtml(timeStr)}</span>` : ""}
+            </div>
+            <div class="msg-bubble">${escapeHtml(m.content)}</div>
+            ${!isUser ? `<div class="msg-actions"><button class="msg-play-btn" onclick="playChatMsg(${idx})">🔊 朗读</button></div>` : ""}
+          </div>
+        `;
+      }).join("");
+      if (scrollToBottom) box.scrollTop = box.scrollHeight;
+    }
+
+    async function loadChatHistory() {
+      try {
+        const data = await api("/chat/history?limit=60");
+        state.chatMessages = data.messages || [];
+        renderChatMessages(true);
+      } catch (e) {}
+    }
+
+    async function clearChatHistory() {
+      if (!confirm("确定清空所有多轮聊天记忆吗？（不会影响人设与 PC 活动日志）")) return;
+      try {
+        await api("/chat/clear", { method: "POST" });
+        state.chatMessages = [];
+        renderChatMessages(true);
+        toast("已清空对话记忆");
+      } catch (e) {
+        toast("清空失败：" + e.message);
+      }
+    }
+
+    function handleChatKey(evt) {
+      if (evt.key === "Enter" && !evt.shiftKey) {
+        evt.preventDefault();
+        sendChat();
+      }
+    }
+
+    async function sendChat() {
+      if (state.sendingChat) return;
+      const input = document.getElementById("chatInput");
+      const btn = document.getElementById("chatSendBtn");
+      const text = input.value.trim();
+      if (!text) return;
+
+      state.sendingChat = true;
+      btn.disabled = true;
+      btn.textContent = "思考中...";
+      input.value = "";
+
+      state.chatMessages.push({ role: "user", content: text, source: "webui", created_at: "" });
+      renderChatMessages(true);
+
+      try {
+        const data = await api("/chat", {
+          method: "POST",
+          body: JSON.stringify({ message: text, source: "webui" }),
+        });
+        await loadChatHistory();
+        if (document.getElementById("chatAutoTTS").checked && data.reply) {
+          playAudioFromTTS(data.reply, "chatAudioPlayer", false).catch(() => {});
+        }
+      } catch (e) {
+        state.chatMessages.pop();
+        renderChatMessages(true);
+        input.value = text;
+        toast("发送失败：" + e.message);
+      } finally {
+        state.sendingChat = false;
+        btn.disabled = false;
+        btn.textContent = "发送";
+        input.focus();
+      }
+    }
+
+    async function playChatMsg(idx) {
+      const msg = state.chatMessages[idx];
+      if (!msg || !msg.content) return;
+      toast("正在生成语音...");
+      try {
+        await playAudioFromTTS(msg.content, "chatAudioPlayer", false);
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    /* Config & Persona */
+    async function loadAllConfig() {
+      const cfg = await api("/api/config");
+      state.config = cfg;
+      state.personas = cfg.personas || [];
+      state.activePersonaId = cfg.active_persona_id;
+      if (!state.selectedPersonaId) state.selectedPersonaId = cfg.active_persona_id;
+
+      document.getElementById("llmBaseUrl").value = cfg.llm?.base_url || "";
+      document.getElementById("llmApiKey").value = cfg.llm?.api_key || "";
+      document.getElementById("llmModel").value = cfg.llm?.model || "";
+
+      const voice = cfg.tts?.voice || "zh-CN-XiaoyiNeural";
+      document.getElementById("ttsVoice").value = voice;
+      const sel = document.getElementById("ttsVoiceSelect");
+      if ([...sel.options].some(o => o.value === voice)) sel.value = voice;
+
+      document.getElementById("dcToken").value = cfg.discord?.bot_token || "";
+      document.getElementById("dcUserId").value = cfg.discord?.target_user_id || "";
+      document.getElementById("dcBrainUrl").value = cfg.discord?.brain_base_url || "http://127.0.0.1:8000";
+      document.getElementById("dcChatChannelIds").value = cfg.discord?.chat_channel_ids || "";
+      document.getElementById("dcAutoStart").checked = cfg.discord?.auto_start !== false;
+
+      document.getElementById("probeIdleSec").value = cfg.probe?.idle_sec ?? 15;
+      document.getElementById("probeCooldown").value = cfg.probe?.cooldown_minutes ?? 10;
+      document.getElementById("probeAutoStart").checked = cfg.probe?.auto_start !== false;
+
+      renderPersonas();
+    }
+
+    function renderPersonas() {
+      const list = document.getElementById("personaList");
+      list.innerHTML = state.personas.map(p => {
+        const isSelected = p.id === state.selectedPersonaId;
+        const isActive = p.id === state.activePersonaId;
+        return `
+          <div class="persona-item ${isSelected ? "selected" : ""}" onclick="selectPersona('${escapeHtml(p.id)}')">
+            <div class="persona-item-head">
+              <span class="persona-item-name">${escapeHtml(p.name)}</span>
+              ${isActive ? '<span class="badge">使用中</span>' : ""}
+            </div>
+            <div class="persona-item-desc">${escapeHtml(p.description || "无备注")}</div>
+          </div>
+        `;
+      }).join("");
+
+      const current = state.personas.find(p => p.id === state.selectedPersonaId);
+      if (current) {
+        document.getElementById("editorTitle").textContent = "编辑人设：" + current.name;
+        document.getElementById("pName").value = current.name || "";
+        document.getElementById("pDesc").value = current.description || "";
+        document.getElementById("pPrompt").value = current.system_prompt || "";
+      }
+    }
+
+    function selectPersona(id) {
+      state.selectedPersonaId = id;
+      renderPersonas();
+    }
+
+    function createNewPersona() {
+      state.selectedPersonaId = null;
+      document.getElementById("editorTitle").textContent = "新建人设";
+      document.getElementById("pName").value = "";
+      document.getElementById("pDesc").value = "";
+      document.getElementById("pPrompt").value = "";
+      document.getElementById("pName").focus();
+    }
+
+    function importPromptFile(evt) {
+      const file = evt.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        document.getElementById("pPrompt").value = reader.result || "";
+        if (!document.getElementById("pName").value.trim()) {
+          document.getElementById("pName").value = file.name.replace(/\.(txt|md)$/i, "");
+        }
+        toast("已导入文件内容，记得点击「保存人设」");
+      };
+      reader.readAsText(file, "utf-8");
+      evt.target.value = "";
+    }
+
+    async function saveSelectedPersona() {
+      const name = document.getElementById("pName").value.trim();
+      const description = document.getElementById("pDesc").value.trim();
+      const system_prompt = document.getElementById("pPrompt").value;
+      if (!name || !system_prompt.trim()) {
+        toast("请填写人设名称和 System Prompt");
+        return;
+      }
+      try {
+        const res = await api("/api/personas", {
+          method: "POST",
+          body: JSON.stringify({
+            id: state.selectedPersonaId,
+            name,
+            description,
+            system_prompt,
+          }),
+        });
+        state.selectedPersonaId = res.persona.id;
+        await loadAllConfig();
+        await refreshStatus();
+        toast("人设已保存");
+      } catch (e) {
+        toast("保存失败：" + e.message);
+      }
+    }
+
+    async function activateSelectedPersona() {
+      if (!state.selectedPersonaId) {
+        toast("请先保存当前新建人设");
+        return;
+      }
+      try {
+        await api(`/api/personas/${state.selectedPersonaId}/activate`, { method: "POST" });
+        await loadAllConfig();
+        await refreshStatus();
+        toast("已切换为当前激活人设");
+      } catch (e) {
+        toast("切换失败：" + e.message);
+      }
+    }
+
+    async function deleteSelectedPersona() {
+      if (!state.selectedPersonaId) return;
+      if (!confirm("确定删除这套人设吗？")) return;
+      try {
+        const res = await api(`/api/personas/${state.selectedPersonaId}`, { method: "DELETE" });
+        state.selectedPersonaId = res.active_persona_id;
+        await loadAllConfig();
+        await refreshStatus();
+        toast("已删除人设");
+      } catch (e) {
+        toast("删除失败：" + e.message);
+      }
+    }
+
+    async function saveModelAndTTS(restart) {
+      try {
+        await api("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            llm: {
+              base_url: document.getElementById("llmBaseUrl").value.trim(),
+              api_key: document.getElementById("llmApiKey").value.trim(),
+              model: document.getElementById("llmModel").value.trim(),
+            },
+            tts: { voice: document.getElementById("ttsVoice").value.trim() },
+            restart_services: restart,
+          }),
+        });
+        toast("模型与语音配置已保存");
+        await refreshStatus();
+      } catch (e) {
+        toast("保存失败：" + e.message);
+      }
+    }
+
+    async function savePlatformAndProbe(restart) {
+      try {
+        await api("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            discord: {
+              bot_token: document.getElementById("dcToken").value.trim(),
+              target_user_id: document.getElementById("dcUserId").value.trim(),
+              brain_base_url: document.getElementById("dcBrainUrl").value.trim(),
+              chat_channel_ids: document.getElementById("dcChatChannelIds").value.trim(),
+              auto_start: document.getElementById("dcAutoStart").checked,
+            },
+            probe: {
+              idle_sec: Number(document.getElementById("probeIdleSec").value) || 15,
+              cooldown_minutes: Number(document.getElementById("probeCooldown").value) || 0,
+              auto_start: document.getElementById("probeAutoStart").checked,
+            },
+            restart_services: restart,
+          }),
+        });
+        toast("平台与感知配置已保存");
+        await refreshStatus();
+      } catch (e) {
+        toast("保存失败：" + e.message);
+      }
+    }
+
+    async function playAudioFromTTS(text, playerId, showControls = true) {
+      const voice = document.getElementById("ttsVoice").value.trim() || "zh-CN-XiaoyiNeural";
+      const resp = await fetch("/api/tts/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice }),
+      });
+      if (!resp.ok) {
+        const d = await resp.json().catch(() => ({}));
+        throw new Error(d.detail || "TTS 失败");
+      }
+      const blob = await resp.blob();
+      if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
+      state.audioUrl = URL.createObjectURL(blob);
+      const player = document.getElementById(playerId);
+      player.src = state.audioUrl;
+      if (showControls) player.style.display = "block";
+      player.play();
+    }
+
+    async function previewTTS() {
+      const text = document.getElementById("ttsPreviewText").value.trim();
+      if (!text) return toast("请输入试听文本");
+      toast("正在生成试听语音...");
+      try {
+        await playAudioFromTTS(text, "ttsAudioPlayer", true);
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function testGreet() {
+      toast("正在请求大脑生成问候...");
+      try {
+        const data = await api("/api/greet/test", {
+          method: "POST",
+          body: JSON.stringify({ channel_name: "大厅" }),
+        });
+        state.lastGreetText = data.text || "(空文本)";
+        document.getElementById("greetTestText").textContent = state.lastGreetText;
+        document.getElementById("greetTestCard").style.display = "block";
+        document.getElementById("greetAudioPlayer").style.display = "none";
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    async function playGreetAudio() {
+      if (!state.lastGreetText) return;
+      try {
+        await playAudioFromTTS(state.lastGreetText, "greetAudioPlayer", true);
+      } catch (e) {
+        toast(e.message);
+      }
+    }
+
+    (async function init() {
+      await loadAllConfig();
+      await refreshStatus();
+      await refreshLogs();
+      await loadChatHistory();
+      setInterval(refreshStatus, 3000);
+      setInterval(refreshLogs, 2000);
+    })();
+  </script>
+</body>
+</html>

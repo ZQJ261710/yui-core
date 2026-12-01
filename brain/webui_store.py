@@ -1,0 +1,256 @@
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+CONFIG_PATH = DATA_DIR / "webui_config.json"
+ENV_PATH = PROJECT_ROOT / ".env"
+
+LLM_KEY_CANDIDATES = {
+    "api_key": ("LLM_API_KEY", "OPENAI_API_KEY", "API_KEY"),
+    "base_url": ("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL"),
+    "model": ("LLM_MODEL", "OPENAI_MODEL", "MODEL"),
+}
+
+
+def _read_env_file() -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not ENV_PATH.exists():
+        return result
+    for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        result[key] = val
+    return result
+
+
+def _detect_env_key(env_map: dict[str, str], candidates: tuple[str, ...]) -> str:
+    for name in candidates:
+        if name in env_map:
+            return name
+    for name in candidates:
+        if name in os.environ:
+            return name
+    return candidates[0]
+
+
+def _default_config() -> dict[str, Any]:
+    env_map = _read_env_file()
+
+    api_key_name = _detect_env_key(env_map, LLM_KEY_CANDIDATES["api_key"])
+    base_url_name = _detect_env_key(env_map, LLM_KEY_CANDIDATES["base_url"])
+    model_name = _detect_env_key(env_map, LLM_KEY_CANDIDATES["model"])
+
+    def pick(key: str, default: str = "") -> str:
+        return env_map.get(key, os.getenv(key, default)).strip()
+
+    default_persona_id = "default_yui"
+    return {
+        "active_persona_id": default_persona_id,
+        "personas": [
+            {
+                "id": default_persona_id,
+                "name": "Yui（默认）",
+                "description": "默认语音陪伴人设，可在右侧直接替换成你写好的 System Prompt",
+                "system_prompt": (
+                    "你是 Yui，一个自然、松弛、有共情力的语音陪伴伙伴。"
+                    "你会根据对方刚刚在电脑上的活动自然搭话，像熟人连麦一样简短口语化，不要像客服或汇报机器人。"
+                ),
+            }
+        ],
+        "llm": {
+            "base_url": pick(base_url_name, "https://api.openai.com/v1"),
+            "api_key": pick(api_key_name, ""),
+            "model": pick(model_name, "gpt-4o-mini"),
+            "env_keys": {
+                "base_url": base_url_name,
+                "api_key": api_key_name,
+                "model": model_name,
+            },
+        },
+        "tts": {
+            "voice": pick("TTS_VOICE", "zh-CN-XiaoyiNeural"),
+        },
+        "discord": {
+            "bot_token": pick("DISCORD_BOT_TOKEN", ""),
+            "target_user_id": pick("TARGET_USER_ID", ""),
+            "brain_base_url": pick("BRAIN_BASE_URL", "http://127.0.0.1:8000"),
+            "chat_channel_ids": pick("DISCORD_CHAT_CHANNEL_IDS", ""),
+            "auto_start": True,
+        },
+        "probe": {
+            "idle_sec": 15,
+            "cooldown_minutes": 10,
+            "auto_start": True,
+        },
+    }
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _format_env_value(value: str) -> str:
+    clean = str(value).replace("\r", "").replace("\n", "")
+    if re.search(r'[\s#"\']', clean):
+        escaped = clean.replace('"', '\\"')
+        return f'"{escaped}"'
+    return clean
+
+
+def _sync_to_env_file(cfg: dict[str, Any]) -> None:
+    env_keys = cfg.get("llm", {}).get("env_keys", {})
+    updates = {
+        env_keys.get("base_url", "LLM_BASE_URL"): cfg["llm"].get("base_url", ""),
+        env_keys.get("api_key", "LLM_API_KEY"): cfg["llm"].get("api_key", ""),
+        env_keys.get("model", "LLM_MODEL"): cfg["llm"].get("model", ""),
+        "TTS_VOICE": cfg["tts"].get("voice", "zh-CN-XiaoyiNeural"),
+        "DISCORD_BOT_TOKEN": cfg["discord"].get("bot_token", ""),
+        "TARGET_USER_ID": str(cfg["discord"].get("target_user_id", "")),
+        "BRAIN_BASE_URL": cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000"),
+        "DISCORD_CHAT_CHANNEL_IDS": str(cfg["discord"].get("chat_channel_ids", "")),
+    }
+
+    for k, v in updates.items():
+        os.environ[k] = str(v)
+
+    lines = (
+        ENV_PATH.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if ENV_PATH.exists()
+        else []
+    )
+    remaining = dict(updates)
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            new_lines.append(line)
+            continue
+        key = stripped.split("=", 1)[0].strip()
+        if key in remaining:
+            new_lines.append(f"{key}={_format_env_value(remaining.pop(key))}")
+        else:
+            new_lines.append(line)
+
+    for key, val in remaining.items():
+        if val != "":
+            new_lines.append(f"{key}={_format_env_value(val)}")
+
+    ENV_PATH.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def load_config() -> dict[str, Any]:
+    defaults = _default_config()
+    if not CONFIG_PATH.exists():
+        save_config(defaults, sync_env=False)
+        return defaults
+    try:
+        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cfg = _deep_merge(defaults, saved)
+        if not cfg.get("personas"):
+            cfg["personas"] = defaults["personas"]
+            cfg["active_persona_id"] = defaults["active_persona_id"]
+        return cfg
+    except Exception:
+        return defaults
+
+
+def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
+    CONFIG_PATH.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if sync_env:
+        _sync_to_env_file(cfg)
+    return cfg
+
+
+def get_active_persona() -> dict[str, Any]:
+    cfg = load_config()
+    active_id = cfg.get("active_persona_id")
+    for p in cfg.get("personas", []):
+        if p.get("id") == active_id:
+            return p
+    return cfg["personas"][0]
+
+
+def get_active_system_prompt(fallback: str = "") -> str:
+    persona = get_active_persona()
+    prompt = str(persona.get("system_prompt", "")).strip()
+    return prompt or fallback
+
+
+def get_cooldown_minutes(fallback: int = 10) -> int:
+    cfg = load_config()
+    try:
+        return max(0, int(cfg.get("probe", {}).get("cooldown_minutes", fallback)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def upsert_persona(
+    name: str,
+    system_prompt: str,
+    description: str = "",
+    persona_id: str | None = None,
+) -> dict[str, Any]:
+    cfg = load_config()
+    personas: list[dict[str, Any]] = cfg.setdefault("personas", [])
+
+    if persona_id:
+        for p in personas:
+            if p["id"] == persona_id:
+                p["name"] = name.strip() or p["name"]
+                p["description"] = description.strip()
+                p["system_prompt"] = system_prompt
+                save_config(cfg, sync_env=False)
+                return p
+
+    new_persona = {
+        "id": f"persona_{uuid.uuid4().hex[:8]}",
+        "name": name.strip() or "未命名人设",
+        "description": description.strip(),
+        "system_prompt": system_prompt,
+    }
+    personas.append(new_persona)
+    save_config(cfg, sync_env=False)
+    return new_persona
+
+
+def delete_persona(persona_id: str) -> dict[str, Any]:
+    cfg = load_config()
+    personas: list[dict[str, Any]] = cfg.get("personas", [])
+    if len(personas) <= 1:
+        raise ValueError("至少需要保留一套人设")
+    new_list = [p for p in personas if p["id"] != persona_id]
+    if len(new_list) == len(personas):
+        raise KeyError("未找到指定人设")
+    cfg["personas"] = new_list
+    if cfg.get("active_persona_id") == persona_id:
+        cfg["active_persona_id"] = new_list[0]["id"]
+    return save_config(cfg, sync_env=False)
+
+
+def activate_persona(persona_id: str) -> dict[str, Any]:
+    cfg = load_config()
+    if not any(p["id"] == persona_id for p in cfg.get("personas", [])):
+        raise KeyError("未找到指定人设")
+    cfg["active_persona_id"] = persona_id
+    return save_config(cfg, sync_env=False)
