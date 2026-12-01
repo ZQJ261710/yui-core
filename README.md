@@ -54,7 +54,7 @@
 
 ```
 # 1. 克隆仓库并安装依赖
-git clone https://github.com/<你的用户名>/yui-core.git
+git clone https://github.com/ZQJ261710/yui-core.git
 cd yui-core
 pip install -r requirements.txt
 
