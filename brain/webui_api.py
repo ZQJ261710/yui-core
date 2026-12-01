@@ -11,14 +11,16 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from brain import chat_store, db, life_engine
+from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools
 from brain.process_manager import process_manager
 from brain.webui_store import (
     PROJECT_ROOT,
     activate_persona,
     delete_persona,
     get_active_persona,
+    get_agent_config,
     get_life_config,
+    get_memory_config,
     load_config,
     save_config,
     upsert_persona,
@@ -33,6 +35,7 @@ class PersonaPayload(BaseModel):
     description: str = ""
     system_prompt: str
     life_profile: str = ""
+    existence_mode: str = "digital_ai"
 
 
 class TTSPreviewPayload(BaseModel):
@@ -50,7 +53,32 @@ class ConfigUpdatePayload(BaseModel):
     discord: dict[str, Any] | None = None
     probe: dict[str, Any] | None = None
     life: dict[str, Any] | None = None
+    memory: dict[str, Any] | None = None
+    agent: dict[str, Any] | None = None
     restart_services: bool = False
+
+
+class MemoryCreatePayload(BaseModel):
+    content: str
+    category: str = "fact"
+    keywords: str | list[str] = ""
+    importance: float = 0.7
+    source_excerpt: str = ""
+    status: str = "active"
+
+
+class MemoryUpdatePayload(BaseModel):
+    content: str | None = None
+    category: str | None = None
+    keywords: str | list[str] | None = None
+    importance: float | None = None
+    source_excerpt: str | None = None
+    status: str | None = None
+
+
+class MemoryRecallPayload(BaseModel):
+    query: str
+    top_k: int | None = None
 
 
 router = APIRouter(prefix="/api", tags=["webui"])
@@ -61,6 +89,10 @@ async def api_status():
     active = get_active_persona()
     life_state = life_engine.get_life_state(active["id"])
     life_events = life_engine.get_recent_life_events(active["id"], limit=5, hours=24)
+    mem_cfg = get_memory_config()
+    mem_stats = memory_engine.get_memory_stats(
+        active["id"], share_across_personas=mem_cfg["share_across_personas"]
+    )
     return {
         "brain": {"running": True, "label": "Yui 大脑核心"},
         "services": process_manager.status_all(),
@@ -74,6 +106,14 @@ async def api_status():
             "state": life_state,
             "events": life_events,
             "config": get_life_config(),
+        },
+        "memory": {
+            "stats": mem_stats,
+            "config": mem_cfg,
+        },
+        "agent": {
+            "config": get_agent_config(),
+            "pending_count": len(pc_agent.list_actions(limit=20, status="pending")),
         },
     }
 
@@ -111,6 +151,203 @@ async def api_life_reset():
     life_engine.clear_life_state(active["id"])
     process_manager.add_log("brain", f"[LIFE] 已重置人设「{active['name']}」的今日生活状态")
     return {"ok": True}
+
+
+@router.get("/memories")
+async def api_list_memories(status: str = "all", category: str = "all"):
+    active = get_active_persona()
+    mem_cfg = get_memory_config()
+    items = memory_engine.list_memories(
+        persona_id=active["id"],
+        status=status,
+        category=category,
+        share_across_personas=mem_cfg["share_across_personas"],
+    )
+    stats = memory_engine.get_memory_stats(
+        active["id"], share_across_personas=mem_cfg["share_across_personas"]
+    )
+    return {
+        "persona": {"id": active["id"], "name": active["name"]},
+        "config": mem_cfg,
+        "stats": stats,
+        "memories": items,
+    }
+
+
+@router.post("/memories")
+async def api_create_memory(payload: MemoryCreatePayload):
+    active = get_active_persona()
+    try:
+        created = memory_engine.create_memory(
+            persona_id=active["id"],
+            content=payload.content,
+            category=payload.category,
+            keywords=payload.keywords,
+            importance=payload.importance,
+            source_excerpt=payload.source_excerpt,
+            status=payload.status,
+        )
+        process_manager.add_log("brain", f"[MEMORY] 手动新增记忆 #{created['id']}: {created['content']}")
+        return {"ok": True, "memory": created}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.put("/memories/{memory_id}")
+async def api_update_memory(memory_id: int, payload: MemoryUpdatePayload):
+    try:
+        updated = memory_engine.update_memory(
+            memory_id=memory_id,
+            content=payload.content,
+            category=payload.category,
+            keywords=payload.keywords,
+            importance=payload.importance,
+            status=payload.status,
+            source_excerpt=payload.source_excerpt,
+        )
+        process_manager.add_log("brain", f"[MEMORY] 已更新记忆 #{memory_id}")
+        return {"ok": True, "memory": updated}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.delete("/memories/{memory_id}")
+async def api_delete_memory(memory_id: int):
+    if not memory_engine.delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="未找到指定记忆")
+    process_manager.add_log("brain", f"[MEMORY] 已删除记忆 #{memory_id}")
+    return {"ok": True}
+
+
+@router.post("/memories/recall")
+async def api_recall_memories(payload: MemoryRecallPayload):
+    active = get_active_persona()
+    mem_cfg = get_memory_config()
+    top_k = payload.top_k or mem_cfg["recall_top_k"]
+    recalled = memory_engine.recall_memories(
+        query=payload.query,
+        persona_id=active["id"],
+        top_k=top_k,
+        share_across_personas=mem_cfg["share_across_personas"],
+        include_core=False,
+        reinforce=False,
+    )
+    return {"ok": True, "results": recalled}
+
+
+@router.post("/memories/extract")
+async def api_extract_memories():
+    res = await asyncio.to_thread(memory_engine.extract_from_recent_chat, True)
+    if not res.get("ok"):
+        raise HTTPException(status_code=500, detail=res.get("error") or "提炼失败")
+    return res
+
+
+@router.post("/memories/maintain")
+async def api_maintain_memories():
+    active = get_active_persona()
+    mem_cfg = get_memory_config()
+    scope_id = None if mem_cfg["share_across_personas"] else active["id"]
+    res = memory_engine.run_lifecycle_maintenance(persona_id=scope_id)
+    return {"ok": True, **res}
+
+
+@router.get("/agent/actions")
+async def api_agent_actions(limit: int = 40, status: str = "all"):
+    return {
+        "config": get_agent_config(),
+        "actions": pc_agent.list_actions(limit=limit, status=status),
+    }
+
+
+@router.post("/agent/actions/{action_id}/approve")
+async def api_approve_agent_action(action_id: int):
+    try:
+        outcome = await asyncio.to_thread(pc_agent.approve_action, action_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    action = outcome["action"]
+    exec_res = outcome.get("result", {})
+    attachments = outcome.get("attachments") or []
+    history = chat_store.get_recent_messages(limit=20)
+    reply = ""
+    if llm.has_api_key():
+        try:
+            reply = await asyncio.to_thread(
+                llm.generate_action_followup_reply,
+                action,
+                exec_res,
+                history,
+                "webui",
+            )
+        except Exception:
+            reply = ""
+    if not reply:
+        if action["status"] == "executed":
+            reply = f"好，已经批准并执行完「{action['summary']}」啦。"
+        else:
+            reply = f"「{action['summary']}」执行出错：{exec_res.get('error', '未知错误')}"
+
+    meta: dict[str, Any] = {
+        "tool_trace": [
+            {
+                "tool": action["tool_name"],
+                "status": action["status"],
+                "summary": action["summary"],
+            }
+        ]
+    }
+    if attachments:
+        meta["attachments"] = attachments
+    chat_store.add_message("assistant", reply, source="webui", meta=meta)
+    return {"ok": outcome["ok"], "action": action, "reply": reply, "attachments": attachments}
+
+
+@router.post("/agent/actions/{action_id}/reject")
+async def api_reject_agent_action(action_id: int):
+    try:
+        outcome = pc_agent.reject_action(action_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    action = outcome["action"]
+    reply = f"好的，已取消执行「{action['summary']}」。"
+    chat_store.add_message(
+        "assistant",
+        reply,
+        source="webui",
+        meta={
+            "tool_trace": [
+                {
+                    "tool": action["tool_name"],
+                    "status": action["status"],
+                    "summary": action["summary"],
+                }
+            ]
+        },
+    )
+    return {"ok": True, "action": action, "reply": reply}
+
+
+@router.get("/agent/screenshots/{filename}")
+async def api_get_screenshot(filename: str):
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or not filename.lower().endswith(".png")
+    ):
+        raise HTTPException(status_code=400, detail="非法文件名")
+    target = (pc_tools.SCREENSHOT_DIR / filename).resolve()
+    if target.parent != pc_tools.SCREENSHOT_DIR.resolve() or not target.exists():
+        raise HTTPException(status_code=404, detail="截图不存在")
+    return FileResponse(target, media_type="image/png")
 
 
 @router.post("/services/{name}/{action}")
@@ -158,6 +395,15 @@ async def api_update_config(payload: ConfigUpdatePayload):
         cfg["probe"].update(payload.probe)
     if payload.life is not None:
         cfg.setdefault("life", {}).update(payload.life)
+    if payload.memory is not None:
+        cfg.setdefault("memory", {}).update(payload.memory)
+    if payload.agent is not None:
+        ag = cfg.setdefault("agent", {})
+        for k, v in payload.agent.items():
+            if k == "groups" and isinstance(v, dict):
+                ag.setdefault("groups", {}).update(v)
+            else:
+                ag[k] = v
 
     save_config(cfg, sync_env=True)
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")
@@ -192,6 +438,7 @@ async def api_save_persona(payload: PersonaPayload):
         system_prompt=payload.system_prompt,
         persona_id=payload.id,
         life_profile=payload.life_profile,
+        existence_mode=payload.existence_mode,
     )
     process_manager.add_log("brain", f"[PERSONA] 已保存人设：{saved['name']}")
     return {"ok": True, "persona": saved}

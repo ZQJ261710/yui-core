@@ -1,0 +1,1501 @@
+import base64
+import ctypes
+import ctypes.wintypes as wintypes
+import fnmatch
+import html
+import os
+import re
+import struct
+import subprocess
+import time
+import uuid
+import webbrowser
+import zlib
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+
+import httpx
+import psutil
+
+if os.name == "nt":
+    import win32clipboard
+    import win32con
+    import win32gui
+    import win32process
+else:
+    win32clipboard = None  # type: ignore[assignment]
+    win32con = None  # type: ignore[assignment]
+    win32gui = None  # type: ignore[assignment]
+    win32process = None  # type: ignore[assignment]
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SCREENSHOT_DIR = PROJECT_ROOT / "data" / "screenshots"
+SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+PROTECTED_WRITE_ROOTS = {
+    Path("C:/Windows").resolve(),
+    Path("C:/Program Files").resolve(),
+    Path("C:/Program Files (x86)").resolve(),
+    Path("C:/ProgramData").resolve(),
+}
+
+APP_ALIASES: dict[str, tuple[str, list[str]]] = {
+    "notepad": ("notepad.exe", []),
+    "记事本": ("notepad.exe", []),
+    "calc": ("calc.exe", []),
+    "计算器": ("calc.exe", []),
+    "explorer": ("explorer.exe", []),
+    "文件管理器": ("explorer.exe", []),
+    "资源管理器": ("explorer.exe", []),
+    "cmd": ("cmd.exe", []),
+    "powershell": ("powershell.exe", []),
+    "terminal": ("wt.exe", []),
+    "终端": ("wt.exe", []),
+    "taskmgr": ("taskmgr.exe", []),
+    "任务管理器": ("taskmgr.exe", []),
+    "chrome": ("chrome.exe", []),
+    "谷歌浏览器": ("chrome.exe", []),
+    "edge": ("msedge.exe", []),
+    "vscode": ("code", []),
+    "code": ("code", []),
+    "mspaint": ("mspaint.exe", []),
+    "画图": ("mspaint.exe", []),
+}
+
+MEDIA_VK_MAP: dict[str, int] = {
+    "play_pause": 0xB3,  # VK_MEDIA_PLAY_PAUSE
+    "next": 0xB0,        # VK_MEDIA_NEXT_TRACK
+    "prev": 0xB1,        # VK_MEDIA_PREV_TRACK
+    "mute": 0xAD,        # VK_VOLUME_MUTE
+    "volume_down": 0xAE, # VK_VOLUME_DOWN
+    "volume_up": 0xAF,   # VK_VOLUME_UP
+}
+
+KEY_VK_MAP: dict[str, int] = {
+    "ctrl": 0x11,
+    "control": 0x11,
+    "shift": 0x10,
+    "alt": 0x12,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "tab": 0x09,
+    "space": 0x20,
+    "backspace": 0x08,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "prtsc": 0x2C,
+    "f1": 0x70,
+    "f2": 0x71,
+    "f3": 0x72,
+    "f4": 0x73,
+    "f5": 0x74,
+    "f6": 0x75,
+    "f7": 0x76,
+    "f8": 0x77,
+    "f9": 0x78,
+    "f10": 0x79,
+    "f11": 0x7A,
+    "f12": 0x7B,
+}
+
+
+# ---------------------------------------------------------------------------
+# Pure stdlib PNG encoder & Windows GDI screen capture
+# ---------------------------------------------------------------------------
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    body = chunk_type + data
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + body + struct.pack(">I", crc)
+
+
+def encode_rgb_png(rgb_rows: list[bytes], width: int, height: int) -> bytes:
+    """Encode raw top-down RGB24 rows into valid PNG bytes using stdlib zlib."""
+    raw = bytearray()
+    for row in rgb_rows:
+        raw.append(0)  # filter type 0 (None)
+        raw.extend(row)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD),
+        ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG),
+        ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD),
+        ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD),
+        ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG),
+        ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("当前系统不是 Windows，无法截取桌面画面")
+
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+    left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+    top = user32.GetSystemMetrics(77)    # SM_YVIRTUALSCREEN
+    orig_w = user32.GetSystemMetrics(78) # SM_CXVIRTUALSCREEN
+    orig_h = user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
+    if orig_w <= 0 or orig_h <= 0:
+        left, top = 0, 0
+        orig_w = user32.GetSystemMetrics(0)
+        orig_h = user32.GetSystemMetrics(1)
+    if orig_w <= 0 or orig_h <= 0:
+        raise RuntimeError("无法获取桌面分辨率（当前可能处于无图形会话状态）")
+
+    hdesktop = user32.GetDesktopWindow()
+    desktop_dc = user32.GetWindowDC(hdesktop)
+    if not desktop_dc:
+        raise RuntimeError("获取桌面 DC 失败")
+
+    mem_dc = gdi32.CreateCompatibleDC(desktop_dc)
+    bmp = gdi32.CreateCompatibleBitmap(desktop_dc, orig_w, orig_h)
+    old_obj = None
+    try:
+        if not mem_dc or not bmp:
+            raise RuntimeError("创建屏幕位图缓冲失败")
+        old_obj = gdi32.SelectObject(mem_dc, bmp)
+        # SRCCOPY (0x00CC0020) | CAPTUREBLT (0x40000000)
+        ok = gdi32.BitBlt(mem_dc, 0, 0, orig_w, orig_h, desktop_dc, left, top, 0x40CC0020)
+        if not ok:
+            raise RuntimeError("桌面画面拷贝失败（可能是锁屏或安全桌面状态）")
+
+        bmi = _BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.biWidth = orig_w
+        bmi.biHeight = -orig_h  # top-down DIB
+        bmi.biPlanes = 1
+        bmi.biBitCount = 24
+        bmi.biCompression = 0  # BI_RGB
+
+        stride = ((orig_w * 3 + 3) // 4) * 4
+        buf_size = stride * orig_h
+        buf = ctypes.create_string_buffer(buf_size)
+        lines = gdi32.GetDIBits(mem_dc, bmp, 0, orig_h, buf, ctypes.byref(bmi), 0)
+        if lines == 0:
+            raise RuntimeError("读取屏幕像素数据失败")
+
+        raw_bytes = buf.raw
+    finally:
+        if old_obj:
+            gdi32.SelectObject(mem_dc, old_obj)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mem_dc:
+            gdi32.DeleteDC(mem_dc)
+        user32.ReleaseDC(hdesktop, desktop_dc)
+
+    if orig_w > max_width:
+        scale = max_width / float(orig_w)
+        out_w = max_width
+        out_h = max(1, int(orig_h * scale))
+    else:
+        out_w = orig_w
+        out_h = orig_h
+
+    x_indices = [int(x * orig_w / out_w) * 3 for x in range(out_w)] if out_w != orig_w else None
+    rgb_rows: list[bytes] = []
+    for y in range(out_h):
+        src_y = int(y * orig_h / out_h) if out_h != orig_h else y
+        row_start = src_y * stride
+        if x_indices is None:
+            row_bgr = raw_bytes[row_start : row_start + orig_w * 3]
+            row_rgb = bytearray(orig_w * 3)
+            row_rgb[0::3] = row_bgr[2::3]
+            row_rgb[1::3] = row_bgr[1::3]
+            row_rgb[2::3] = row_bgr[0::3]
+            rgb_rows.append(bytes(row_rgb))
+        else:
+            row_rgb = bytearray(out_w * 3)
+            dst = 0
+            for sx in x_indices:
+                p = row_start + sx
+                row_rgb[dst] = raw_bytes[p + 2]
+                row_rgb[dst + 1] = raw_bytes[p + 1]
+                row_rgb[dst + 2] = raw_bytes[p]
+                dst += 3
+            rgb_rows.append(bytes(row_rgb))
+
+    png_bytes = encode_rgb_png(rgb_rows, out_w, out_h)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(png_bytes)
+
+    return {
+        "path": str(out_path),
+        "filename": out_path.name,
+        "url": f"/api/agent/screenshots/{out_path.name}",
+        "width": out_w,
+        "height": out_h,
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "size_kb": round(len(png_bytes) / 1024.0, 1),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Path safety & helpers
+# ---------------------------------------------------------------------------
+def _expand_user_shortcuts(raw_path: str) -> Path:
+    text = (raw_path or "").strip().strip('"').strip("'")
+    if not text:
+        raise ValueError("路径不能为空")
+
+    home = Path.home()
+    shortcuts = {
+        "desktop": home / "Desktop",
+        "桌面": home / "Desktop",
+        "documents": home / "Documents",
+        "文档": home / "Documents",
+        "downloads": home / "Downloads",
+        "下载": home / "Downloads",
+    }
+    norm_slash = text.replace("/", "\\")
+    first, _, rest = norm_slash.partition("\\")
+    if first.lower() in shortcuts:
+        base = shortcuts[first.lower()]
+        return (base / rest) if rest else base
+
+    return Path(os.path.expandvars(os.path.expanduser(text)))
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_safe_path(
+    raw_path: str, allowed_dirs: list[str], for_write: bool = False
+) -> Path:
+    p = _expand_user_shortcuts(raw_path).resolve()
+
+    if for_write:
+        if p == Path(p.anchor):
+            raise PermissionError(f"出于安全限制，禁止直接修改磁盘根目录：{p}")
+        sys_root = os.getenv("SystemRoot")
+        protected = set(PROTECTED_WRITE_ROOTS)
+        if sys_root:
+            protected.add(Path(sys_root).resolve())
+        for root in protected:
+            if p == root or _is_within(p, root):
+                raise PermissionError(f"出于安全限制，禁止写入或删除系统目录：{p}")
+
+    if allowed_dirs:
+        resolved_roots = [_expand_user_shortcuts(d).resolve() for d in allowed_dirs if d.strip()]
+        if resolved_roots and not any(_is_within(p, r) for r in resolved_roots):
+            raise PermissionError(
+                f"路径 {p} 不在 WebUI 配置的允许目录白名单内"
+            )
+    return p
+
+
+# ---------------------------------------------------------------------------
+# SendInput / keybd_event helpers for Windows GUI & Media
+# ---------------------------------------------------------------------------
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+def _send_unicode_text(text: str) -> None:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows")
+    user32 = ctypes.windll.user32
+    KEYEVENTF_UNICODE = 0x0004
+    KEYEVENTF_KEYUP = 0x0002
+
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            user32.keybd_event(0x0D, 0, 0, 0)
+            user32.keybd_event(0x0D, 0, KEYEVENTF_KEYUP, 0)
+            continue
+        code = ord(ch)
+        if code > 0xFFFF:
+            # Surrogate pair for emoji / supplementary plane chars
+            val = code - 0x10000
+            units = [0xD800 + (val >> 10), 0xDC00 + (val & 0x3FF)]
+        else:
+            units = [code]
+        for u in units:
+            inp_down = _INPUT(type=1, union=_INPUT_UNION(ki=_KEYBDINPUT(0, u, KEYEVENTF_UNICODE, 0, 0)))
+            inp_up = _INPUT(type=1, union=_INPUT_UNION(ki=_KEYBDINPUT(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)))
+            user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(_INPUT))
+            user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(_INPUT))
+        time.sleep(0.004)
+
+
+def _resolve_vk(key_name: str) -> int:
+    k = key_name.strip().lower()
+    if k in KEY_VK_MAP:
+        return KEY_VK_MAP[k]
+    if len(k) == 1 and ("a" <= k <= "z" or "0" <= k <= "9"):
+        return ord(k.upper())
+    raise ValueError(f"不支持的按键名称：{key_name}")
+
+
+# ---------------------------------------------------------------------------
+# Tool handlers
+# ---------------------------------------------------------------------------
+def _tool_system_info(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    cpu = psutil.cpu_percent(interval=0.2)
+    mem = psutil.virtual_memory()
+    disk_root = Path.home().anchor or "C:\\"
+    disk = psutil.disk_usage(disk_root)
+
+    battery_info = None
+    try:
+        bat = psutil.sensors_battery()
+        if bat:
+            battery_info = {
+                "percent": round(bat.percent, 1),
+                "plugged_in": bool(bat.power_plugged),
+            }
+    except Exception:
+        pass
+
+    active_window = ""
+    if win32gui is not None:
+        try:
+            hwnd = win32gui.GetForegroundWindow()
+            if hwnd:
+                active_window = (win32gui.GetWindowText(hwnd) or "").strip()
+        except Exception:
+            pass
+
+    screen_size = None
+    if os.name == "nt":
+        try:
+            u32 = ctypes.windll.user32
+            screen_size = f"{u32.GetSystemMetrics(0)}x{u32.GetSystemMetrics(1)}"
+        except Exception:
+            pass
+
+    return {
+        "cpu_percent": cpu,
+        "memory_used_gb": round(mem.used / (1024**3), 2),
+        "memory_total_gb": round(mem.total / (1024**3), 2),
+        "memory_percent": mem.percent,
+        "disk_drive": disk_root,
+        "disk_free_gb": round(disk.free / (1024**3), 1),
+        "disk_total_gb": round(disk.total / (1024**3), 1),
+        "battery": battery_info,
+        "screen_size": screen_size,
+        "active_window": active_window,
+    }
+
+
+def _tool_list_processes(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    keyword = str(args.get("filter_name") or "").strip().lower()
+    limit = min(40, max(5, int(args.get("limit") or 15)))
+    rows: list[dict[str, Any]] = []
+    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        try:
+            name = proc.info.get("name") or ""
+            if keyword and keyword not in name.lower():
+                continue
+            mem_info = proc.info.get("memory_info")
+            mem_mb = round(mem_info.rss / (1024**2), 1) if mem_info else 0.0
+            rows.append({"pid": proc.info["pid"], "name": name, "memory_mb": mem_mb})
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+    rows.sort(key=lambda x: x["memory_mb"], reverse=True)
+    return {"count": len(rows), "processes": rows[:limit]}
+
+
+def _tool_open_url(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    url = str(args.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("只允许打开 http:// 或 https:// 网页链接")
+    webbrowser.open(url)
+    return {"opened_url": url}
+
+
+def _tool_open_app(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        raise ValueError("请提供要打开的应用名称或路径")
+
+    low = target.lower()
+    if low in APP_ALIASES:
+        exe, extra = APP_ALIASES[low]
+        subprocess.Popen([exe, *extra], creationflags=CREATE_NO_WINDOW)
+        return {"launched": target, "executable": exe}
+
+    candidate = _expand_user_shortcuts(target)
+    if candidate.exists():
+        if os.name == "nt":
+            os.startfile(str(candidate))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(candidate)])
+        return {"opened_path": str(candidate)}
+
+    raise ValueError(
+        f"未识别的应用或不存在的路径：{target}（支持常见应用名如 notepad/calc/chrome/edge/vscode/explorer，或具体文件/文件夹路径）"
+    )
+
+
+def _tool_media_control(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows 媒体控制")
+    action = str(args.get("action") or "").strip().lower()
+    if action not in MEDIA_VK_MAP:
+        raise ValueError(f"不支持的媒体动作：{action}")
+    steps = 1
+    if action in ("volume_up", "volume_down"):
+        steps = min(15, max(1, int(args.get("steps") or 2)))
+
+    vk = MEDIA_VK_MAP[action]
+    u32 = ctypes.windll.user32
+    for _ in range(steps):
+        u32.keybd_event(vk, 0, 0, 0)
+        u32.keybd_event(vk, 0, 0x0002, 0)
+        time.sleep(0.03)
+    return {"action": action, "steps": steps}
+
+
+def _tool_clipboard_read(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if win32clipboard is None:
+        raise RuntimeError("当前环境不支持剪贴板读取")
+    win32clipboard.OpenClipboard()
+    try:
+        if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+            data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT) or ""
+        else:
+            data = ""
+    finally:
+        win32clipboard.CloseClipboard()
+    truncated = len(data) > 2000
+    return {"text": data[:2000], "truncated": truncated, "length": len(data)}
+
+
+def _tool_clipboard_write(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if win32clipboard is None:
+        raise RuntimeError("当前环境不支持剪贴板写入")
+    text = str(args.get("text") or "")
+    win32clipboard.OpenClipboard()
+    try:
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
+    finally:
+        win32clipboard.CloseClipboard()
+    return {"written_length": len(text)}
+
+
+def _tool_power_action(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows 电源控制")
+    action = str(args.get("action") or "").strip().lower()
+    if action == "lock":
+        ctypes.windll.user32.LockWorkStation()
+        return {"action": "lock", "message": "已锁定 Windows 屏幕"}
+    if action == "shutdown_delay":
+        subprocess.run(["shutdown", "/s", "/t", "60"], check=True, creationflags=CREATE_NO_WINDOW)
+        return {"action": "shutdown_delay", "message": "已设置 60 秒后关机（可随时取消）"}
+    if action == "shutdown_cancel":
+        subprocess.run(["shutdown", "/a"], check=False, creationflags=CREATE_NO_WINDOW)
+        return {"action": "shutdown_cancel", "message": "已尝试取消计划中的关机任务"}
+    raise ValueError(f"不支持的电源操作：{action}")
+
+
+def _tool_list_dir(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    target = _resolve_safe_path(
+        str(args.get("path") or "桌面"), cfg.get("allowed_dirs_list", []), for_write=False
+    )
+    if not target.exists():
+        raise FileNotFoundError(f"目录不存在：{target}")
+    if not target.is_dir():
+        raise NotADirectoryError(f"不是文件夹：{target}")
+
+    max_entries = min(100, max(5, int(args.get("max_entries") or 50)))
+    items: list[dict[str, Any]] = []
+    for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
+        try:
+            kind = "dir" if entry.is_dir() else "file"
+            size = entry.stat().st_size if kind == "file" else None
+            items.append({"name": entry.name, "type": kind, "size": size})
+        except OSError:
+            continue
+        if len(items) >= max_entries:
+            break
+    return {"path": str(target), "count": len(items), "entries": items}
+
+
+def _tool_read_file(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    target = _resolve_safe_path(
+        str(args.get("path") or ""), cfg.get("allowed_dirs_list", []), for_write=False
+    )
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError(f"文件不存在：{target}")
+    max_chars = min(12000, max(200, int(args.get("max_chars") or 4000)))
+    raw = target.read_bytes()
+    for enc in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return {
+        "path": str(target),
+        "length": len(text),
+        "truncated": len(text) > max_chars,
+        "content": text[:max_chars],
+    }
+
+
+def _tool_write_file(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    target = _resolve_safe_path(
+        str(args.get("path") or ""), cfg.get("allowed_dirs_list", []), for_write=True
+    )
+    content = str(args.get("content") or "")
+    append = bool(args.get("append", False))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if append and target.exists():
+        with target.open("a", encoding="utf-8") as f:
+            f.write(content)
+    else:
+        target.write_text(content, encoding="utf-8")
+    return {"path": str(target), "append": append, "bytes": len(content.encode("utf-8"))}
+
+
+def _tool_delete_file(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    target = _resolve_safe_path(
+        str(args.get("path") or ""), cfg.get("allowed_dirs_list", []), for_write=True
+    )
+    if not target.exists():
+        raise FileNotFoundError(f"文件不存在：{target}")
+    if target.is_dir():
+        raise IsADirectoryError("安全限制：仅支持删除单个文件，不支持直接删除整个文件夹")
+    target.unlink()
+    return {"deleted": str(target)}
+
+
+def _tool_run_powershell(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    command = str(args.get("command") or "").strip()
+    if not command:
+        raise ValueError("command 不能为空")
+    timeout = min(60, max(3, int(args.get("timeout_sec") or 20)))
+
+    cwd_str = str(args.get("cwd") or "").strip()
+    cwd_path: Optional[Path] = None
+    if cwd_str:
+        cwd_path = _resolve_safe_path(cwd_str, cfg.get("allowed_dirs_list", []), for_write=False)
+        if not cwd_path.is_dir():
+            raise NotADirectoryError(f"工作目录不存在：{cwd_path}")
+
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=str(cwd_path) if cwd_path else None,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    return {
+        "returncode": proc.returncode,
+        "stdout": stdout[:3000],
+        "stderr": stderr[:1500],
+        "truncated": len(stdout) > 3000 or len(stderr) > 1500,
+    }
+
+
+def _tool_screenshot(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    filename = f"screen_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}.png"
+    out_path = SCREENSHOT_DIR / filename
+    info = _capture_screen_png(out_path, max_width=1600)
+    question = str(args.get("question") or "").strip()
+    return {
+        **info,
+        "_question": question,
+        "_attachment": {
+            "type": "image",
+            "path": info["path"],
+            "url": info["url"],
+            "filename": info["filename"],
+        },
+    }
+
+
+def _tool_gui_list_windows(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if win32gui is None:
+        raise RuntimeError("仅支持 Windows 窗口枚举")
+    keyword = str(args.get("filter_title") or "").strip().lower()
+    windows: list[dict[str, Any]] = []
+
+    def _enum_cb(hwnd: int, _: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if not title:
+            return True
+        if keyword and keyword not in title.lower():
+            return True
+        try:
+            left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+            if right - left <= 0 or bottom - top <= 0:
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            proc_name = psutil.Process(pid).name() if pid > 0 else ""
+            windows.append(
+                {
+                    "hwnd": hwnd,
+                    "title": title[:100],
+                    "process": proc_name,
+                    "rect": [left, top, right - left, bottom - top],
+                }
+            )
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(_enum_cb, None)
+    return {"count": len(windows), "windows": windows[:25]}
+
+
+def _tool_gui_focus_window(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if win32gui is None:
+        raise RuntimeError("仅支持 Windows 窗口聚焦")
+    keyword = str(args.get("title_keyword") or "").strip().lower()
+    if not keyword:
+        raise ValueError("title_keyword 不能为空")
+
+    matched: list[tuple[int, str]] = []
+
+    def _enum_cb(hwnd: int, _: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = (win32gui.GetWindowText(hwnd) or "").strip()
+        if title and keyword in title.lower():
+            matched.append((hwnd, title))
+        return True
+
+    win32gui.EnumWindows(_enum_cb, None)
+    if not matched:
+        raise RuntimeError(f"未找到标题包含「{args.get('title_keyword')}」的可见窗口")
+
+    hwnd, title = matched[0]
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    win32gui.SetForegroundWindow(hwnd)
+    return {"focused_title": title, "hwnd": hwnd}
+
+
+def _tool_gui_mouse_click(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows 鼠标操作")
+    x = int(args["x"])
+    y = int(args["y"])
+    button = str(args.get("button") or "left").strip().lower()
+    u32 = ctypes.windll.user32
+    u32.SetCursorPos(x, y)
+    time.sleep(0.03)
+
+    if button == "right":
+        u32.mouse_event(0x0008, 0, 0, 0, 0)  # RIGHTDOWN
+        u32.mouse_event(0x0010, 0, 0, 0, 0)  # RIGHTUP
+    elif button == "double":
+        for _ in range(2):
+            u32.mouse_event(0x0002, 0, 0, 0, 0)
+            u32.mouse_event(0x0004, 0, 0, 0, 0)
+            time.sleep(0.05)
+    else:
+        button = "left"
+        u32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+        u32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+
+    return {"x": x, "y": y, "button": button}
+
+
+def _tool_gui_type_text(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    text = str(args.get("text") or "")
+    if not text:
+        raise ValueError("text 不能为空")
+    press_enter = bool(args.get("press_enter", False))
+    _send_unicode_text(text)
+    if press_enter:
+        u32 = ctypes.windll.user32
+        u32.keybd_event(0x0D, 0, 0, 0)
+        u32.keybd_event(0x0D, 0, 0x0002, 0)
+    return {"typed_length": len(text), "press_enter": press_enter}
+
+
+def _tool_gui_hotkey(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows 快捷键")
+    keys = args.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("keys 必须是非空按键名数组，例如 [\"ctrl\", \"c\"]")
+    vks = [_resolve_vk(str(k)) for k in keys]
+    u32 = ctypes.windll.user32
+    for vk in vks:
+        u32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.02)
+    for vk in reversed(vks):
+        u32.keybd_event(vk, 0, 0x0002, 0)
+        time.sleep(0.02)
+    return {"keys": [str(k) for k in keys]}
+
+
+def _tool_gui_scroll(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if os.name != "nt":
+        raise RuntimeError("仅支持 Windows 滚轮")
+    clicks = int(args.get("clicks") or -3)
+    u32 = ctypes.windll.user32
+    if args.get("x") is not None and args.get("y") is not None:
+        u32.SetCursorPos(int(args["x"]), int(args["y"]))
+        time.sleep(0.02)
+    u32.mouse_event(0x0800, 0, 0, clicks * 120, 0)  # MOUSEEVENTF_WHEEL
+    return {"clicks": clicks}
+
+
+# ---------------------------------------------------------------------------
+# Web search, webpage reading & file search helpers
+# ---------------------------------------------------------------------------
+_HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+
+class _ReadableHTMLParser(HTMLParser):
+    SKIP_TAGS = {"script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside"}
+    BLOCK_TAGS = {"p", "div", "section", "article", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if t == "title" and self._skip_depth == 0:
+            self._in_title = True
+        if self._skip_depth == 0 and t in self.BLOCK_TAGS:
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "title":
+            self._in_title = False
+        if self._skip_depth == 0 and t in self.BLOCK_TAGS:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        else:
+            self.text_parts.append(data)
+
+
+def _html_to_text(raw_html: str) -> tuple[str, str]:
+    parser = _ReadableHTMLParser()
+    parser.feed(raw_html or "")
+    parser.close()
+    title = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip()
+    joined = "".join(parser.text_parts)
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in joined.splitlines()]
+    non_empty = [ln for ln in lines if ln]
+    return title, "\n".join(non_empty)
+
+
+def _strip_tags(raw: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", raw or "")
+    return re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+
+def _decode_bing_url(href: str) -> str:
+    clean = html.unescape((href or "").strip())
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    if "bing.com" in parsed.netloc and parsed.path.startswith("/ck/a"):
+        qs = parse_qs(parsed.query)
+        u_vals = qs.get("u") or []
+        if u_vals:
+            token = u_vals[0]
+            if token.startswith("a1"):
+                b64 = token[2:]
+                b64 += "=" * (-len(b64) % 4)
+                try:
+                    decoded = base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8", errors="ignore")
+                    if decoded.startswith(("http://", "https://")):
+                        return decoded
+                except Exception:
+                    pass
+    return clean
+
+
+def _parse_bing_html(html_text: str, max_results: int) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    blocks = re.findall(r'<li[^>]*class="[^"]*b_algo[^"]*"[^>]*>([\s\S]*?)</li>', html_text, flags=re.IGNORECASE)
+    for block in blocks:
+        m_link = re.search(r"<h2[^>]*>[\s\S]*?<a[^>]*href=\"([^\"]+)\"[^>]*>([\s\S]*?)</a>", block, flags=re.IGNORECASE)
+        if not m_link:
+            continue
+        url = _decode_bing_url(m_link.group(1))
+        title = _strip_tags(m_link.group(2))
+        if not url.startswith(("http://", "https://")) or not title:
+            continue
+        m_snip = re.search(r'<p[^>]*class="[^"]*b_lineclamp[^"]*"[^>]*>([\s\S]*?)</p>|<div[^>]*class="[^"]*b_caption[^"]*"[^>]*>[\s\S]*?<p[^>]*>([\s\S]*?)</p>', block, flags=re.IGNORECASE)
+        snippet = ""
+        if m_snip:
+            snippet = _strip_tags(m_snip.group(1) or m_snip.group(2) or "")
+        results.append({"title": title, "url": url, "snippet": snippet[:280]})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _parse_ddg_html(html_text: str, max_results: int) -> list[dict[str, str]]:
+    results: list[dict[str, str]] = []
+    links = re.findall(
+        r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>',
+        html_text,
+        flags=re.IGNORECASE,
+    )
+    snippets = re.findall(
+        r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</div>',
+        html_text,
+        flags=re.IGNORECASE,
+    )
+    for idx, (href, raw_title) in enumerate(links):
+        url = html.unescape(href)
+        if "duckduckgo.com/l/?" in url:
+            qs = parse_qs(urlparse(url).query)
+            if qs.get("uddg"):
+                url = unquote(qs["uddg"][0])
+        title = _strip_tags(raw_title)
+        if not url.startswith(("http://", "https://")) or not title:
+            continue
+        snip_raw = ""
+        if idx < len(snippets):
+            snip_raw = snippets[idx][0] or snippets[idx][1] or ""
+        results.append({"title": title, "url": url, "snippet": _strip_tags(snip_raw)[:280]})
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _tool_web_search(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ValueError("query 不能为空")
+    max_results = min(10, max(1, int(args.get("max_results") or 5)))
+
+    results: list[dict[str, str]] = []
+    engine = "bing"
+    errors: list[str] = []
+
+    with httpx.Client(timeout=8.0, follow_redirects=True, headers=_HTTP_HEADERS) as client:
+        try:
+            resp = client.get("https://cn.bing.com/search", params={"q": query, "count": str(max_results + 2)})
+            resp.raise_for_status()
+            results = _parse_bing_html(resp.text, max_results)
+        except Exception as exc:
+            errors.append(f"bing: {exc}")
+
+        if not results:
+            engine = "duckduckgo"
+            try:
+                resp = client.get("https://html.duckduckgo.com/html/", params={"q": query})
+                resp.raise_for_status()
+                results = _parse_ddg_html(resp.text, max_results)
+            except Exception as exc:
+                errors.append(f"ddg: {exc}")
+
+    if not results and errors:
+        raise RuntimeError(f"联网搜索请求失败：{' | '.join(errors)}")
+
+    return {
+        "query": query,
+        "engine": engine,
+        "count": len(results),
+        "results": results,
+    }
+
+
+def _tool_web_fetch(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    url = str(args.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("只允许读取 http:// 或 https:// 网址")
+    max_chars = min(6000, max(500, int(args.get("max_chars") or 2800)))
+
+    title = ""
+    content = ""
+    final_url = url
+    source = "direct"
+    direct_err: Optional[Exception] = None
+
+    with httpx.Client(timeout=10.0, follow_redirects=True, headers=_HTTP_HEADERS) as client:
+        try:
+            resp = client.get(url)
+            resp.raise_for_status()
+            final_url = str(resp.url)
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "html" in ctype or "<html" in resp.text[:400].lower():
+                title, content = _html_to_text(resp.text)
+            else:
+                content = resp.text.strip()
+        except Exception as exc:
+            direct_err = exc
+
+        if not content or len(content) < 120:
+            try:
+                jina_resp = client.get(
+                    f"https://r.jina.ai/{url}",
+                    headers={**_HTTP_HEADERS, "Accept": "text/plain"},
+                )
+                jina_resp.raise_for_status()
+                jina_text = jina_resp.text.strip()
+                if len(jina_text) > len(content):
+                    content = jina_text
+                    source = "jina_reader"
+            except Exception as jina_exc:
+                if direct_err is not None and not content:
+                    raise RuntimeError(f"读取网页失败：{direct_err}（备用读取也失败：{jina_exc}）")
+
+    if not content:
+        raise RuntimeError("网页返回内容为空，未能提取到可读正文")
+
+    return {
+        "url": final_url,
+        "title": title,
+        "source": source,
+        "length": len(content),
+        "truncated": len(content) > max_chars,
+        "content": content[:max_chars],
+    }
+
+
+def _tool_search_files(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    keyword = str(args.get("keyword") or "").strip()
+    if not keyword:
+        raise ValueError("keyword 不能为空")
+    root = _resolve_safe_path(
+        str(args.get("path") or "桌面"), cfg.get("allowed_dirs_list", []), for_write=False
+    )
+    if not root.exists() or not root.is_dir():
+        raise NotADirectoryError(f"目录不存在：{root}")
+
+    max_results = min(50, max(1, int(args.get("max_results") or 30)))
+    max_depth = 4
+    skip_dirs = {".git", "node_modules", ".venv", "__pycache__", "$recycle.bin"}
+    kw_low = keyword.lower()
+    use_glob = any(c in kw_low for c in ("*", "?"))
+
+    matches: list[dict[str, Any]] = []
+    root_depth = len(root.parts)
+    for cur_root, dirs, files in os.walk(root):
+        cur_path = Path(cur_root)
+        depth = len(cur_path.parts) - root_depth
+        dirs[:] = [d for d in dirs if d.lower() not in skip_dirs and not d.startswith(".")]
+        if depth >= max_depth:
+            dirs[:] = []
+
+        for name in files:
+            name_low = name.lower()
+            matched = fnmatch.fnmatch(name_low, kw_low) if use_glob else (kw_low in name_low)
+            if matched:
+                full = cur_path / name
+                try:
+                    size = full.stat().st_size
+                except OSError:
+                    size = None
+                matches.append({"path": str(full), "name": name, "size": size})
+                if len(matches) >= max_results:
+                    return {"root": str(root), "keyword": keyword, "count": len(matches), "matches": matches}
+
+    return {"root": str(root), "keyword": keyword, "count": len(matches), "matches": matches}
+
+
+# ---------------------------------------------------------------------------
+# Tool registry & OpenAI schemas
+# ---------------------------------------------------------------------------
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "pc_system_info",
+        "group": "system",
+        "risk": "safe",
+        "label": "查看电脑系统状态",
+        "description": "获取当前电脑 CPU、内存、磁盘空间、电量、屏幕分辨率和当前前台窗口标题。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+        "handler": _tool_system_info,
+    },
+    {
+        "name": "pc_list_processes",
+        "group": "system",
+        "risk": "safe",
+        "label": "查看运行进程",
+        "description": "列出当前电脑内存占用较高的运行进程，可按名称关键词过滤。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filter_name": {"type": "string", "description": "可选，进程名过滤关键词"},
+                "limit": {"type": "integer", "description": "返回数量，默认 15"},
+            },
+            "required": [],
+        },
+        "handler": _tool_list_processes,
+    },
+    {
+        "name": "web_search",
+        "group": "web",
+        "risk": "safe",
+        "label": "联网搜索信息",
+        "description": "联网搜索实时信息（如今晚天象/星象、天气、新闻、音乐、资料等）。通常搜 1 次拿摘要即可，不必连续搜很多次。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "搜索关键词，建议简洁具体"},
+                "max_results": {"type": "integer", "description": "最多返回条数（1~10），默认 5"},
+            },
+            "required": ["query"],
+        },
+        "handler": _tool_web_search,
+    },
+    {
+        "name": "web_fetch",
+        "group": "web",
+        "risk": "safe",
+        "label": "读取网页正文",
+        "description": "直接抓取并提取指定 http/https 网页的可读正文。如果搜索摘要已够回答就直接回复，需要看详情时挑最相关的 1~2 个页面读取即可。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "要读取的网页 URL"},
+                "max_chars": {"type": "integer", "description": "最多返回字符数（500~6000），默认 2800"},
+            },
+            "required": ["url"],
+        },
+        "handler": _tool_web_fetch,
+    },
+    {
+        "name": "pc_open_url",
+        "group": "system",
+        "risk": "safe",
+        "label": "在浏览器中打开网址",
+        "description": "仅当用户想自己在电脑浏览器窗口里打开某个网页时调用；如果只是你自己要查资料或读网页内容，请直接调用 web_search / web_fetch，不要用这个工具再去截屏。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "完整网址，需以 http:// 或 https:// 开头"},
+            },
+            "required": ["url"],
+        },
+        "handler": _tool_open_url,
+    },
+    {
+        "name": "pc_open_app",
+        "group": "system",
+        "risk": "safe",
+        "label": "打开应用或文件夹",
+        "description": "启动常用应用（如 notepad/记事本、calc/计算器、explorer/文件管理器、chrome、edge、vscode、cmd、powershell、taskmgr）或打开指定本地文件/文件夹路径。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "应用别名或文件/文件夹路径"},
+            },
+            "required": ["target"],
+        },
+        "handler": _tool_open_app,
+    },
+    {
+        "name": "pc_media_control",
+        "group": "system",
+        "risk": "safe",
+        "label": "媒体与音量控制",
+        "description": "控制电脑媒体播放暂停、上一首/下一首、静音或调节系统音量。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["play_pause", "next", "prev", "mute", "volume_up", "volume_down"],
+                },
+                "steps": {"type": "integer", "description": "调节音量时的步数（1~15），默认 2"},
+            },
+            "required": ["action"],
+        },
+        "handler": _tool_media_control,
+    },
+    {
+        "name": "pc_clipboard_read",
+        "group": "system",
+        "risk": "safe",
+        "label": "读取剪贴板",
+        "description": "读取当前 Windows 剪贴板中的文本内容。",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+        "handler": _tool_clipboard_read,
+    },
+    {
+        "name": "pc_clipboard_write",
+        "group": "system",
+        "risk": "safe",
+        "label": "写入剪贴板",
+        "description": "将文本写入 Windows 剪贴板。",
+        "parameters": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "要复制进剪贴板的文本"}},
+            "required": ["text"],
+        },
+        "handler": _tool_clipboard_write,
+    },
+    {
+        "name": "pc_power_action",
+        "group": "system",
+        "risk": "confirm",
+        "label": "电源与锁屏操作",
+        "description": "锁定屏幕（lock）、设置 60 秒后关机（shutdown_delay）或取消关机（shutdown_cancel）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["lock", "shutdown_delay", "shutdown_cancel"],
+                },
+            },
+            "required": ["action"],
+        },
+        "handler": _tool_power_action,
+    },
+    {
+        "name": "pc_list_dir",
+        "group": "files",
+        "risk": "safe",
+        "label": "查看目录文件",
+        "description": "列出指定目录下的文件和子文件夹（支持“桌面/文档/下载”等快捷名）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "目录路径或快捷名，如 桌面、文档、下载 或 C:\\..."},
+                "max_entries": {"type": "integer", "description": "最多返回条目数，默认 50"},
+            },
+            "required": ["path"],
+        },
+        "handler": _tool_list_dir,
+    },
+    {
+        "name": "pc_search_files",
+        "group": "files",
+        "risk": "safe",
+        "label": "搜索本地文件",
+        "description": "按文件名关键词或通配符（如 *.py / 笔记）在指定目录（如 桌面、文档、下载 或项目目录）下搜索文件。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "搜索起点目录，默认 桌面"},
+                "keyword": {"type": "string", "description": "文件名关键词或通配符"},
+                "max_results": {"type": "integer", "description": "最多返回文件数，默认 30"},
+            },
+            "required": ["keyword"],
+        },
+        "handler": _tool_search_files,
+    },
+    {
+        "name": "pc_read_file",
+        "group": "files",
+        "risk": "safe",
+        "label": "读取文本文件",
+        "description": "读取指定文本文件的内容。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "文件路径"},
+                "max_chars": {"type": "integer", "description": "最多读取字符数，默认 4000"},
+            },
+            "required": ["path"],
+        },
+        "handler": _tool_read_file,
+    },
+    {
+        "name": "pc_write_file",
+        "group": "files",
+        "risk": "confirm",
+        "label": "写入或修改文件",
+        "description": "向指定文件路径写入或追加文本内容（若父目录不存在会自动创建，受系统保护目录限制）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "目标文件路径"},
+                "content": {"type": "string", "description": "要写入的文本内容"},
+                "append": {"type": "boolean", "description": "是否追加到末尾，默认 false（覆盖写入）"},
+            },
+            "required": ["path", "content"],
+        },
+        "handler": _tool_write_file,
+    },
+    {
+        "name": "pc_delete_file",
+        "group": "files",
+        "risk": "confirm",
+        "label": "删除文件",
+        "description": "删除指定的单个文件（不支持删除整个文件夹）。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "要删除的文件路径"},
+            },
+            "required": ["path"],
+        },
+        "handler": _tool_delete_file,
+    },
+    {
+        "name": "pc_run_powershell",
+        "group": "shell",
+        "risk": "confirm",
+        "label": "执行 PowerShell 命令",
+        "description": "在本地电脑执行 PowerShell 命令并返回标准输出与错误输出。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "要执行的 PowerShell 命令"},
+                "cwd": {"type": "string", "description": "可选，执行命令的工作目录"},
+                "timeout_sec": {"type": "integer", "description": "超时秒数（3~60），默认 20"},
+            },
+            "required": ["command"],
+        },
+        "handler": _tool_run_powershell,
+    },
+    {
+        "name": "pc_screenshot",
+        "group": "vision",
+        "risk": "safe",
+        "label": "截取当前桌面画面",
+        "description": "截取当前电脑屏幕并保存图片，可回传给用户或在开启识图时分析画面内容。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "可选，截图后想重点查看画面中的什么内容"},
+            },
+            "required": [],
+        },
+        "handler": _tool_screenshot,
+    },
+    {
+        "name": "gui_list_windows",
+        "group": "gui",
+        "risk": "safe",
+        "label": "列出桌面窗口",
+        "description": "列出当前桌面上所有可见窗口的标题、所属进程与位置坐标 [x, y, w, h]。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filter_title": {"type": "string", "description": "可选，按窗口标题关键词筛选"},
+            },
+            "required": [],
+        },
+        "handler": _tool_gui_list_windows,
+    },
+    {
+        "name": "gui_focus_window",
+        "group": "gui",
+        "risk": "safe",
+        "label": "切换聚焦窗口",
+        "description": "根据标题关键词将指定桌面窗口还原并切换到最前方。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title_keyword": {"type": "string", "description": "目标窗口标题包含的关键词"},
+            },
+            "required": ["title_keyword"],
+        },
+        "handler": _tool_gui_focus_window,
+    },
+    {
+        "name": "gui_mouse_click",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "鼠标点击屏幕坐标",
+        "description": "将鼠标移动到指定屏幕坐标 (x, y) 并执行左键、右键或双击。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "屏幕横坐标 X"},
+                "y": {"type": "integer", "description": "屏幕纵坐标 Y"},
+                "button": {"type": "string", "enum": ["left", "right", "double"]},
+            },
+            "required": ["x", "y"],
+        },
+        "handler": _tool_gui_mouse_click,
+    },
+    {
+        "name": "gui_type_text",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "键盘输入文本",
+        "description": "向当前聚焦的窗口模拟键盘输入文本（支持中英文），可选输入后按回车。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "要输入的文本内容"},
+                "press_enter": {"type": "boolean", "description": "输入后是否按回车，默认 false"},
+            },
+            "required": ["text"],
+        },
+        "handler": _tool_gui_type_text,
+    },
+    {
+        "name": "gui_hotkey",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "按下组合快捷键",
+        "description": "模拟组合快捷键，例如 [\"ctrl\", \"c\"]、[\"alt\", \"tab\"]、[\"win\", \"d\"]。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "按键序列，如 [\"ctrl\", \"s\"]",
+                },
+            },
+            "required": ["keys"],
+        },
+        "handler": _tool_gui_hotkey,
+    },
+    {
+        "name": "gui_scroll",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "滚动鼠标滚轮",
+        "description": "在当前位置或指定坐标滚动鼠标滚轮，正数向上滚，负数向下滚。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "clicks": {"type": "integer", "description": "滚动格数，正数向上、负数向下，默认 -3"},
+                "x": {"type": "integer", "description": "可选，滚动前移动到的 X 坐标"},
+                "y": {"type": "integer", "description": "可选，滚动前移动到的 Y 坐标"},
+            },
+            "required": ["clicks"],
+        },
+        "handler": _tool_gui_scroll,
+    },
+]
+
+_TOOL_MAP: dict[str, dict[str, Any]] = {spec["name"]: spec for spec in TOOL_SPECS}
+
+
+def get_tool_spec(name: str) -> Optional[dict[str, Any]]:
+    return _TOOL_MAP.get(name)
+
+
+def get_openai_tool_schemas(enabled_groups: dict[str, bool]) -> list[dict[str, Any]]:
+    schemas: list[dict[str, Any]] = []
+    for spec in TOOL_SPECS:
+        if not enabled_groups.get(spec["group"], True):
+            continue
+        schemas.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": spec["name"],
+                    "description": spec["description"],
+                    "parameters": spec["parameters"],
+                },
+            }
+        )
+    return schemas
+
+
+def summarize_action(name: str, args: dict[str, Any]) -> str:
+    spec = get_tool_spec(name)
+    label = spec["label"] if spec else name
+    if name == "pc_run_powershell":
+        cmd = str(args.get("command") or "").strip().replace("\n", " ")
+        return f"执行 PowerShell：{cmd[:90]}"
+    if name == "pc_write_file":
+        mode = "追加" if args.get("append") else "写入"
+        return f"{mode}文件：{args.get('path', '')}"
+    if name == "pc_delete_file":
+        return f"删除文件：{args.get('path', '')}"
+    if name == "pc_power_action":
+        act_map = {"lock": "锁定电脑屏幕", "shutdown_delay": "60 秒后关机", "shutdown_cancel": "取消关机"}
+        return act_map.get(str(args.get("action") or ""), label)
+    if name == "gui_mouse_click":
+        return f"鼠标 {args.get('button', 'left')} 点击 ({args.get('x')}, {args.get('y')})"
+    if name == "gui_type_text":
+        txt = str(args.get("text") or "").replace("\n", " ")
+        return f"键盘输入：{txt[:40]}"
+    if name == "gui_hotkey":
+        keys = args.get("keys") or []
+        return f"按下快捷键：{'+'.join(str(k) for k in keys)}"
+    if name == "gui_scroll":
+        return f"滚动鼠标滚轮：{args.get('clicks')} 格"
+    if name in ("web_search", "pc_search_files"):
+        val = args.get("query") or args.get("keyword") or ""
+        return f"{label}：{str(val)[:80]}"
+    if name in ("web_fetch", "pc_open_url", "pc_open_app", "pc_list_dir", "pc_read_file"):
+        val = args.get("url") or args.get("target") or args.get("path") or ""
+        return f"{label}：{str(val)[:80]}"
+    return label

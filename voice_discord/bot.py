@@ -1,20 +1,25 @@
 import asyncio
 import atexit
 import ctypes
+import ctypes.wintypes as wintypes
 import io
 import math
 import os
 import re
 import struct
 import subprocess
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import discord
+import discord.opus as discord_opus
+import discord.player as discord_player
 import edge_tts
 import httpx
+from discord.enums import SpeakingState
 from discord.ext import commands
 from dotenv import load_dotenv
 
@@ -48,14 +53,32 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 speak_lock = asyncio.Lock()
 
 
+class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("ControlMask", wintypes.ULONG),
+        ("StateMask", wintypes.ULONG),
+    ]
+
+
 def enable_windows_hi_res_timer() -> None:
-    """将 Windows 定时精度提到 1ms，避免 Discord 20ms 语音包发送抖动卡顿"""
+    """提升 Windows 定时精度、禁用无窗口后台进程 EcoQoS/Timer 节流并提高进程优先级"""
     if os.name != "nt":
         return
     try:
         winmm = ctypes.windll.winmm
         winmm.timeBeginPeriod(1)
         atexit.register(winmm.timeEndPeriod, 1)
+    except Exception:
+        pass
+    try:
+        kernel32 = ctypes.windll.kernel32
+        h_proc = kernel32.GetCurrentProcess()
+        # ProcessPowerThrottling = 4; ControlMask = EXECUTION_SPEED(0x1) | IGNORE_TIMER_RESOLUTION(0x4)
+        state = _PROCESS_POWER_THROTTLING_STATE(1, 0x1 | 0x4, 0)
+        kernel32.SetProcessInformation(h_proc, 4, ctypes.byref(state), ctypes.sizeof(state))
+        # ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+        kernel32.SetPriorityClass(h_proc, 0x00008000)
     except Exception:
         pass
 
@@ -116,9 +139,152 @@ async def decode_mp3_to_pcm(audio_path: Path) -> bytes:
     if rem:
         pcm_data += b"\x00" * (frame_bytes - rem)
 
-    # 首尾各补 100ms 静音，防止开头吞字或结尾截断
-    pad = b"\x00" * (frame_bytes * 5)
+    # 首尾各补 200ms 静音，给 Discord 客户端抖动缓冲与 DAVE 解码预热时间
+    pad = b"\x00" * (frame_bytes * 10)
     return pad + pcm_data + pad
+
+
+class PreEncodedOpusSource(discord.AudioSource):
+    """播放前一次性预编码为 Opus 包，推流线程零编码零 GIL 竞争"""
+
+    def __init__(self, frames: list[bytes]):
+        self._frames = frames
+        self._pos = 0
+
+    @classmethod
+    def from_pcm(cls, pcm_bytes: bytes) -> "PreEncodedOpusSource":
+        frame_bytes = 3840
+        rem = len(pcm_bytes) % frame_bytes
+        if rem:
+            pcm_bytes += b"\x00" * (frame_bytes - rem)
+
+        encoder = discord_opus.Encoder(
+            application="voip",
+            bitrate=64,
+            fec=True,
+            expected_packet_loss=0.25,
+            signal_type="voice",
+        )
+        frames: list[bytes] = []
+        mv = memoryview(pcm_bytes)
+        for offset in range(0, len(pcm_bytes), frame_bytes):
+            frames.append(encoder.encode(bytes(mv[offset : offset + frame_bytes]), encoder.SAMPLES_PER_FRAME))
+        return cls(frames)
+
+    def read(self) -> bytes:
+        if self._pos >= len(self._frames):
+            return b""
+        frame = self._frames[self._pos]
+        self._pos += 1
+        return frame
+
+    def is_opus(self) -> bool:
+        return True
+
+
+class SmoothAudioPlayer(discord_player.AudioPlayer):
+    """混合 sleep + 2.5ms 精确自旋等待的高精度推流线程，修复 discord.py 首帧 39ms 延迟与连发抖动"""
+
+    def _do_run(self) -> None:
+        if os.name == "nt":
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+            except Exception:
+                pass
+
+        self.loops = 0
+        self._start = time.perf_counter()
+        client = self.client
+        play_audio = client.send_audio_packet
+        self._speak(SpeakingState.voice)
+
+        prev_send: Optional[float] = None
+        gaps_ms: list[float] = []
+
+        while not self._end.is_set():
+            if not self._resumed.is_set():
+                self.send_silence()
+                self._resumed.wait()
+                self.loops = 0
+                self._start = time.perf_counter()
+                prev_send = None
+                continue
+
+            data = self.source.read()
+            if not data:
+                if self._current_error is None:
+                    source_error = getattr(self.source, "_current_error", None)
+                    if source_error:
+                        self._current_error = source_error
+                self.stop()
+                break
+
+            if not client.is_connected():
+                connected = client.wait_until_connected(client.timeout)
+                if self._end.is_set() or not connected:
+                    return
+                self._speak(SpeakingState.voice)
+                self.loops = 0
+                self._start = time.perf_counter()
+                prev_send = None
+
+            now_send = time.perf_counter()
+            if prev_send is not None:
+                gaps_ms.append((now_send - prev_send) * 1000.0)
+            prev_send = now_send
+
+            play_audio(data, encode=not self.source.is_opus())
+            self.loops += 1
+
+            target = self._start + self.DELAY * self.loops
+            now = time.perf_counter()
+            if now - target > 0.08:
+                # 发生异常阻塞时重新锚定基准时间，避免短时间内突发连发多个语音包冲爆缓冲
+                self._start = now - self.DELAY * self.loops
+                continue
+
+            remaining = target - now
+            if remaining > 0.0025:
+                time.sleep(remaining - 0.0025)
+            while not self._end.is_set() and time.perf_counter() < target:
+                pass
+
+        if gaps_ms:
+            avg_gap = sum(gaps_ms) / len(gaps_ms)
+            max_gap = max(gaps_ms)
+            over_30 = sum(1 for g in gaps_ms if g > 30.0)
+            print(
+                f"[PLAY STATS] frames={len(gaps_ms) + 1} | avg_gap={avg_gap:.2f}ms "
+                f"| max_gap={max_gap:.2f}ms | over_30ms={over_30}"
+            )
+
+        if client.is_connected():
+            self.send_silence()
+
+
+def play_smooth(
+    vc: discord.VoiceClient,
+    source: discord.AudioSource,
+    *,
+    after: Optional[Callable[[Optional[Exception]], None]] = None,
+) -> None:
+    if not vc.is_connected():
+        raise discord.ClientException("Not connected to voice.")
+    if vc.is_playing():
+        raise discord.ClientException("Already playing audio.")
+    if not isinstance(source, discord.AudioSource):
+        raise TypeError("source must be an AudioSource")
+    if not source.is_opus():
+        vc.encoder = discord_opus.Encoder(
+            application="voip",
+            bitrate=64,
+            fec=True,
+            expected_packet_loss=0.25,
+            signal_type="voice",
+        )
+    vc._player = SmoothAudioPlayer(source, vc, after=after)
+    vc._player.start()
 
 
 class BeepSource(discord.AudioSource):
@@ -198,17 +364,16 @@ async def fetch_greeting(channel_name: str, force: bool = False) -> dict:
         return resp.json()
 
 
-async def fetch_chat_reply(message_text: str, channel_name: str = "") -> str:
+async def fetch_chat_reply(message_text: str, channel_name: str = "") -> dict:
     payload = {
         "message": message_text,
         "source": "discord",
         "channel_name": channel_name,
     }
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(f"{BRAIN_BASE_URL}/chat", json=payload)
         resp.raise_for_status()
-        data = resp.json()
-        return (data.get("reply") or "").strip()
+        return resp.json()
 
 
 async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
@@ -227,13 +392,22 @@ async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
 
             pcm_bytes = await decode_mp3_to_pcm(audio_path)
 
+            try:
+                source: discord.AudioSource = await asyncio.to_thread(
+                    PreEncodedOpusSource.from_pcm, pcm_bytes
+                )
+                print(f"[OPUS] 预编码完成: {len(source._frames)} 帧 (64kbps VOIP + FEC)")
+            except Exception as exc:
+                print(f"[OPUS WARN] 预编码失败，回退 PCM 实时编码: {exc}")
+                source = discord.PCMAudio(io.BytesIO(pcm_bytes))
+
             vc = await ensure_connected(channel)
             if vc.is_playing():
                 vc.stop()
 
-            source = discord.PCMAudio(io.BytesIO(pcm_bytes))
-            print("[PLAY] 开始从内存推流到 Discord...")
-            vc.play(
+            print("[PLAY] 开始高精度定时推流到 Discord...")
+            play_smooth(
+                vc,
                 source,
                 after=lambda e: print(f"[PLAY ERROR] {e}") if e else print("[PLAY] 播放结束"),
             )
@@ -297,24 +471,48 @@ async def on_message(message: discord.Message):
 
     try:
         async with message.channel.typing():
-            reply = await fetch_chat_reply(clean_text, channel_name=channel_name)
+            data = await fetch_chat_reply(clean_text, channel_name=channel_name)
     except Exception as exc:
-        print(f"[CHAT ERROR] {exc}")
-        await message.channel.send(f"大脑连接出错了：{exc}")
+        err_detail = str(exc).strip() or type(exc).__name__
+        print(f"[CHAT ERROR] {err_detail!r}")
+        await message.channel.send(f"大脑连接出错了：{err_detail}")
         return
 
-    if not reply:
+    reply = (data.get("reply") or "").strip()
+    attachments = data.get("attachments") or []
+    pending_actions = data.get("pending_actions") or []
+
+    if not reply and not attachments:
         return
+
+    display_text = reply
+    if pending_actions:
+        hints = "\n".join(
+            f"> 🔐 待确认操作：`{p.get('summary', '')}`（直接回复 `确认` 执行，或回复 `取消` 拒绝）"
+            for p in pending_actions
+        )
+        display_text = f"{display_text}\n{hints}".strip()
+
+    files: list[discord.File] = []
+    for att in attachments:
+        p_str = att.get("path")
+        if p_str and Path(p_str).exists():
+            files.append(discord.File(p_str))
+
+    send_kwargs: dict = {}
+    if files:
+        send_kwargs["files"] = files
 
     if is_dm or is_dedicated_channel:
-        await message.channel.send(reply)
+        await message.channel.send(display_text or None, **send_kwargs)
     else:
-        await message.reply(reply, mention_author=False)
+        await message.reply(display_text or None, mention_author=False, **send_kwargs)
     print(f"[CHAT OUT] {reply}")
 
-    voice_ch = find_user_voice_channel(TARGET_USER_ID)
-    if voice_ch is not None:
-        await speak_in_channel(voice_ch, reply)
+    if reply:
+        voice_ch = find_user_voice_channel(TARGET_USER_ID)
+        if voice_ch is not None:
+            await speak_in_channel(voice_ch, reply)
 
 
 @bot.event
@@ -364,7 +562,8 @@ async def test_beep(ctx: commands.Context):
         if vc.is_playing():
             vc.stop()
         await ctx.send("🔊 正在发 2 秒测试音...")
-        vc.play(
+        play_smooth(
+            vc,
             BeepSource(),
             after=lambda e: print(f"[BEEP ERROR] {e}") if e else print("[BEEP] 播放结束"),
         )

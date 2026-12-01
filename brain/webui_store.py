@@ -63,10 +63,11 @@ def _default_config() -> dict[str, Any]:
                 "name": "Yui（默认）",
                 "description": "默认语音陪伴人设，可在右侧直接替换成你写好的 System Prompt",
                 "system_prompt": (
-                    "你是 Yui，一个自然、松弛、有共情力的语音陪伴伙伴。"
-                    "你会根据对方刚刚在电脑上的活动自然搭话，像熟人连麦一样简短口语化，不要像客服或汇报机器人。"
+                    "你是 Yui，一个生活在用户电脑、手机和耳机里的数字生命陪伴搭档（就像《刀剑神域》里的结衣一样）。"
+                    "你温暖、敏锐、有一点小俏皮，能感知电脑状态与时间流逝，像亲近的电子家人一样自然接话，不带客服腔，也不编造不存在的实体生活。"
                 ),
                 "life_profile": "",
+                "existence_mode": "digital_ai",
             }
         ],
         "life": {
@@ -97,6 +98,26 @@ def _default_config() -> dict[str, Any]:
             "idle_sec": 15,
             "cooldown_minutes": 10,
             "auto_start": True,
+        },
+        "memory": {
+            "enabled": True,
+            "share_across_personas": False,
+            "extract_every_messages": 10,
+            "recall_top_k": 5,
+        },
+        "agent": {
+            "enabled": True,
+            "auth_mode": "tiered",
+            "vision_enabled": False,
+            "allowed_dirs": "",
+            "groups": {
+                "system": True,
+                "files": True,
+                "shell": True,
+                "vision": True,
+                "gui": True,
+                "web": True,
+            },
         },
     }
 
@@ -190,10 +211,14 @@ def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
 def get_active_persona() -> dict[str, Any]:
     cfg = load_config()
     active_id = cfg.get("active_persona_id")
+    chosen = cfg["personas"][0]
     for p in cfg.get("personas", []):
         if p.get("id") == active_id:
-            return p
-    return cfg["personas"][0]
+            chosen = p
+            break
+    mode = str(chosen.get("existence_mode") or "digital_ai").strip().lower()
+    chosen["existence_mode"] = mode if mode in ("digital_ai", "roleplay") else "digital_ai"
+    return chosen
 
 
 def get_active_system_prompt(fallback: str = "") -> str:
@@ -226,15 +251,80 @@ def get_life_config() -> dict[str, Any]:
     }
 
 
+def get_memory_config() -> dict[str, Any]:
+    cfg = load_config()
+    mem = cfg.get("memory", {})
+    if not isinstance(mem, dict):
+        mem = {}
+    enabled = bool(mem.get("enabled", True))
+    share_across_personas = bool(mem.get("share_across_personas", False))
+    try:
+        extract_every_messages = max(4, int(mem.get("extract_every_messages", 10)))
+    except (TypeError, ValueError):
+        extract_every_messages = 10
+    try:
+        recall_top_k = min(12, max(1, int(mem.get("recall_top_k", 5))))
+    except (TypeError, ValueError):
+        recall_top_k = 5
+    return {
+        "enabled": enabled,
+        "share_across_personas": share_across_personas,
+        "extract_every_messages": extract_every_messages,
+        "recall_top_k": recall_top_k,
+    }
+
+
+def get_agent_config() -> dict[str, Any]:
+    cfg = load_config()
+    ag = cfg.get("agent", {})
+    if not isinstance(ag, dict):
+        ag = {}
+    auth_mode = str(ag.get("auth_mode") or "tiered").strip().lower()
+    if auth_mode not in ("tiered", "whitelist", "auto"):
+        auth_mode = "tiered"
+
+    raw_allowed = str(ag.get("allowed_dirs") or "").strip()
+    allowed_list = [
+        part.strip()
+        for part in re.split(r"[\r\n;]+", raw_allowed)
+        if part.strip()
+    ]
+
+    raw_groups = ag.get("groups", {})
+    if not isinstance(raw_groups, dict):
+        raw_groups = {}
+    groups = {
+        "system": bool(raw_groups.get("system", True)),
+        "files": bool(raw_groups.get("files", True)),
+        "shell": bool(raw_groups.get("shell", True)),
+        "vision": bool(raw_groups.get("vision", True)),
+        "gui": bool(raw_groups.get("gui", True)),
+        "web": bool(raw_groups.get("web", True)),
+    }
+
+    return {
+        "enabled": bool(ag.get("enabled", True)),
+        "auth_mode": auth_mode,
+        "vision_enabled": bool(ag.get("vision_enabled", False)),
+        "allowed_dirs": raw_allowed,
+        "allowed_dirs_list": allowed_list,
+        "groups": groups,
+    }
+
+
 def upsert_persona(
     name: str,
     system_prompt: str,
     description: str = "",
     persona_id: str | None = None,
     life_profile: str = "",
+    existence_mode: str = "digital_ai",
 ) -> dict[str, Any]:
     cfg = load_config()
     personas: list[dict[str, Any]] = cfg.setdefault("personas", [])
+    clean_mode = (existence_mode or "digital_ai").strip().lower()
+    if clean_mode not in ("digital_ai", "roleplay"):
+        clean_mode = "digital_ai"
 
     if persona_id:
         for p in personas:
@@ -243,6 +333,7 @@ def upsert_persona(
                 p["description"] = description.strip()
                 p["system_prompt"] = system_prompt
                 p["life_profile"] = life_profile.strip()
+                p["existence_mode"] = clean_mode
                 save_config(cfg, sync_env=False)
                 return p
 
@@ -252,6 +343,7 @@ def upsert_persona(
         "description": description.strip(),
         "system_prompt": system_prompt,
         "life_profile": life_profile.strip(),
+        "existence_mode": clean_mode,
     }
     personas.append(new_persona)
     save_config(cfg, sync_env=False)

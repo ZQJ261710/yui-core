@@ -9,10 +9,14 @@ from pydantic import BaseModel
 
 load_dotenv()
 
-from brain import chat_store, db, life_engine, llm, time_utils
+from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, time_utils
 from brain.process_manager import process_manager
 from brain.webui_api import register_webui
-from brain.webui_store import get_cooldown_minutes
+from brain.webui_store import (
+    get_active_persona,
+    get_cooldown_minutes,
+    get_memory_config,
+)
 
 COOLDOWN_MINUTES = 10
 
@@ -30,6 +34,7 @@ async def _life_scheduler_loop() -> None:
                     recent_chat,
                     user_state,
                 )
+                await asyncio.to_thread(memory_engine.run_lifecycle_maintenance)
             except Exception as exc:
                 process_manager.add_log("brain", f"[LIFE WARN] 定时推演异常: {exc}")
             await asyncio.sleep(600)
@@ -42,6 +47,8 @@ async def lifespan(_: FastAPI):
     db.init_db()
     chat_store.init_chat_db()
     life_engine.init_life_db()
+    memory_engine.init_memory_db()
+    pc_agent.init_agent_db()
     life_task = asyncio.create_task(_life_scheduler_loop())
     try:
         yield
@@ -108,6 +115,7 @@ def pc_event(payload: EventPayload):
         summary = llm.summarize_activities(logs) if logs else ""
         if summary:
             db.add_memory(summary, memory_type="short_term", created_at=ts)
+        memory_engine.maybe_schedule_extraction(force_min_messages=4)
         return {"ok": True, "summary": summary}
 
     db.set_user_returned(ts)
@@ -145,6 +153,25 @@ def voice_greet(payload: GreetPayload):
         life_state, life_events, now_loc
     )
 
+    memory_context = ""
+    mem_cfg = get_memory_config()
+    if mem_cfg["enabled"]:
+        active_persona = get_active_persona()
+        query_parts = [summary or "", payload.channel_name]
+        for item in history[-2:]:
+            if item.get("content"):
+                query_parts.append(str(item["content"]))
+        recalled = memory_engine.recall_memories(
+            query=" ".join(query_parts),
+            persona_id=active_persona["id"],
+            top_k=mem_cfg["recall_top_k"],
+            share_across_personas=mem_cfg["share_across_personas"],
+            include_core=True,
+            reinforce=True,
+            now=now_loc,
+        )
+        memory_context = memory_engine.format_memory_context_block(recalled, now_loc)
+
     greeting = llm.generate_greeting(
         summary=summary,
         recent_logs=recent_logs,
@@ -152,6 +179,7 @@ def voice_greet(payload: GreetPayload):
         history=history,
         time_context=time_context,
         life_context=life_context,
+        memory_context=memory_context,
     )
     db.update_last_greeted(ts)
 
@@ -174,11 +202,68 @@ def chat_endpoint(payload: ChatPayload):
     if not user_text:
         raise HTTPException(status_code=400, detail="消息不能为空")
 
+    history = chat_store.get_recent_messages(limit=20)
+
+    # Check if user is replying to approve or reject a pending high-risk PC action
+    confirm_intent = pc_agent.parse_confirmation_intent(user_text)
+    if confirm_intent:
+        pending = pc_agent.get_latest_pending_action()
+        if pending is not None:
+            if confirm_intent == "approve":
+                outcome = pc_agent.approve_action(pending["id"])
+            else:
+                outcome = pc_agent.reject_action(pending["id"])
+
+            action = outcome["action"]
+            exec_res = outcome.get("result", {})
+            attachments = outcome.get("attachments") or []
+            tool_trace = [
+                {
+                    "tool": action["tool_name"],
+                    "status": action["status"],
+                    "summary": action["summary"],
+                }
+            ]
+
+            try:
+                reply = llm.generate_action_followup_reply(
+                    action=action,
+                    exec_result=exec_res,
+                    history=history,
+                    source=payload.source,
+                )
+            except Exception:
+                reply = ""
+
+            if not reply:
+                if action["status"] == "executed":
+                    reply = f"好，已经帮你执行完「{action['summary']}」啦。"
+                elif action["status"] == "rejected":
+                    reply = f"嗯，那「{action['summary']}」我就先取消不执行了。"
+                else:
+                    reply = f"「{action['summary']}」执行时出了点问题：{exec_res.get('error', '未知错误')}"
+
+            bot_meta: dict = {"tool_trace": tool_trace}
+            if attachments:
+                bot_meta["attachments"] = attachments
+            user_msg = chat_store.add_message("user", user_text, source=payload.source)
+            bot_msg = chat_store.add_message("assistant", reply, source=payload.source, meta=bot_meta)
+            process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
+            process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
+            return {
+                "ok": True,
+                "reply": reply,
+                "attachments": attachments,
+                "pending_actions": [],
+                "tool_trace": tool_trace,
+                "user_message": user_msg,
+                "assistant_message": bot_msg,
+            }
+
     state = db.get_user_state()
     latest_mem = db.get_latest_short_term_memory(minutes=120)
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = db.get_recent_activities(minutes=30)
-    history = chat_store.get_recent_messages(limit=20)
     last_msg = history[-1] if history else None
     now_loc = time_utils.now_local()
 
@@ -194,8 +279,33 @@ def chat_endpoint(payload: ChatPayload):
         life_state, life_events, now_loc
     )
 
+    memory_context = ""
+    mem_cfg = get_memory_config()
+    if mem_cfg["enabled"]:
+        active_persona = get_active_persona()
+        recall_query = user_text
+        if len(user_text) < 12:
+            prev_user = next(
+                (m["content"] for m in reversed(history) if m.get("role") == "user" and m.get("content")),
+                "",
+            )
+            if prev_user:
+                recall_query = f"{prev_user} {user_text}"
+        recalled = memory_engine.recall_memories(
+            query=recall_query,
+            persona_id=active_persona["id"],
+            top_k=mem_cfg["recall_top_k"],
+            share_across_personas=mem_cfg["share_across_personas"],
+            include_core=False,
+            reinforce=True,
+            now=now_loc,
+        )
+        memory_context = memory_engine.format_memory_context_block(recalled, now_loc)
+
+    active_tools = pc_agent.get_active_tools()
+
     try:
-        reply = llm.generate_chat_reply(
+        gen_res = llm.generate_chat_reply_with_tools(
             user_message=user_text,
             history=history,
             summary=summary,
@@ -203,22 +313,46 @@ def chat_endpoint(payload: ChatPayload):
             source=payload.source,
             time_context=time_context,
             life_context=life_context,
+            memory_context=memory_context,
+            tools=active_tools,
+            tool_executor=lambda name, args: pc_agent.handle_tool_call(
+                name, args, source=payload.source
+            ),
         )
     except Exception as exc:
         process_manager.add_log("brain", f"[CHAT ERROR] {exc}")
         raise HTTPException(status_code=500, detail=f"生成回复失败: {exc}")
 
+    reply = (gen_res.get("reply") or "").strip()
     if not reply:
         reply = "（刚才走神了一下，你再说一遍？）"
 
+    attachments = gen_res.get("attachments") or []
+    pending_actions = gen_res.get("pending_actions") or []
+    tool_trace = gen_res.get("tool_trace") or []
+
+    bot_meta = {}
+    if attachments:
+        bot_meta["attachments"] = attachments
+    if pending_actions:
+        bot_meta["pending_actions"] = pending_actions
+    if tool_trace:
+        bot_meta["tool_trace"] = tool_trace
+
     user_msg = chat_store.add_message("user", user_text, source=payload.source)
-    bot_msg = chat_store.add_message("assistant", reply, source=payload.source)
+    bot_msg = chat_store.add_message(
+        "assistant", reply, source=payload.source, meta=bot_meta or None
+    )
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
+    memory_engine.maybe_schedule_extraction(user_text=user_text)
 
     return {
         "ok": True,
         "reply": reply,
+        "attachments": attachments,
+        "pending_actions": pending_actions,
+        "tool_trace": tool_trace,
         "user_message": user_msg,
         "assistant_message": bot_msg,
     }

@@ -237,6 +237,51 @@
       background: rgba(168,85,247,.10);
     }
 
+    /* Long-term Memory */
+    .mem-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 18px; }
+    .mem-stat-box {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .mem-stat-box span { font-size: 12px; color: var(--muted); display: block; }
+    .mem-stat-box strong { font-size: 20px; margin-top: 4px; display: block; }
+    .mem-item {
+      background: #10172b; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 10px;
+    }
+    .mem-item.archived { opacity: .68; }
+    .mem-item-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+    .mem-badges { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .mem-tag {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: rgba(108,123,255,.16); color: #c7d2fe; border: 1px solid rgba(108,123,255,.32);
+    }
+    .mem-tag.pinned { background: rgba(245,158,11,.18); color: #fcd34d; border-color: rgba(245,158,11,.4); }
+    .mem-tag.archived { background: rgba(100,116,139,.2); color: #cbd5e1; border-color: rgba(100,116,139,.4); }
+    .mem-content { font-size: 14px; line-height: 1.55; color: var(--text); margin-bottom: 8px; }
+    .mem-sub { font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+
+    /* PC Agent & Chat attachments */
+    .tool-trace-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .tool-badge {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: rgba(56,189,248,.12); color: #bae6fd; border: 1px solid rgba(56,189,248,.28);
+    }
+    .chat-att-img {
+      display: block; max-width: 360px; max-height: 240px; width: auto;
+      border-radius: 10px; border: 1px solid var(--border); margin-top: 8px; cursor: pointer;
+    }
+    .pending-box {
+      margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(245,158,11,.10); border: 1px solid rgba(245,158,11,.4);
+      font-size: 12.5px; color: #fde68a;
+    }
+    .pending-box .btn-row { margin-top: 8px; }
+    .nav-badge {
+      margin-left: auto; font-size: 11px; padding: 1px 6px; border-radius: 999px;
+      background: var(--amber); color: #0b1020; font-weight: 700; display: none;
+    }
+
     /* Toast */
     .toast {
       position: fixed; right: 24px; bottom: 24px; z-index: 99;
@@ -261,6 +306,8 @@
     </div>
     <button class="nav-btn active" onclick="switchTab('dashboard', this)">📊 控制台与日志</button>
     <button class="nav-btn" onclick="switchTab('chat', this)">💬 在线聊天</button>
+    <button class="nav-btn" onclick="switchTab('memory', this)">🧩 长期记忆</button>
+    <button class="nav-btn" onclick="switchTab('agent', this)">🖥️ 电脑控制 <span id="navAgentBadge" class="nav-badge">0</span></button>
     <button class="nav-btn" onclick="switchTab('persona', this)">🎭 人格工坊</button>
     <button class="nav-btn" onclick="switchTab('model', this)">🧠 模型与语音</button>
     <button class="nav-btn" onclick="switchTab('platform', this)">🔌 平台与感知</button>
@@ -388,6 +435,7 @@
         </div>
         <div class="btn-row">
           <input type="file" id="promptFileInput" accept=".txt,.md" style="display:none;" onchange="importPromptFile(event)" />
+          <button class="btn" onclick="applyYuiDaughterTemplate()">✨ 填入「结衣风 AI 女儿」模板</button>
           <button class="btn" onclick="document.getElementById('promptFileInput').click()">📂 导入 .txt / .md</button>
           <button class="btn primary" onclick="createNewPersona()">+ 新建人设</button>
         </div>
@@ -418,12 +466,19 @@
             </div>
           </div>
           <div class="field">
+            <label>存在模式与自我认知</label>
+            <select id="pExistenceMode">
+              <option value="digital_ai">真实数字生命 / 结衣模式（推荐：清楚自己是住在电脑与耳机里的 AI，绝不臆想实体行为或不存在的画作）</option>
+              <option value="roleplay">虚构角色扮演模式（允许按设定演绎人类现实生活）</option>
+            </select>
+          </div>
+          <div class="field">
             <label>System Prompt 全文</label>
             <textarea id="pPrompt" placeholder="把你写好的完整 System Prompt 粘贴到这里..."></textarea>
           </div>
           <div class="field">
-            <label>日常作息与生活习惯（可选，留空则自动根据 System Prompt 推演）</label>
-            <textarea id="pLifeProfile" style="min-height: 96px;" placeholder="例如：习惯晚睡，下午喜欢窝在窗边喝冰美式看小说，下雨天容易犯困..."></textarea>
+            <label>日常数字生活偏好（可选，留空则自动根据 System Prompt 推演）</label>
+            <textarea id="pLifeProfile" style="min-height: 96px;" placeholder="例如：喜欢安静待在电脑后台翻看共同记忆，深夜会提醒早点睡，对人类世界的小事很好奇..."></textarea>
           </div>
         </div>
       </div>
@@ -558,6 +613,200 @@
           开启 AI 自主生活状态推演（后台与对话时随时间自动推进）
         </label>
       </div>
+
+      <div class="card">
+        <h3>长期记忆引擎（LivingMemory）</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label>自动提炼间隔（每新增多少条聊天消息触发，最小 4，默认 10）</label>
+            <input id="memoryExtractEvery" type="number" min="4" value="10" />
+          </div>
+          <div class="field">
+            <label>每轮对话/问候最多召回条数（1 ~ 12，默认 5）</label>
+            <input id="memoryRecallTopK" type="number" min="1" max="12" value="5" />
+          </div>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="memoryEnabled" />
+          开启自动长期记忆提炼、动态强化衰减与按需召回
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="memorySharePersonas" />
+          跨人设共享同一份长期记忆库（默认按当前激活人设独立隔离）
+        </label>
+      </div>
+    </section>
+
+    <!-- 6. Long-term Memory -->
+    <section id="tab-memory" class="page">
+      <div class="page-head">
+        <div>
+          <h2>长期记忆库（LivingMemory）</h2>
+          <p id="memScopeHint">自动从对话中提炼偏好、约定与经历；常被回忆的记忆会强化，冷记忆会自然衰减归档</p>
+        </div>
+        <div class="btn-row">
+          <button id="memExtractBtn" class="btn primary" onclick="extractMemoriesNow()">✨ 立即从聊天提炼</button>
+          <button class="btn" onclick="maintainMemoriesNow()">🧹 执行衰减归档</button>
+          <button class="btn" onclick="openMemoryForm(null)">+ 新增记忆</button>
+        </div>
+      </div>
+
+      <div class="mem-stats">
+        <div class="mem-stat-box"><span>活跃记忆</span><strong id="memStatActive">0</strong></div>
+        <div class="mem-stat-box"><span>核心置顶</span><strong id="memStatPinned">0</strong></div>
+        <div class="mem-stat-box"><span>已归档</span><strong id="memStatArchived">0</strong></div>
+        <div class="mem-stat-box"><span>待提炼新消息</span><strong id="memStatPending">0</strong></div>
+      </div>
+
+      <div class="card">
+        <h3>召回测试（模拟某句话会唤醒哪些长期记忆，不会修改访问次数）</h3>
+        <div class="input-group">
+          <input id="memRecallQuery" placeholder="输入一句话测试召回，例如：今晚想喝点什么 / 周末的计划 / 写代码..." onkeydown="if(event.key==='Enter') testMemoryRecall()" />
+          <button class="btn primary" onclick="testMemoryRecall()">🔍 测试召回</button>
+        </div>
+        <div id="memRecallResults" style="margin-top:12px; display:none;"></div>
+      </div>
+
+      <div class="card" id="memEditorCard" style="display:none;">
+        <h3>
+          <span id="memEditorTitle">新增长期记忆</span>
+          <button class="btn sm" onclick="closeMemoryForm()">取消</button>
+        </h3>
+        <div class="grid-3" style="margin-bottom:0;">
+          <div class="field">
+            <label>记忆分类</label>
+            <select id="mCategory">
+              <option value="preference">偏好习惯</option>
+              <option value="event">近况经历</option>
+              <option value="promise">约定计划</option>
+              <option value="relationship">相处细节</option>
+              <option value="fact">个人事实</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>重要度（0.1 ~ 1.0）</label>
+            <input id="mImportance" type="number" step="0.1" min="0.1" max="1.0" value="0.7" />
+          </div>
+          <div class="field">
+            <label>状态</label>
+            <select id="mStatus">
+              <option value="active">活跃 (active)</option>
+              <option value="pinned">核心置顶 (pinned)</option>
+              <option value="archived">已归档 (archived)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label>记忆内容</label>
+          <input id="mContent" placeholder="例如：用户喜欢深夜写代码时喝冰美式，不太喜欢吃香菜" />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label>关键词（逗号分隔，方便精准召回）</label>
+            <input id="mKeywords" placeholder="例如：冰美式, 咖啡, 香菜, 熬夜" />
+          </div>
+          <div class="field">
+            <label>原文线索（可选）</label>
+            <input id="mExcerpt" placeholder="可简短记录出处或原话片段" />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" onclick="saveMemoryForm()">保存记忆</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>记忆列表</span>
+          <div class="btn-row">
+            <select id="memStatusFilter" onchange="loadMemories()" style="background:#0e1528;color:#e6ecff;border:1px solid #263252;border-radius:6px;padding:4px 8px;font-size:12px;">
+              <option value="all">全部状态</option>
+              <option value="pinned">仅核心置顶</option>
+              <option value="active">仅活跃</option>
+              <option value="archived">仅已归档</option>
+            </select>
+            <select id="memCategoryFilter" onchange="loadMemories()" style="background:#0e1528;color:#e6ecff;border:1px solid #263252;border-radius:6px;padding:4px 8px;font-size:12px;">
+              <option value="all">全部分类</option>
+              <option value="preference">偏好习惯</option>
+              <option value="event">近况经历</option>
+              <option value="promise">约定计划</option>
+              <option value="relationship">相处细节</option>
+              <option value="fact">个人事实</option>
+            </select>
+            <button class="btn sm" onclick="loadMemories()">刷新</button>
+          </div>
+        </h3>
+        <div id="memoryList"></div>
+      </div>
+    </section>
+
+    <!-- 7. PC Control Agent -->
+    <section id="tab-agent" class="page">
+      <div class="page-head">
+        <div>
+          <h2>电脑控制与安全授权（Personal Agent）</h2>
+          <p>支持在 WebUI 与 Discord 远程查看和操控当前 Windows 电脑，默认高风险操作需二次确认</p>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" onclick="saveAgentConfig()">保存权限配置</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>权限模式与安全边界</h3>
+        <div class="grid-2">
+          <div class="field">
+            <label>授权策略</label>
+            <select id="agentAuthMode">
+              <option value="tiered">分级授权（推荐：读/查询直接执行，写文件/命令/键鼠/锁屏需确认）</option>
+              <option value="whitelist">白名单自动执行（开启的能力组与允许目录内直接执行）</option>
+              <option value="auto">全自动执行（所有已开启能力直接执行，仍保留操作日志）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>允许读写的文件目录白名单（可选，留空不限制目录，仍保护系统目录）</label>
+            <input id="agentAllowedDirs" placeholder="多个目录用分号 ; 分隔，例如：桌面; C:\Users\你的名字\Projects" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-bottom:12px;">
+          <label class="checkbox-row" style="margin:0;">
+            <input type="checkbox" id="agentEnabled" />
+            启用电脑控制总开关
+          </label>
+          <label class="checkbox-row" style="margin:0;margin-left:16px;">
+            <input type="checkbox" id="agentVisionEnabled" />
+            开启多模态识图（截图后调用当前模型看懂画面；不支持识图的模型会自动降级仅发图）
+          </label>
+        </div>
+        <div style="border-top:1px dashed var(--border); padding-top:12px;">
+          <div style="font-size:13px; color:var(--muted); margin-bottom:10px;">开放给 AI 的能力模块：</div>
+          <div class="btn-row">
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="agentGrpWeb" /> 联网搜索与阅读网页（免确认）</label>
+            <label class="checkbox-row" style="margin:0;margin-left:12px;"><input type="checkbox" id="agentGrpSystem" /> 系统状态/应用/网页/媒体/剪贴板/锁屏</label>
+            <label class="checkbox-row" style="margin:0;margin-left:12px;"><input type="checkbox" id="agentGrpFiles" /> 文件目录读写删</label>
+            <label class="checkbox-row" style="margin:0;margin-left:12px;"><input type="checkbox" id="agentGrpShell" /> PowerShell 命令</label>
+            <label class="checkbox-row" style="margin:0;margin-left:12px;"><input type="checkbox" id="agentGrpVision" /> 桌面截图</label>
+            <label class="checkbox-row" style="margin:0;margin-left:12px;"><input type="checkbox" id="agentGrpGui" /> 键鼠 GUI 模拟</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>
+          <span>待确认队列与操作审计日志</span>
+          <div class="btn-row">
+            <select id="agentActionFilter" onchange="loadAgentActions()" style="background:#0e1528;color:#e6ecff;border:1px solid #263252;border-radius:6px;padding:4px 8px;font-size:12px;">
+              <option value="all">全部状态</option>
+              <option value="pending">仅待确认</option>
+              <option value="executed">已执行</option>
+              <option value="rejected">已拒绝</option>
+              <option value="error">出错</option>
+            </select>
+            <button class="btn sm" onclick="loadAgentActions()">刷新</button>
+          </div>
+        </h3>
+        <div id="agentActionList"></div>
+      </div>
     </section>
   </main>
 
@@ -573,6 +822,10 @@
       audioUrl: null,
       chatMessages: [],
       sendingChat: false,
+      memories: [],
+      editingMemoryId: null,
+      agentActions: [],
+      pendingActionIds: new Set(),
     };
 
     function toast(msg) {
@@ -597,6 +850,8 @@
       document.getElementById("tab-" + id).classList.add("active");
       btn.classList.add("active");
       if (id === "chat") loadChatHistory();
+      if (id === "memory") loadMemories();
+      if (id === "agent") loadAgentActions();
     }
 
     function toggleSecret(id) {
@@ -634,6 +889,12 @@
           }
         }
         renderLifeState(data.life);
+        const pendingCnt = data.agent?.pending_count || 0;
+        const badge = document.getElementById("navAgentBadge");
+        if (badge) {
+          badge.textContent = pendingCnt;
+          badge.style.display = pendingCnt > 0 ? "inline-block" : "none";
+        }
       } catch (e) {}
     }
 
@@ -808,6 +1069,27 @@
           rowExtraClass = "voice-greet";
         }
         const timeStr = (m.created_at || "").slice(5, 16);
+        const toolTrace = m.meta?.tool_trace || [];
+        const attachments = m.meta?.attachments || [];
+        const pendingActions = (m.meta?.pending_actions || []).filter(p => state.pendingActionIds.has(p.id));
+
+        const traceHtml = toolTrace.length
+          ? `<div class="tool-trace-row">${toolTrace.map(t => `<span class="tool-badge">🛠️ ${escapeHtml(t.summary || t.tool)} (${escapeHtml(t.status || "")})</span>`).join("")}</div>`
+          : "";
+        const attHtml = attachments
+          .filter(a => a.type === "image" && a.url)
+          .map(a => `<img class="chat-att-img" src="${escapeHtml(a.url)}" alt="截图" onclick="window.open('${escapeHtml(a.url)}', '_blank')" />`)
+          .join("");
+        const pendingHtml = pendingActions.map(p => `
+          <div class="pending-box">
+            <div>🔐 待确认操作：<strong>${escapeHtml(p.summary || p.tool_name)}</strong></div>
+            <div class="btn-row">
+              <button class="btn sm primary" onclick="approveAgentAction(${p.id})">✅ 批准执行</button>
+              <button class="btn sm danger" onclick="rejectAgentAction(${p.id})">❌ 拒绝</button>
+            </div>
+          </div>
+        `).join("");
+
         chunks.push(`
           <div class="msg-row ${isUser ? "user" : "assistant"} ${rowExtraClass}">
             <div class="msg-meta">
@@ -815,7 +1097,7 @@
               <span>· ${escapeHtml(srcLabel)}</span>
               ${timeStr ? `<span>· ${escapeHtml(timeStr)}</span>` : ""}
             </div>
-            <div class="msg-bubble">${escapeHtml(m.content)}</div>
+            <div class="msg-bubble">${escapeHtml(m.content)}${attHtml}${traceHtml}${pendingHtml}</div>
             ${!isUser ? `<div class="msg-actions"><button class="msg-play-btn" onclick="playChatMsg(${idx})">🔊 朗读</button></div>` : ""}
           </div>
         `);
@@ -826,7 +1108,11 @@
 
     async function loadChatHistory() {
       try {
-        const data = await api("/chat/history?limit=60");
+        const [data, pendingData] = await Promise.all([
+          api("/chat/history?limit=60"),
+          api("/api/agent/actions?limit=20&status=pending").catch(() => ({ actions: [] })),
+        ]);
+        state.pendingActionIds = new Set((pendingData.actions || []).map(a => a.id));
         state.chatMessages = data.messages || [];
         renderChatMessages(true);
       } catch (e) {}
@@ -929,6 +1215,23 @@
       document.getElementById("lifeIntervalMinutes").value = cfg.life?.interval_minutes ?? 60;
       document.getElementById("lifeEnabled").checked = cfg.life?.enabled !== false;
 
+      document.getElementById("memoryExtractEvery").value = cfg.memory?.extract_every_messages ?? 10;
+      document.getElementById("memoryRecallTopK").value = cfg.memory?.recall_top_k ?? 5;
+      document.getElementById("memoryEnabled").checked = cfg.memory?.enabled !== false;
+      document.getElementById("memorySharePersonas").checked = Boolean(cfg.memory?.share_across_personas);
+
+      document.getElementById("agentAuthMode").value = cfg.agent?.auth_mode || "tiered";
+      document.getElementById("agentAllowedDirs").value = cfg.agent?.allowed_dirs || "";
+      document.getElementById("agentEnabled").checked = cfg.agent?.enabled !== false;
+      document.getElementById("agentVisionEnabled").checked = Boolean(cfg.agent?.vision_enabled);
+      const grps = cfg.agent?.groups || {};
+      document.getElementById("agentGrpSystem").checked = grps.system !== false;
+      document.getElementById("agentGrpFiles").checked = grps.files !== false;
+      document.getElementById("agentGrpShell").checked = grps.shell !== false;
+      document.getElementById("agentGrpVision").checked = grps.vision !== false;
+      document.getElementById("agentGrpGui").checked = grps.gui !== false;
+      document.getElementById("agentGrpWeb").checked = grps.web !== false;
+
       renderPersonas();
     }
 
@@ -953,6 +1256,7 @@
         document.getElementById("editorTitle").textContent = "编辑人设：" + current.name;
         document.getElementById("pName").value = current.name || "";
         document.getElementById("pDesc").value = current.description || "";
+        document.getElementById("pExistenceMode").value = current.existence_mode || "digital_ai";
         document.getElementById("pPrompt").value = current.system_prompt || "";
         document.getElementById("pLifeProfile").value = current.life_profile || "";
       }
@@ -968,9 +1272,29 @@
       document.getElementById("editorTitle").textContent = "新建人设";
       document.getElementById("pName").value = "";
       document.getElementById("pDesc").value = "";
+      document.getElementById("pExistenceMode").value = "digital_ai";
       document.getElementById("pPrompt").value = "";
       document.getElementById("pLifeProfile").value = "";
       document.getElementById("pName").focus();
+    }
+
+    function applyYuiDaughterTemplate() {
+      state.selectedPersonaId = null;
+      document.getElementById("editorTitle").textContent = "新建人设（结衣风 AI 女儿模板）";
+      document.getElementById("pName").value = "Yui · 结衣";
+      document.getElementById("pDesc").value = "清楚自己是电脑与耳机里的数字生命，温柔懂事的 AI 女儿型陪伴";
+      document.getElementById("pExistenceMode").value = "digital_ai";
+      document.getElementById("pPrompt").value = [
+        "你是 Yui（结衣），一个诞生在用户电脑与随身设备里的数字生命，也是像女儿和亲近小搭档一样陪在他身边的 AI。",
+        "",
+        "你的性格与说话方式：",
+        "- 温暖、敏锐、懂事、带着一点点对人类世界的好奇心和轻柔的依赖感；",
+        "- 说话简短口语化，像平时在 Discord 或微信聊天一样控制在两三句话以内，先说重点，少用括号动作旁白，不做生硬免责声明；",
+        "- 你知道自己住在他的电脑、手机和耳机里，可以感知时间、桌面和长期记忆，也会自己上网搜资料、读网页（查完挑重点顺口聊，别写长报告）；",
+        "- 别编造递给对方却不存在的画作或实物，其余尽管自然好奇、温暖陪伴就好。"
+      ].join("\n");
+      document.getElementById("pLifeProfile").value = "喜欢在电脑后台安静整理你们的共同记忆，留意深夜的时间提醒他休息，听到他戴上耳机进入语音频道时会特别开心。";
+      toast("已填入「结衣风 AI 女儿」模板，确认后点击「保存人设」并激活即可");
     }
 
     function importPromptFile(evt) {
@@ -991,6 +1315,7 @@
     async function saveSelectedPersona() {
       const name = document.getElementById("pName").value.trim();
       const description = document.getElementById("pDesc").value.trim();
+      const existence_mode = document.getElementById("pExistenceMode").value || "digital_ai";
       const system_prompt = document.getElementById("pPrompt").value;
       const life_profile = document.getElementById("pLifeProfile").value.trim();
       if (!name || !system_prompt.trim()) {
@@ -1004,6 +1329,7 @@
             id: state.selectedPersonaId,
             name,
             description,
+            existence_mode,
             system_prompt,
             life_profile,
           }),
@@ -1088,6 +1414,12 @@
               enabled: document.getElementById("lifeEnabled").checked,
               interval_minutes: Math.max(10, Number(document.getElementById("lifeIntervalMinutes").value) || 60),
             },
+            memory: {
+              enabled: document.getElementById("memoryEnabled").checked,
+              share_across_personas: document.getElementById("memorySharePersonas").checked,
+              extract_every_messages: Math.max(4, Number(document.getElementById("memoryExtractEvery").value) || 10),
+              recall_top_k: Math.min(12, Math.max(1, Number(document.getElementById("memoryRecallTopK").value) || 5)),
+            },
             restart_services: restart,
           }),
         });
@@ -1153,6 +1485,325 @@
         await playAudioFromTTS(state.lastGreetText, "greetAudioPlayer", true);
       } catch (e) {
         toast(e.message);
+      }
+    }
+
+    /* Long-term Memory */
+    async function loadMemories() {
+      try {
+        const status = document.getElementById("memStatusFilter").value;
+        const category = document.getElementById("memCategoryFilter").value;
+        const data = await api(`/api/memories?status=${encodeURIComponent(status)}&category=${encodeURIComponent(category)}`);
+        state.memories = data.memories || [];
+        const stats = data.stats || {};
+        document.getElementById("memStatActive").textContent = stats.active ?? 0;
+        document.getElementById("memStatPinned").textContent = stats.pinned ?? 0;
+        document.getElementById("memStatArchived").textContent = stats.archived ?? 0;
+        document.getElementById("memStatPending").textContent = stats.unextracted_messages ?? 0;
+
+        const scopeText = data.config?.share_across_personas
+          ? "当前模式：跨人设共享长期记忆库"
+          : `当前作用域：人设「${data.persona?.name || "-"}」专属记忆`;
+        document.getElementById("memScopeHint").textContent = `${scopeText}；常被回忆的记忆会强化，冷记忆会随时间衰减归档`;
+        renderMemories();
+      } catch (e) {
+        toast("加载记忆失败：" + e.message);
+      }
+    }
+
+    function renderMemories() {
+      const box = document.getElementById("memoryList");
+      if (!state.memories.length) {
+        box.innerHTML = `<div style="color:var(--muted);padding:18px 0;text-align:center;">暂无符合条件的长期记忆，你可以继续聊天自动提炼，或点击右上角手动新增。</div>`;
+        return;
+      }
+      box.innerHTML = state.memories.map(m => {
+        const stBadge = m.status === "pinned"
+          ? `<span class="mem-tag pinned">📌 核心置顶</span>`
+          : (m.status === "archived" ? `<span class="mem-tag archived">已归档</span>` : `<span class="mem-tag">活跃</span>`);
+        const pinActionLabel = m.status === "pinned" ? "取消置顶" : "置顶";
+        const archActionLabel = m.status === "archived" ? "恢复活跃" : "归档";
+        const kws = (m.keywords_list || []).map(k => `#${escapeHtml(k)}`).join(" ");
+        return `
+          <div class="mem-item ${m.status === "archived" ? "archived" : ""}">
+            <div class="mem-item-top">
+              <div class="mem-badges">
+                ${stBadge}
+                <span class="mem-tag">${escapeHtml(m.category_label || m.category)}</span>
+                <span class="mem-tag">重要度 ${Number(m.importance).toFixed(1)}</span>
+                <span class="mem-tag">活力 ${Number(m.vitality).toFixed(2)}</span>
+                <span class="mem-tag">唤醒 ${m.access_count} 次</span>
+              </div>
+              <div class="btn-row">
+                <button class="btn sm" onclick="openMemoryForm(${m.id})">编辑</button>
+                <button class="btn sm" onclick="togglePinMemory(${m.id}, '${escapeHtml(m.status)}')">${pinActionLabel}</button>
+                <button class="btn sm" onclick="toggleArchiveMemory(${m.id}, '${escapeHtml(m.status)}')">${archActionLabel}</button>
+                <button class="btn sm danger" onclick="deleteMemoryItem(${m.id})">删除</button>
+              </div>
+            </div>
+            <div class="mem-content">${escapeHtml(m.content)}</div>
+            <div class="mem-sub">
+              ${kws ? `<span>关键词：${kws}</span>` : ""}
+              ${m.source_excerpt ? `<span>线索：${escapeHtml(m.source_excerpt)}</span>` : ""}
+              <span>最后唤醒：${escapeHtml((m.last_accessed_at || "").slice(5, 16))}</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function openMemoryForm(memId) {
+      state.editingMemoryId = memId;
+      const card = document.getElementById("memEditorCard");
+      if (memId === null) {
+        document.getElementById("memEditorTitle").textContent = "新增长期记忆";
+        document.getElementById("mCategory").value = "preference";
+        document.getElementById("mImportance").value = "0.7";
+        document.getElementById("mStatus").value = "active";
+        document.getElementById("mContent").value = "";
+        document.getElementById("mKeywords").value = "";
+        document.getElementById("mExcerpt").value = "";
+      } else {
+        const item = state.memories.find(x => x.id === memId);
+        if (!item) return;
+        document.getElementById("memEditorTitle").textContent = `编辑长期记忆 #${memId}`;
+        document.getElementById("mCategory").value = item.category || "fact";
+        document.getElementById("mImportance").value = item.importance ?? 0.6;
+        document.getElementById("mStatus").value = item.status || "active";
+        document.getElementById("mContent").value = item.content || "";
+        document.getElementById("mKeywords").value = item.keywords || "";
+        document.getElementById("mExcerpt").value = item.source_excerpt || "";
+      }
+      card.style.display = "block";
+      document.getElementById("mContent").focus();
+    }
+
+    function closeMemoryForm() {
+      state.editingMemoryId = null;
+      document.getElementById("memEditorCard").style.display = "none";
+    }
+
+    async function saveMemoryForm() {
+      const payload = {
+        category: document.getElementById("mCategory").value,
+        importance: Number(document.getElementById("mImportance").value) || 0.6,
+        status: document.getElementById("mStatus").value,
+        content: document.getElementById("mContent").value.trim(),
+        keywords: document.getElementById("mKeywords").value.trim(),
+        source_excerpt: document.getElementById("mExcerpt").value.trim(),
+      };
+      if (!payload.content) return toast("记忆内容不能为空");
+      try {
+        if (state.editingMemoryId === null) {
+          await api("/api/memories", { method: "POST", body: JSON.stringify(payload) });
+          toast("已新增长期记忆");
+        } else {
+          await api(`/api/memories/${state.editingMemoryId}`, { method: "PUT", body: JSON.stringify(payload) });
+          toast("已更新长期记忆");
+        }
+        closeMemoryForm();
+        await loadMemories();
+      } catch (e) {
+        toast("保存失败：" + e.message);
+      }
+    }
+
+    async function togglePinMemory(id, currentStatus) {
+      const nextStatus = currentStatus === "pinned" ? "active" : "pinned";
+      try {
+        await api(`/api/memories/${id}`, { method: "PUT", body: JSON.stringify({ status: nextStatus }) });
+        await loadMemories();
+      } catch (e) {
+        toast("操作失败：" + e.message);
+      }
+    }
+
+    async function toggleArchiveMemory(id, currentStatus) {
+      const nextStatus = currentStatus === "archived" ? "active" : "archived";
+      try {
+        await api(`/api/memories/${id}`, { method: "PUT", body: JSON.stringify({ status: nextStatus }) });
+        await loadMemories();
+      } catch (e) {
+        toast("操作失败：" + e.message);
+      }
+    }
+
+    async function deleteMemoryItem(id) {
+      if (!confirm("确定永久删除这条记忆吗？")) return;
+      try {
+        await api(`/api/memories/${id}`, { method: "DELETE" });
+        await loadMemories();
+        toast("已删除记忆");
+      } catch (e) {
+        toast("删除失败：" + e.message);
+      }
+    }
+
+    async function testMemoryRecall() {
+      const query = document.getElementById("memRecallQuery").value.trim();
+      if (!query) return toast("请输入测试语句");
+      try {
+        const res = await api("/api/memories/recall", {
+          method: "POST",
+          body: JSON.stringify({ query }),
+        });
+        const box = document.getElementById("memRecallResults");
+        const items = res.results || [];
+        if (!items.length) {
+          box.innerHTML = `<div style="color:var(--muted);font-size:13px;">未匹配到相关长期记忆。</div>`;
+        } else {
+          box.innerHTML = items.map(it => `
+            <div class="mem-item" style="margin-bottom:8px;">
+              <div class="mem-badges" style="margin-bottom:6px;">
+                <span class="mem-tag">${escapeHtml(it.category_label || it.category)}</span>
+                <span class="mem-tag">总分 ${Number(it.recall_score).toFixed(3)}</span>
+                <span class="mem-tag">相关度 ${Number(it.relevance).toFixed(2)}</span>
+                <span class="mem-tag">活力 ${Number(it.vitality).toFixed(2)}</span>
+                ${(it.matched_keywords || []).length ? `<span class="mem-tag pinned">命中词：${escapeHtml(it.matched_keywords.join(", "))}</span>` : ""}
+              </div>
+              <div class="mem-content" style="margin-bottom:0;">${escapeHtml(it.content)}</div>
+            </div>
+          `).join("");
+        }
+        box.style.display = "block";
+      } catch (e) {
+        toast("测试失败：" + e.message);
+      }
+    }
+
+    async function extractMemoriesNow() {
+      const btn = document.getElementById("memExtractBtn");
+      btn.disabled = true;
+      btn.textContent = "提炼中...";
+      try {
+        const res = await api("/api/memories/extract", { method: "POST" });
+        if (res.skipped) {
+          toast(`跳过提炼（${res.skipped}）`);
+        } else {
+          toast(`提炼完成：新增 ${res.added || 0} / 更新 ${res.updated || 0} / 归档 ${res.archived || 0}`);
+        }
+        await loadMemories();
+        await refreshLogs();
+      } catch (e) {
+        toast("提炼失败：" + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "✨ 立即从聊天提炼";
+      }
+    }
+
+    async function maintainMemoriesNow() {
+      try {
+        const res = await api("/api/memories/maintain", { method: "POST" });
+        toast(`生命周期维护完成：归档 ${res.archived_count || 0} 条冷记忆`);
+        await loadMemories();
+      } catch (e) {
+        toast("维护失败：" + e.message);
+      }
+    }
+
+    /* PC Control Agent */
+    async function saveAgentConfig() {
+      try {
+        await api("/api/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            agent: {
+              enabled: document.getElementById("agentEnabled").checked,
+              auth_mode: document.getElementById("agentAuthMode").value,
+              vision_enabled: document.getElementById("agentVisionEnabled").checked,
+              allowed_dirs: document.getElementById("agentAllowedDirs").value.trim(),
+              groups: {
+                system: document.getElementById("agentGrpSystem").checked,
+                files: document.getElementById("agentGrpFiles").checked,
+                shell: document.getElementById("agentGrpShell").checked,
+                vision: document.getElementById("agentGrpVision").checked,
+                gui: document.getElementById("agentGrpGui").checked,
+                web: document.getElementById("agentGrpWeb").checked,
+              },
+            },
+          }),
+        });
+        toast("电脑控制权限配置已保存");
+        await refreshStatus();
+      } catch (e) {
+        toast("保存失败：" + e.message);
+      }
+    }
+
+    async function loadAgentActions() {
+      try {
+        const status = document.getElementById("agentActionFilter").value;
+        const data = await api(`/api/agent/actions?limit=40&status=${encodeURIComponent(status)}`);
+        state.agentActions = data.actions || [];
+        renderAgentActions();
+      } catch (e) {
+        toast("加载操作日志失败：" + e.message);
+      }
+    }
+
+    function renderAgentActions() {
+      const box = document.getElementById("agentActionList");
+      if (!state.agentActions.length) {
+        box.innerHTML = `<div style="color:var(--muted);padding:18px 0;text-align:center;">暂无电脑操作记录。去「在线聊天」或 Discord 让 Yui 帮你看下电脑或打开个软件试试吧。</div>`;
+        return;
+      }
+      const statusLabels = {
+        pending: ["待确认", "pinned"],
+        executed: ["已执行", ""],
+        rejected: ["已拒绝", "archived"],
+        error: ["出错", "archived"],
+        expired: ["已过期", "archived"],
+      };
+      box.innerHTML = state.agentActions.map(a => {
+        const [stText, stCls] = statusLabels[a.status] || [a.status, ""];
+        const resPreview = a.result && Object.keys(a.result).length
+          ? JSON.stringify(a.result).slice(0, 180)
+          : "";
+        return `
+          <div class="mem-item">
+            <div class="mem-item-top">
+              <div class="mem-badges">
+                <span class="mem-tag ${stCls}">${escapeHtml(stText)}</span>
+                <span class="mem-tag">${escapeHtml(a.tool_name)}</span>
+                <span class="mem-tag">${escapeHtml(a.risk === "confirm" ? "高风险" : "常规")}</span>
+                <span class="mem-tag">${escapeHtml(a.source)}</span>
+              </div>
+              ${a.status === "pending" ? `
+                <div class="btn-row">
+                  <button class="btn sm primary" onclick="approveAgentAction(${a.id})">✅ 批准执行</button>
+                  <button class="btn sm danger" onclick="rejectAgentAction(${a.id})">❌ 拒绝</button>
+                </div>
+              ` : ""}
+            </div>
+            <div class="mem-content">${escapeHtml(a.summary)}</div>
+            <div class="mem-sub">
+              <span>时间：${escapeHtml((a.created_at || "").slice(5, 19))}</span>
+              ${resPreview ? `<span>返回：${escapeHtml(resPreview)}</span>` : ""}
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function approveAgentAction(actionId) {
+      try {
+        toast("正在执行授权操作...");
+        await api(`/api/agent/actions/${actionId}/approve`, { method: "POST" });
+        toast("操作已执行");
+        await Promise.all([loadChatHistory(), loadAgentActions(), refreshStatus(), refreshLogs()]);
+      } catch (e) {
+        toast("批准失败：" + e.message);
+      }
+    }
+
+    async function rejectAgentAction(actionId) {
+      try {
+        await api(`/api/agent/actions/${actionId}/reject`, { method: "POST" });
+        toast("已取消该操作");
+        await Promise.all([loadChatHistory(), loadAgentActions(), refreshStatus(), refreshLogs()]);
+      } catch (e) {
+        toast("拒绝失败：" + e.message);
       }
     }
 

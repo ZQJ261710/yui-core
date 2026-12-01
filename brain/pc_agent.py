@@ -1,0 +1,388 @@
+import json
+import re
+from datetime import timedelta
+from typing import Any, Optional
+
+from brain import db, llm, pc_tools, time_utils
+from brain.process_manager import process_manager
+from brain.webui_store import get_agent_config
+
+APPROVE_TOKENS = {
+    "确认",
+    "确认执行",
+    "同意",
+    "执行",
+    "批准",
+    "好",
+    "好的",
+    "可以",
+    "行",
+    "准了",
+    "ok",
+    "yes",
+    "y",
+    "!approve",
+}
+
+REJECT_TOKENS = {
+    "取消",
+    "拒绝",
+    "算了",
+    "不要",
+    "不用了",
+    "不行",
+    "停止",
+    "no",
+    "n",
+    "!deny",
+}
+
+
+def init_agent_db() -> None:
+    with db.get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS agent_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tool_name TEXT NOT NULL,
+                tool_group TEXT NOT NULL,
+                risk TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result_json TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'webui',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_agent_actions_status
+            ON agent_actions (status, id);
+            """
+        )
+
+
+def _now_str() -> str:
+    return time_utils.now_local().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _row_to_dict(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    data["args"] = _safe_json_loads(data.get("args_json"), {})
+    data["result"] = _safe_json_loads(data.get("result_json"), {})
+    return data
+
+
+def expire_stale_pending(ttl_minutes: int = 5) -> int:
+    init_agent_db()
+    now = time_utils.now_local()
+    cutoff = (now - timedelta(minutes=ttl_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE agent_actions
+            SET status = 'expired', updated_at = ?
+            WHERE status = 'pending' AND created_at < ?
+            """,
+            (now_s, cutoff),
+        )
+        return int(cur.rowcount or 0)
+
+
+def list_actions(limit: int = 30, status: str = "all") -> list[dict[str, Any]]:
+    expire_stale_pending()
+    sql = "SELECT * FROM agent_actions"
+    params: list[Any] = []
+    if status and status != "all":
+        sql += " WHERE status = ?"
+        params.append(status)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, min(limit, 200)))
+    with db.get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def get_action(action_id: int) -> Optional[dict[str, Any]]:
+    init_agent_db()
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_actions WHERE id = ?", (action_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def get_latest_pending_action() -> Optional[dict[str, Any]]:
+    expire_stale_pending()
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM agent_actions WHERE status = 'pending' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_dict(row) if row else None
+
+
+def parse_confirmation_intent(user_text: str) -> Optional[str]:
+    clean = re.sub(r"[\s，。！？!?,.\"'`~～]+", "", (user_text or "").strip().lower())
+    if not clean:
+        return None
+    if clean in APPROVE_TOKENS:
+        return "approve"
+    if clean in REJECT_TOKENS:
+        return "reject"
+    return None
+
+
+def get_active_tools() -> list[dict[str, Any]]:
+    cfg = get_agent_config()
+    if not cfg["enabled"]:
+        return []
+    return pc_tools.get_openai_tool_schemas(cfg["groups"])
+
+
+def _run_tool_now(
+    spec: dict[str, Any], args: dict[str, Any], cfg: dict[str, Any]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    raw_res = spec["handler"](args, cfg)
+    res = dict(raw_res) if isinstance(raw_res, dict) else {"value": raw_res}
+
+    attachments: list[dict[str, Any]] = []
+    att = res.pop("_attachment", None)
+    if isinstance(att, dict):
+        attachments.append(att)
+
+    question = str(res.pop("_question", "") or "").strip()
+
+    if spec["name"] == "pc_screenshot" and att and att.get("path"):
+        if cfg.get("vision_enabled") and llm.has_api_key():
+            try:
+                analysis = llm.analyze_image_with_vision(
+                    att["path"],
+                    question or "请简明描述这张电脑桌面截图里正在显示什么窗口和主要内容。",
+                )
+                res["vision_analysis"] = analysis
+            except Exception as exc:
+                res["vision_note"] = f"截图已保存并发送给用户，但当前模型暂不支持直接识图（{exc}）"
+        else:
+            res["vision_note"] = "截图已保存并发送给用户（当前未开启模型识图功能）"
+
+    return res, attachments
+
+
+def _insert_action(
+    tool_name: str,
+    tool_group: str,
+    risk: str,
+    summary: str,
+    args: dict[str, Any],
+    status: str,
+    result: Optional[dict[str, Any]],
+    source: str,
+) -> dict[str, Any]:
+    init_agent_db()
+    now_s = _now_str()
+    args_json = json.dumps(args, ensure_ascii=False)
+    result_json = json.dumps(result or {}, ensure_ascii=False) if result is not None else ""
+    with db.get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO agent_actions (
+                tool_name, tool_group, risk, summary, args_json,
+                status, result_json, source, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                tool_name,
+                tool_group,
+                risk,
+                summary,
+                args_json,
+                status,
+                result_json,
+                source,
+                now_s,
+                now_s,
+            ),
+        )
+        aid = int(cur.lastrowid)
+    row = get_action(aid)
+    assert row is not None
+    return row
+
+
+def _update_action_status(
+    action_id: int, status: str, result: Optional[dict[str, Any]] = None
+) -> dict[str, Any]:
+    now_s = _now_str()
+    result_json = json.dumps(result or {}, ensure_ascii=False) if result is not None else ""
+    with db.get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE agent_actions
+            SET status = ?, result_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, result_json, now_s, action_id),
+        )
+    row = get_action(action_id)
+    assert row is not None
+    return row
+
+
+def handle_tool_call(
+    tool_name: str, args: dict[str, Any], source: str = "webui"
+) -> dict[str, Any]:
+    cfg = get_agent_config()
+    if not cfg["enabled"]:
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": "电脑控制总开关当前已关闭，请先在 WebUI「电脑控制」页开启。",
+            "attachments": [],
+        }
+
+    spec = pc_tools.get_tool_spec(tool_name)
+    if spec is None:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"未知工具：{tool_name}",
+            "attachments": [],
+        }
+
+    group = spec["group"]
+    if not cfg["groups"].get(group, False):
+        return {
+            "ok": False,
+            "status": "blocked",
+            "error": f"能力组「{group}」当前已在 WebUI 权限配置中禁用。",
+            "attachments": [],
+        }
+
+    clean_args = args if isinstance(args, dict) else {}
+    summary = pc_tools.summarize_action(tool_name, clean_args)
+    risk = spec["risk"]
+    auth_mode = cfg["auth_mode"]
+
+    if auth_mode == "tiered" and risk == "confirm":
+        action_row = _insert_action(
+            tool_name=tool_name,
+            tool_group=group,
+            risk=risk,
+            summary=summary,
+            args=clean_args,
+            status="pending",
+            result={"message": "等待用户确认"},
+            source=source,
+        )
+        process_manager.add_log(
+            "brain", f"[AGENT PENDING #{action_row['id']}] {summary}"
+        )
+        return {
+            "ok": True,
+            "status": "needs_confirmation",
+            "action_id": action_row["id"],
+            "summary": summary,
+            "pending_action": {
+                "id": action_row["id"],
+                "tool_name": tool_name,
+                "summary": summary,
+                "status": "pending",
+            },
+            "message": f"该操作属于高风险动作（{summary}），请等待用户回复“确认”或点击批准按钮后再执行。",
+            "attachments": [],
+        }
+
+    try:
+        result, attachments = _run_tool_now(spec, clean_args, cfg)
+        action_row = _insert_action(
+            tool_name=tool_name,
+            tool_group=group,
+            risk=risk,
+            summary=summary,
+            args=clean_args,
+            status="executed",
+            result=result,
+            source=source,
+        )
+        process_manager.add_log("brain", f"[AGENT #{action_row['id']}] {summary} -> 成功")
+        return {
+            "ok": True,
+            "status": "executed",
+            "action_id": action_row["id"],
+            "summary": summary,
+            "result": result,
+            "attachments": attachments,
+        }
+    except Exception as exc:
+        err_res = {"error": str(exc)}
+        action_row = _insert_action(
+            tool_name=tool_name,
+            tool_group=group,
+            risk=risk,
+            summary=summary,
+            args=clean_args,
+            status="error",
+            result=err_res,
+            source=source,
+        )
+        process_manager.add_log(
+            "brain", f"[AGENT ERROR #{action_row['id']}] {summary} -> {exc}"
+        )
+        return {
+            "ok": False,
+            "status": "error",
+            "action_id": action_row["id"],
+            "summary": summary,
+            "error": str(exc),
+            "attachments": [],
+        }
+
+
+def approve_action(action_id: int) -> dict[str, Any]:
+    expire_stale_pending()
+    action = get_action(action_id)
+    if action is None:
+        raise KeyError("未找到指定操作记录")
+    if action["status"] != "pending":
+        raise ValueError(f"该操作当前状态为「{action['status']}」，无法重复批准")
+
+    spec = pc_tools.get_tool_spec(action["tool_name"])
+    if spec is None:
+        updated = _update_action_status(action_id, "error", {"error": "工具已不存在"})
+        return {"ok": False, "action": updated, "result": {"error": "工具已不存在"}, "attachments": []}
+
+    cfg = get_agent_config()
+    try:
+        result, attachments = _run_tool_now(spec, action["args"], cfg)
+        updated = _update_action_status(action_id, "executed", result)
+        process_manager.add_log("brain", f"[AGENT APPROVED #{action_id}] {action['summary']} -> 成功")
+        return {"ok": True, "action": updated, "result": result, "attachments": attachments}
+    except Exception as exc:
+        err_res = {"error": str(exc)}
+        updated = _update_action_status(action_id, "error", err_res)
+        process_manager.add_log("brain", f"[AGENT APPROVED #{action_id}] {action['summary']} -> 失败: {exc}")
+        return {"ok": False, "action": updated, "result": err_res, "attachments": []}
+
+
+def reject_action(action_id: int) -> dict[str, Any]:
+    expire_stale_pending()
+    action = get_action(action_id)
+    if action is None:
+        raise KeyError("未找到指定操作记录")
+    if action["status"] != "pending":
+        raise ValueError(f"该操作当前状态为「{action['status']}」，无法取消")
+
+    updated = _update_action_status(action_id, "rejected", {"message": "用户已取消"})
+    process_manager.add_log("brain", f"[AGENT REJECTED #{action_id}] {action['summary']}")
+    return {"ok": True, "action": updated, "result": {"rejected": True}, "attachments": []}

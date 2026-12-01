@@ -117,6 +117,32 @@ def get_last_message() -> Optional[dict[str, Any]]:
     return _row_to_dict(row) if row else None
 
 
+def get_messages_after(last_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    init_chat_db()
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, role, content, source, created_at, meta
+            FROM chat_messages
+            WHERE id > ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (last_id, limit),
+        ).fetchall()
+    return [_row_to_dict(r) for r in rows]
+
+
+def count_messages_after(last_id: int) -> int:
+    init_chat_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM chat_messages WHERE id > ?",
+            (last_id,),
+        ).fetchone()
+    return int(row["cnt"]) if row else 0
+
+
 def clear_messages() -> None:
     init_chat_db()
     with _connect() as conn:

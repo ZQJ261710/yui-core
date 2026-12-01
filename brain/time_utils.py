@@ -99,51 +99,35 @@ def build_time_awareness_block(
     last_chat_msg: Optional[dict[str, Any]],
     latest_mem: Optional[dict[str, Any]],
 ) -> str:
-    """Format real-world temporal awareness and user state for the live prompt tail."""
-    lines = [
-        f"当前本地时间：{format_local_datetime(now)}（{get_weekday_zh(now)} · {get_day_period_zh(now)}）"
-    ]
+    """Format compact temporal awareness and user state for the live prompt tail."""
+    head = f"现在 {format_local_datetime(now)} {get_weekday_zh(now)}{get_day_period_zh(now)}"
 
     if last_chat_msg and last_chat_msg.get("created_at"):
         last_dt = parse_local_str(last_chat_msg.get("created_at"))
         if last_dt is not None:
             elapsed = max(0.0, (now - last_dt).total_seconds())
-            if elapsed < 120:
-                lines.append("对话间隔：距离上一条消息不到 2 分钟（正在连续对话中）")
-            else:
-                lines.append(
-                    f"对话间隔：距离上次互动已过去 {format_duration_zh(elapsed)}（上次于 {format_short_timestamp(last_dt)}）"
-                )
-        else:
-            lines.append("对话间隔：暂无历史对话记录")
-    else:
-        lines.append("对话间隔：暂无历史对话记录")
+            if elapsed >= 900:  # >= 15 分钟才提示间隔，连续聊天不啰嗦
+                head += f"，距上次聊已过 {format_duration_zh(elapsed)}"
 
+    parts = [head]
     state = user_state or {}
-    if state.get("last_greeted_at"):
-        greet_dt = parse_utc_to_local(state.get("last_greeted_at"))
-        if greet_dt is not None:
-            elapsed = max(0.0, (now - greet_dt).total_seconds())
-            lines.append(f"上次语音打招呼：{format_duration_zh(elapsed)}前")
-
     status = state.get("status")
-    if status == "AT_PC" and state.get("last_active_at"):
-        active_dt = parse_utc_to_local(state.get("last_active_at"))
-        if active_dt is not None:
-            elapsed = max(0.0, (now - active_dt).total_seconds())
-            lines.append(f"用户电脑状态：当前在电脑前（最近窗口活动在 {format_duration_zh(elapsed)}前）")
+    if status == "AT_PC":
+        parts.append("对方在电脑前")
     elif status == "AWAY" and state.get("last_left_at"):
         left_dt = parse_utc_to_local(state.get("last_left_at"))
         if left_dt is not None:
             elapsed = max(0.0, (now - left_dt).total_seconds())
-            lines.append(f"用户电脑状态：已离开电脑约 {format_duration_zh(elapsed)}")
+            parts.append(f"对方已离开电脑约 {format_duration_zh(elapsed)}")
 
     if latest_mem and latest_mem.get("content"):
         mem_dt = parse_utc_to_local(latest_mem.get("created_at"))
+        age_hint = ""
         if mem_dt is not None:
             elapsed = max(0.0, (now - mem_dt).total_seconds())
-            lines.append(f"近期电脑活动摘要（约 {format_duration_zh(elapsed)}前整理）：{latest_mem['content']}")
-        else:
-            lines.append(f"近期电脑活动摘要：{latest_mem['content']}")
+            if elapsed >= 1800:
+                age_hint = f"{format_duration_zh(elapsed)}前"
+        prefix = f"刚忙完（{age_hint}）：" if age_hint else "刚忙完："
+        parts.append(f"{prefix}{latest_mem['content']}")
 
-    return "\n".join(lines)
+    return "；".join(parts)

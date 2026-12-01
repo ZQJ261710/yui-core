@@ -1,19 +1,171 @@
+import base64
 import json
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Any, Optional
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Callable, Optional
+
+
+_DSML_TAG_PREFIX = r"[|｜]+DSML[|｜]+\s*"
+_DSML_PRESENT_RE = re.compile(r"</?\s*[|｜]+DSML[|｜]+", re.IGNORECASE)
+_DSML_CALLS_BLOCK_RE = re.compile(
+    r"<" + _DSML_TAG_PREFIX + r"(?:function_)?calls\b[^>]*>.*?</" + _DSML_TAG_PREFIX + r"(?:function_)?calls\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_INVOKE_BLOCK_RE = re.compile(
+    r"<" + _DSML_TAG_PREFIX + r"invoke\b([^>]*)>(.*?)</" + _DSML_TAG_PREFIX + r"invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_PARAM_BLOCK_RE = re.compile(
+    r"<" + _DSML_TAG_PREFIX + r"parameter\b([^>]*)>(.*?)</" + _DSML_TAG_PREFIX + r"parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_STRAY_CLOSING_RE = re.compile(r"</\s*" + _DSML_TAG_PREFIX + r"[^>]*>", re.IGNORECASE)
+_DSML_TRUNCATED_TAIL_RE = re.compile(r"<" + _DSML_TAG_PREFIX + r".*$", re.DOTALL | re.IGNORECASE)
+_DSML_ATTR_NAME_RE = re.compile(r"""\bname\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_DSML_ATTR_STRING_RE = re.compile(r"""\bstring\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+
+
+def _contains_dsml(raw_text: str) -> bool:
+    return bool(raw_text and _DSML_PRESENT_RE.search(raw_text))
+
+
+def _strip_dsml_markup(raw_text: str) -> str:
+    """Remove complete or truncated DeepSeek DSML tool-call markup from model text."""
+    if not raw_text:
+        return ""
+    cleaned = _DSML_CALLS_BLOCK_RE.sub("", raw_text)
+    cleaned = _DSML_INVOKE_BLOCK_RE.sub("", cleaned)
+    cleaned = _DSML_PARAM_BLOCK_RE.sub("", cleaned)
+    cleaned = _DSML_STRAY_CLOSING_RE.sub("", cleaned)
+    cleaned = _DSML_TRUNCATED_TAIL_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _parse_dsml_tool_calls(raw_text: str) -> tuple[str, list[Any]]:
+    """Parse leaked DeepSeek DSML invoke blocks into OpenAI-compatible tool_calls objects."""
+    if not _contains_dsml(raw_text):
+        return (raw_text or "").strip(), []
+
+    parsed_calls: list[Any] = []
+    for idx, inv_match in enumerate(_DSML_INVOKE_BLOCK_RE.finditer(raw_text)):
+        inv_attrs = inv_match.group(1) or ""
+        inv_body = inv_match.group(2) or ""
+        name_match = _DSML_ATTR_NAME_RE.search(inv_attrs)
+        fn_name = (name_match.group(1) or name_match.group(2) or "").strip() if name_match else ""
+        if not fn_name:
+            continue
+
+        args_dict: dict[str, Any] = {}
+        for param_match in _DSML_PARAM_BLOCK_RE.finditer(inv_body):
+            p_attrs = param_match.group(1) or ""
+            p_val_raw = param_match.group(2) or ""
+            p_name_match = _DSML_ATTR_NAME_RE.search(p_attrs)
+            p_name = (p_name_match.group(1) or p_name_match.group(2) or "").strip() if p_name_match else ""
+            if not p_name:
+                continue
+
+            str_match = _DSML_ATTR_STRING_RE.search(p_attrs)
+            is_string = ((str_match.group(1) or str_match.group(2) or "true").strip().lower() != "false") if str_match else True
+            if is_string:
+                args_dict[p_name] = p_val_raw
+            else:
+                val_trimmed = p_val_raw.strip()
+                try:
+                    args_dict[p_name] = json.loads(val_trimmed)
+                except Exception:
+                    args_dict[p_name] = val_trimmed
+
+        parsed_calls.append(
+            SimpleNamespace(
+                id=f"dsml_call_{idx}",
+                type="function",
+                function=SimpleNamespace(
+                    name=fn_name,
+                    arguments=json.dumps(args_dict, ensure_ascii=False),
+                ),
+            )
+        )
+
+    return _strip_dsml_markup(raw_text), parsed_calls
+
+
+def _create_completion_no_tools(
+    client: Any,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: Optional[list[dict[str, Any]]] = None,
+    temperature: float = 0.8,
+) -> Any:
+    """Request a plain-text completion, keeping tools + tool_choice='none' when supported."""
+    if tools:
+        try:
+            return client.chat.completions.create(
+                model=model,
+                temperature=temperature,
+                max_tokens=2048,
+                messages=messages,
+                tools=tools,
+                tool_choice="none",
+            )
+        except Exception as exc:
+            err_low = str(exc).lower()
+            if not any(k in err_low for k in ("tool", "function", "400", "unsupported", "none")):
+                raise
+    return client.chat.completions.create(
+        model=model,
+        temperature=temperature,
+        max_tokens=2048,
+        messages=messages,
+    )
+
+
+def _sanitize_or_recover_text(
+    client: Any,
+    model: str,
+    messages: list[dict[str, Any]],
+    raw_content: str,
+    tools: Optional[list[dict[str, Any]]] = None,
+    temperature: float = 0.8,
+    warn_fn: Optional[Callable[[str], None]] = None,
+) -> str:
+    """Strip DSML markup, and trigger one no-tool text recovery pass if only DSML was output."""
+    had_dsml = _contains_dsml(raw_content)
+    text = _strip_dsml_markup(raw_content) if had_dsml else (raw_content or "").strip()
+    if had_dsml and not text:
+        if warn_fn is not None:
+            warn_fn("[LLM WARN] 工具调用结束阶段出现纯 DSML 输出，正在请求纯文本恢复...")
+        messages.append(
+            {
+                "role": "user",
+                "content": "不要再调用任何工具，直接用简短自然的话告诉我目前已经查到的结果就好。",
+            }
+        )
+        recovery_resp = _create_completion_no_tools(
+            client, model, messages, tools=tools, temperature=temperature
+        )
+        text = _strip_dsml_markup(recovery_resp.choices[0].message.content or "")
+    return text
 
 from openai import OpenAI
 
 from brain import time_utils
+from brain.process_manager import process_manager
 from brain.prompts import (
     COMPANION_BASE_RULES,
+    DIGITAL_AI_SELF_AWARENESS_RULES,
+    DIGITAL_LIFE_UPDATE_SYSTEM_PROMPT,
     GREETING_SYSTEM_PROMPT,
     LIFE_UPDATE_SYSTEM_PROMPT,
+    MEMORY_EXTRACT_SYSTEM_PROMPT,
     SUMMARY_SYSTEM_PROMPT,
 )
-from brain.webui_store import get_active_system_prompt, load_config
+from brain.webui_store import get_active_persona, load_config
 
 _client: Optional[OpenAI] = None
 _client_sig: Optional[tuple[str, str]] = None
@@ -62,9 +214,26 @@ def _format_logs(logs: list[dict[str, Any]]) -> str:
     )
 
 
+def _format_logs_natural(logs: list[dict[str, Any]], limit: int = 3) -> str:
+    titles: list[str] = []
+    seen: set[str] = set()
+    for item in reversed(logs):
+        t = (item.get("window_title") or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            titles.append(t[:48])
+        if len(titles) >= limit:
+            break
+    return " / ".join(reversed(titles))
+
+
 def _build_static_system_prompt() -> str:
     """Keep System Prompt 100% static per persona so prefix caching hits across turns."""
-    base_prompt = get_active_system_prompt(GREETING_SYSTEM_PROMPT)
+    persona = get_active_persona()
+    base_prompt = str(persona.get("system_prompt") or "").strip() or GREETING_SYSTEM_PROMPT
+    mode = persona.get("existence_mode", "digital_ai")
+    if mode == "digital_ai":
+        return f"{base_prompt}\n\n---\n{DIGITAL_AI_SELF_AWARENESS_RULES}\n\n{COMPANION_BASE_RULES}"
     return f"{base_prompt}\n\n---\n{COMPANION_BASE_RULES}"
 
 
@@ -130,7 +299,7 @@ def summarize_activities(logs: list[dict[str, Any]]) -> str:
     resp = _get_client().chat.completions.create(
         model=_get_model(),
         temperature=0.3,
-        max_tokens=1024,
+        max_tokens=2048,
         messages=[
             {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
             {"role": "user", "content": f"近期电脑活动记录：\n{_format_logs(logs)}"},
@@ -149,29 +318,35 @@ def generate_greeting(
     history: Optional[list[dict[str, Any]]] = None,
     time_context: str = "",
     life_context: str = "",
+    memory_context: str = "",
 ) -> str:
     messages: list[dict[str, str]] = [
         {"role": "system", "content": _build_static_system_prompt()}
     ]
     messages.extend(_build_history_messages(history or []))
 
-    sections: list[str] = []
+    ctx_bits: list[str] = []
     if time_context:
-        sections.append(f"[实时时间与状态]\n{time_context}")
+        ctx_bits.append(time_context)
     elif summary:
-        sections.append(f"[近期电脑活动摘要]\n{summary}")
+        ctx_bits.append(f"刚忙完：{summary}")
 
     if life_context:
-        sections.append(life_context)
+        ctx_bits.append(life_context)
 
     if not summary and recent_logs:
-        sections.append(f"[刚刚在电脑上打开过的窗口]\n{_format_logs(recent_logs[-10:])}")
+        win_str = _format_logs_natural(recent_logs, limit=4)
+        if win_str:
+            ctx_bits.append(f"刚才打开过：{win_str}")
 
+    ctx_bits.append(f"用户刚戴上耳机连入语音频道「{channel_name}」")
+
+    sections: list[str] = [f"（参考背景：{' | '.join(ctx_bits)}）"]
+    if memory_context:
+        sections.append(memory_context)
     sections.append(
-        f"[语音连线事件]\n"
-        f"用户刚刚戴上耳机连入语音频道（{channel_name}）。"
-        f"请结合你们最近的聊天记忆、时间流逝、你此刻正在做的事，以及他刚才在电脑前的状态，"
-        f"自然地主动开口搭一句话（1~2 句口语，不超过 45 字，不要括号或星号动作描写）："
+        "[语音连线事件]\n"
+        "请结合背景与最近的聊天自然地主动搭一句话（1~2 句口语，不超过 45 字，不要括号或星号动作描写）："
     )
 
     messages.append({"role": "user", "content": "\n\n".join(sections)})
@@ -179,13 +354,295 @@ def generate_greeting(
     resp = _get_client().chat.completions.create(
         model=_get_model(),
         temperature=0.8,
-        max_tokens=1024,
+        max_tokens=2048,
         messages=messages,
     )
     choice = resp.choices[0]
-    text = (choice.message.content or "").strip().strip("“”\"'")
+    text = _strip_dsml_markup(choice.message.content or "").strip("“”\"'")
     print(f"[LLM GREET] finish_reason={choice.finish_reason} | text={text!r}")
     return text
+
+
+def analyze_image_with_vision(image_path: str, prompt: str = "") -> str:
+    img_bytes = Path(image_path).read_bytes()
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    ask = prompt.strip() or "请简明描述这张电脑桌面截图里的主要内容和正在运行的软件。"
+    resp = _get_client().chat.completions.create(
+        model=_get_model(),
+        temperature=0.3,
+        max_tokens=2048,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": ask},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64}"},
+                    },
+                ],
+            }
+        ],
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
+def generate_chat_reply_with_tools(
+    user_message: str,
+    history: list[dict[str, Any]],
+    summary: Optional[str],
+    recent_logs: list[dict[str, Any]],
+    source: str = "webui",
+    time_context: str = "",
+    life_context: str = "",
+    memory_context: str = "",
+    tools: Optional[list[dict[str, Any]]] = None,
+    tool_executor: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
+    max_steps: int = 3,
+    max_total_calls: int = 4,
+    max_calls_per_step: int = 2,
+    max_tool_budget_sec: float = 35.0,
+) -> dict[str, Any]:
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_static_system_prompt()}
+    ]
+    messages.extend(_build_history_messages(history))
+
+    ctx_bits: list[str] = []
+    if time_context:
+        ctx_bits.append(time_context)
+    else:
+        now_loc = time_utils.now_local()
+        ctx_bits.append(
+            f"现在 {time_utils.format_local_datetime(now_loc)} "
+            f"{time_utils.get_weekday_zh(now_loc)}{time_utils.get_day_period_zh(now_loc)}"
+        )
+        if summary:
+            ctx_bits.append(f"刚忙完：{summary}")
+
+    if life_context:
+        ctx_bits.append(life_context)
+
+    if recent_logs:
+        win_str = _format_logs_natural(recent_logs, limit=3)
+        if win_str:
+            ctx_bits.append(f"桌面窗口：{win_str}")
+
+    sections: list[str] = [f"（参考背景：{' | '.join(ctx_bits)}）"]
+    if memory_context:
+        sections.append(memory_context)
+    sections.append(user_message)
+    messages.append({"role": "user", "content": "\n\n".join(sections)})
+
+    tool_trace: list[dict[str, Any]] = []
+    pending_actions: list[dict[str, Any]] = []
+    attachments: list[dict[str, Any]] = []
+
+    use_tools = bool(tools and tool_executor)
+    text = ""
+    client = _get_client()
+    model = _get_model()
+
+    turn_start = time.monotonic()
+    total_calls = 0
+    seen_calls: set[tuple[str, str]] = set()
+
+    for _ in range(max_steps if use_tools else 1):
+        budget_ok = (
+            total_calls < max_total_calls
+            and (time.monotonic() - turn_start) < max_tool_budget_sec
+        )
+        if use_tools and budget_ok:
+            try:
+                resp = client.chat.completions.create(
+                    model=model,
+                    temperature=0.8,
+                    max_tokens=2048,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice="auto",
+                )
+            except Exception as exc:
+                err_low = str(exc).lower()
+                if any(k in err_low for k in ("tool", "function", "400", "unsupported")):
+                    process_manager.add_log(
+                        "brain", f"[LLM WARN] 当前模型接口不支持 Function Calling，已降级为纯文本: {exc}"
+                    )
+                    use_tools = False
+                    resp = client.chat.completions.create(
+                        model=model,
+                        temperature=0.8,
+                        max_tokens=2048,
+                        messages=messages,
+                    )
+                else:
+                    raise
+        else:
+            resp = _create_completion_no_tools(
+                client,
+                model,
+                messages,
+                tools=tools if use_tools else None,
+                temperature=0.8,
+            )
+
+        choice = resp.choices[0]
+        msg = choice.message
+        tool_calls = getattr(msg, "tool_calls", None) or []
+        assistant_content = msg.content or ""
+
+        if use_tools and budget_ok and not tool_calls and _contains_dsml(assistant_content):
+            cleaned_content, dsml_calls = _parse_dsml_tool_calls(assistant_content)
+            if dsml_calls:
+                tool_calls = dsml_calls
+                assistant_content = cleaned_content
+                process_manager.add_log(
+                    "brain",
+                    f"[LLM WARN] 模型在正文中输出了 DSML 工具调用，已自动解析恢复 ({len(dsml_calls)} 个)",
+                )
+
+        if use_tools and budget_ok and tool_calls and tool_executor is not None:
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _strip_dsml_markup(assistant_content) if _contains_dsml(assistant_content) else assistant_content,
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.function.name,
+                                "arguments": tc.function.arguments or "{}",
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+            )
+
+            parsed_items: list[tuple[Any, str, dict[str, Any], str]] = []
+            for tc in tool_calls:
+                fn_name = tc.function.name
+                raw_args = tc.function.arguments or "{}"
+                try:
+                    parsed_args = json.loads(raw_args)
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+                except Exception:
+                    parsed_args = {}
+                canon = json.dumps(parsed_args, sort_keys=True, ensure_ascii=False)
+                parsed_items.append((tc, fn_name, parsed_args, canon))
+
+            # Decide which calls execute vs deduplicate vs skip due to budget
+            runnable_indices: list[int] = []
+            slot_results: dict[int, dict[str, Any]] = {}
+            round_ran = 0
+            for idx, (tc, fn_name, parsed_args, canon) in enumerate(parsed_items):
+                call_key = (fn_name, canon)
+                if call_key in seen_calls:
+                    slot_results[idx] = {
+                        "ok": True,
+                        "status": "duplicate",
+                        "summary": fn_name,
+                        "message": "刚才已经查过相同内容，直接参考前面的结果即可，不用重复查。",
+                    }
+                    continue
+                if (
+                    round_ran >= max_calls_per_step
+                    or (total_calls + round_ran) >= max_total_calls
+                    or (time.monotonic() - turn_start) >= max_tool_budget_sec
+                ):
+                    slot_results[idx] = {
+                        "ok": False,
+                        "status": "budget_limit",
+                        "summary": fn_name,
+                        "message": "本轮工具调用次数已够多了，请直接根据已有结果回答用户。",
+                    }
+                    continue
+                seen_calls.add(call_key)
+                runnable_indices.append(idx)
+                round_ran += 1
+
+            if len(runnable_indices) > 1:
+                with ThreadPoolExecutor(max_workers=min(2, len(runnable_indices))) as pool:
+                    futures = {
+                        idx: pool.submit(tool_executor, parsed_items[idx][1], parsed_items[idx][2])
+                        for idx in runnable_indices
+                    }
+                    for idx, fut in futures.items():
+                        slot_results[idx] = fut.result()
+            elif len(runnable_indices) == 1:
+                idx = runnable_indices[0]
+                slot_results[idx] = tool_executor(parsed_items[idx][1], parsed_items[idx][2])
+
+            total_calls += len(runnable_indices)
+
+            for idx, (tc, fn_name, _, _) in enumerate(parsed_items):
+                exec_res = slot_results[idx]
+                tool_trace.append(
+                    {
+                        "tool": fn_name,
+                        "status": exec_res.get("status", "executed"),
+                        "summary": exec_res.get("summary", fn_name),
+                    }
+                )
+                if exec_res.get("pending_action"):
+                    pending_actions.append(exec_res["pending_action"])
+                for att in exec_res.get("attachments") or []:
+                    attachments.append(att)
+
+                tool_msg_payload = {
+                    k: v
+                    for k, v in exec_res.items()
+                    if k not in ("attachments", "pending_action")
+                }
+                serialized = json.dumps(tool_msg_payload, ensure_ascii=False)
+                if len(serialized) > 4000:
+                    serialized = serialized[:3960] + '..."}'
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": serialized,
+                    }
+                )
+            continue
+
+        text = _sanitize_or_recover_text(
+            client,
+            model,
+            messages,
+            assistant_content,
+            tools=tools if use_tools else None,
+            temperature=0.8,
+            warn_fn=lambda m: process_manager.add_log("brain", m),
+        )
+        print(f"[LLM CHAT] source={source} | finish_reason={choice.finish_reason} | text={text!r}")
+        break
+    else:
+        resp = _create_completion_no_tools(
+            client,
+            model,
+            messages,
+            tools=tools if use_tools else None,
+            temperature=0.8,
+        )
+        text = _sanitize_or_recover_text(
+            client,
+            model,
+            messages,
+            resp.choices[0].message.content or "",
+            tools=tools if use_tools else None,
+            temperature=0.8,
+            warn_fn=lambda m: process_manager.add_log("brain", m),
+        )
+
+    return {
+        "reply": text,
+        "tool_trace": tool_trace,
+        "pending_actions": pending_actions,
+        "attachments": attachments,
+    }
 
 
 def generate_chat_reply(
@@ -196,59 +653,133 @@ def generate_chat_reply(
     source: str = "webui",
     time_context: str = "",
     life_context: str = "",
+    memory_context: str = "",
 ) -> str:
-    messages: list[dict[str, str]] = [
+    res = generate_chat_reply_with_tools(
+        user_message=user_message,
+        history=history,
+        summary=summary,
+        recent_logs=recent_logs,
+        source=source,
+        time_context=time_context,
+        life_context=life_context,
+        memory_context=memory_context,
+    )
+    return res["reply"]
+
+
+def generate_action_followup_reply(
+    action: dict[str, Any],
+    exec_result: dict[str, Any],
+    history: list[dict[str, Any]],
+    source: str = "webui",
+) -> str:
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": _build_static_system_prompt()}
     ]
     messages.extend(_build_history_messages(history))
-
-    sections: list[str] = []
-    if time_context:
-        sections.append(f"[实时时间与状态]\n{time_context}")
-    else:
-        now_loc = time_utils.now_local()
-        fallback_lines = [
-            f"当前本地时间：{time_utils.format_local_datetime(now_loc)}"
-            f"（{time_utils.get_weekday_zh(now_loc)} · {time_utils.get_day_period_zh(now_loc)}）"
-        ]
-        if summary:
-            fallback_lines.append(f"近期电脑活动摘要：{summary}")
-        sections.append("[实时时间与状态]\n" + "\n".join(fallback_lines))
-
-    if life_context:
-        sections.append(life_context)
-
-    if recent_logs:
-        sections.append(f"[刚刚打开过的窗口]\n{_format_logs(recent_logs[-8:])}")
-
-    sections.append(f"[用户消息（来源：{source}）]\n{user_message}")
-    messages.append({"role": "user", "content": "\n\n".join(sections)})
-
+    status = action.get("status", "")
+    payload_str = json.dumps(exec_result, ensure_ascii=False)[:2500]
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                f"[操作授权结果（来源：{source}）]\n"
+                f"待确认操作：{action.get('summary', '')}\n"
+                f"当前状态：{status}\n"
+                f"执行返回：{payload_str}\n"
+                f"请用你的人设口吻自然简短地向用户反馈这次操作的结果："
+            ),
+        }
+    )
     resp = _get_client().chat.completions.create(
         model=_get_model(),
-        temperature=0.8,
-        max_tokens=1024,
+        temperature=0.7,
+        max_tokens=2048,
         messages=messages,
     )
-    choice = resp.choices[0]
-    text = (choice.message.content or "").strip()
-    print(f"[LLM CHAT] source={source} | finish_reason={choice.finish_reason} | text={text!r}")
-    return text
+    return _strip_dsml_markup(resp.choices[0].message.content or "")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
-    cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    data = json.loads(cleaned)
-    if not isinstance(data, dict):
-        raise ValueError("Life update output is not a JSON object")
-    return data
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        raise ValueError("模型返回了空文本（未输出 JSON）")
+
+    if "```" in cleaned:
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
+        else:
+            cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    decoder = json.JSONDecoder()
+    candidates = [cleaned, re.sub(r",\s*([}\]])", r"\1", cleaned)]
+
+    last_err: Optional[Exception] = None
+    for cand in candidates:
+        pos = 0
+        while True:
+            idx = cand.find("{", pos)
+            if idx == -1:
+                break
+            try:
+                obj, _ = decoder.raw_decode(cand, idx)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError as exc:
+                last_err = exc
+            pos = idx + 1
+
+    if last_err is not None:
+        raise ValueError(f"JSON 解析失败: {last_err} | 原始片段: {cleaned[:160]!r}")
+    raise ValueError(f"未在模型输出中找到合法 JSON 对象 | 原始片段: {cleaned[:160]!r}")
+
+
+def _create_json_completion(
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int = 4096,
+) -> dict[str, Any]:
+    client = _get_client()
+    model = _get_model()
+    try:
+        resp = client.chat.completions.create(
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            messages=messages,
+            response_format={"type": "json_object"},
+        )
+    except Exception as exc:
+        err_low = str(exc).lower()
+        if any(k in err_low for k in ("response_format", "json_object", "400", "unsupported")):
+            resp = client.chat.completions.create(
+                model=model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                messages=messages,
+            )
+        else:
+            raise
+
+    choice = resp.choices[0]
+    msg = choice.message
+    raw = (getattr(msg, "content", None) or "").strip()
+    if raw:
+        return _extract_json_object(raw)
+
+    reasoning = (getattr(msg, "reasoning_content", None) or "").strip()
+    if reasoning:
+        try:
+            return _extract_json_object(reasoning)
+        except Exception:
+            pass
+
+    raise ValueError(
+        f"模型返回空内容 (finish_reason={choice.finish_reason}，可能是思考 token 耗尽了输出上限)"
+    )
 
 
 def generate_life_update(
@@ -258,10 +789,12 @@ def generate_life_update(
     recent_events: list[dict[str, Any]],
     recent_chat: list[dict[str, Any]],
     user_state: dict[str, Any],
+    memory_stats: Optional[dict[str, Any]] = None,
 ) -> dict[str, str]:
     weekday = time_utils.get_weekday_zh(now)
     day_period = time_utils.get_day_period_zh(now)
     now_str = time_utils.format_local_datetime(now)
+    is_digital = persona.get("existence_mode", "digital_ai") == "digital_ai"
 
     parts = [
         f"角色名称：{persona.get('name', 'Yui')}",
@@ -269,9 +802,15 @@ def generate_life_update(
     ]
     life_profile = (persona.get("life_profile") or "").strip()
     if life_profile:
-        parts.append(f"日常作息与生活习惯：\n{life_profile}")
+        parts.append(f"个人习惯与数字生活偏好：\n{life_profile}")
 
     parts.append(f"当前真实时间：{now_str}（{weekday} · {day_period}）")
+
+    if is_digital and memory_stats:
+        parts.append(
+            f"数字空间现状：当前记忆库里共有 {memory_stats.get('total', 0)} 条长期记忆"
+            f"（其中核心置顶 {memory_stats.get('pinned', 0)} 条）。"
+        )
 
     if prev_state:
         prev_dt = time_utils.parse_local_str(prev_state.get("updated_at"))
@@ -290,7 +829,7 @@ def generate_life_update(
             ev_dt = time_utils.parse_local_str(ev.get("created_at"))
             hhmm = ev_dt.strftime("%H:%M") if ev_dt else ""
             ev_lines.append(f"- [{hhmm} {ev.get('day_period', '')}] {ev.get('diary_note', '')}")
-        parts.append("最近 24 小时的生活轨迹：\n" + "\n".join(ev_lines))
+        parts.append("最近 24 小时的轨迹：\n" + "\n".join(ev_lines))
 
     if recent_chat:
         chat_lines = []
@@ -308,21 +847,24 @@ def generate_life_update(
     elif pc_status == "AWAY":
         parts.append("补充感知：对方此刻离开了电脑。")
 
-    parts.append("请输出此刻新的 JSON 生活状态：")
+    parts.append("请输出此刻新的 JSON 状态：")
+    sys_prompt = DIGITAL_LIFE_UPDATE_SYSTEM_PROMPT if is_digital else LIFE_UPDATE_SYSTEM_PROMPT
 
-    resp = _get_client().chat.completions.create(
-        model=_get_model(),
-        temperature=0.85,
-        max_tokens=512,
+    parsed = _create_json_completion(
         messages=[
-            {"role": "system", "content": LIFE_UPDATE_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n\n".join(parts)},
         ],
+        temperature=0.85,
+        max_tokens=4096,
     )
-    raw = (resp.choices[0].message.content or "").strip()
-    parsed = _extract_json_object(raw)
 
-    activity = str(parsed.get("activity") or "").strip() or "安静待在屋里发了会儿呆"
+    default_act = (
+        "安安静静待在电脑后台，听着时间一点点流过"
+        if is_digital
+        else "安静待在屋里发了会儿呆"
+    )
+    activity = str(parsed.get("activity") or "").strip() or default_act
     mood = str(parsed.get("mood") or "").strip() or "平静"
     thought = str(parsed.get("thought") or "").strip()
     diary_note = str(parsed.get("diary_note") or "").strip() or activity
@@ -331,4 +873,54 @@ def generate_life_update(
         "mood": mood,
         "thought": thought,
         "diary_note": diary_note,
+    }
+
+
+def extract_long_term_memories(
+    persona: dict[str, Any],
+    new_messages: list[dict[str, Any]],
+    existing_memories: list[dict[str, Any]],
+) -> dict[str, list[Any]]:
+    mem_lines = []
+    for m in existing_memories:
+        pin_tag = "[置顶]" if m.get("status") == "pinned" else ""
+        mem_lines.append(
+            f"[{m['id']}] ({m.get('category', 'fact')}{pin_tag}) {m['content']}"
+        )
+    existing_block = "\n".join(mem_lines) if mem_lines else "（暂无已有记忆）"
+
+    dlg_lines = []
+    for item in new_messages[-24:]:
+        role = item.get("role")
+        content = (item.get("content") or "").strip().replace("\n", " ")
+        if not content:
+            continue
+        who = "用户" if role == "user" else f"{persona.get('name', 'AI')}"
+        ts = (item.get("created_at") or "")[5:16]
+        src = item.get("source") or ""
+        tag = f"{ts} {src}".strip()
+        dlg_lines.append(f"- [{tag}] {who}: {content[:180]}")
+
+    user_prompt = (
+        f"当前人设：{persona.get('name', 'Yui')}\n\n"
+        f"【现有活跃记忆列表】\n{existing_block}\n\n"
+        f"【最新一段对话记录】\n" + ("\n".join(dlg_lines) or "（无内容）")
+    )
+
+    parsed = _create_json_completion(
+        messages=[
+            {"role": "system", "content": MEMORY_EXTRACT_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.2,
+        max_tokens=4096,
+    )
+
+    add_list = parsed.get("add") if isinstance(parsed.get("add"), list) else []
+    update_list = parsed.get("update") if isinstance(parsed.get("update"), list) else []
+    archive_list = parsed.get("archive") if isinstance(parsed.get("archive"), list) else []
+    return {
+        "add": [x for x in add_list if isinstance(x, dict)],
+        "update": [x for x in update_list if isinstance(x, dict)],
+        "archive": archive_list,
     }
