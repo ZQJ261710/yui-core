@@ -27,6 +27,8 @@ a:hover { text-decoration: underline; text-underline-offset: .25em; }
 }
 canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
 header, footer { display: flex; align-items: center; justify-content: space-between; }
+header { flex-wrap: wrap; gap: 8px 14px; }
+.header-controls { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; min-width: 0; }
 header h1, .back, footer a, footer span, .picker {
   background: #fffcf0ec; border: 1px solid #faf5e3; border-radius: 999px;
   box-shadow: 0 2px 12px #49402a12;
@@ -50,9 +52,10 @@ h1 { font-size: .95rem; font-weight: 600; letter-spacing: .12em; padding: 5px 15
   background: #fffaf0f7; border: 1px solid #fffdf2; border-radius: 14px;
   box-shadow: 0 8px 36px #46311c33;
 }
-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 20px; align-items: center; }
-.byline { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 13px; }
-h2 { font: italic 600 2.3rem/1.05 Georgia, "Times New Roman", serif; color: #294d48; }
+#speech-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 20px; align-items: center; margin-top: 6px; }
+.byline { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+#name { font: italic 600 2.3rem/1.05 Georgia, "Times New Roman", serif; color: #294d48; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 label { font-size: .76rem; color: #5d6860; letter-spacing: .06em; }
 textarea {
   display: block; width: 100%; min-width: 0; resize: none; border: 0;
@@ -65,7 +68,42 @@ button {
   font-family: inherit; font-size: .95rem; font-weight: 600;
 }
 button:hover { background: #346259; }
-button span:first-child { font-size: .7em; margin-right: 4px; }
+#speak span:first-child { font-size: .7em; margin-right: 4px; }
+.header-controls button, .drawer-header button, #replay-btn {
+  padding: 5px 12px; font-size: .8rem; color: var(--ink);
+  background: #fffcf0f2; border: 1px solid #c5c6af;
+}
+.header-controls button:hover, .drawer-header button:hover, #replay-btn:hover { background: #eee7d4; }
+.header-controls button[aria-pressed="true"], .header-controls button[aria-expanded="true"] {
+  color: #fffaf0; background: var(--ink); border-color: var(--ink);
+}
+#persona-status, #reply-source, #reply-tools > * {
+  padding: 2px 9px; font-size: .76rem; border-radius: 999px;
+  background: #e4ede3; color: var(--ink); overflow-wrap: anywhere;
+}
+#persona-status:empty { display: none; }
+#reply-source { background: #f0e5cf; color: #685339; }
+#replay-btn { margin-inline-start: auto; }
+#reply-area { display: grid; gap: 8px; overflow-wrap: anywhere; }
+#reply-text { font-size: 1.05rem; line-height: 1.65; white-space: pre-wrap; }
+#reply-text:not(:empty) { margin-top: 8px; }
+#reply-text:empty { display: none; }
+#reply-tools, #reply-attachments { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#reply-tools > * { border: 1px solid #c8d4c6; }
+#reply-attachments img {
+  display: block; width: 90px; height: 64px; object-fit: cover; cursor: zoom-in;
+  border: 1px solid #bcb69f; border-radius: 6px;
+}
+#reply-attachments img:hover { border-color: var(--ink); }
+#pending-actions { display: grid; gap: 8px; margin-block: 10px; }
+#pending-actions > * {
+  padding: 10px 12px; background: #fff2d6; border: 1px solid #d5b474;
+  border-inline-start: 3px solid #9c732f; border-radius: 8px; overflow-wrap: anywhere;
+}
+#pending-actions .btn-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+#pending-actions button { padding: 4px 12px; font-size: .8rem; border: 1px solid var(--ink); }
+#pending-actions .reject, #pending-actions .danger { background: #fffaf0; color: #784b29; border-color: #b38b63; }
+#pending-actions .reject:hover, #pending-actions .danger:hover { background: #f4e3c9; }
 #audio-status { font-size: .86rem; overflow-wrap: anywhere; }
 #audio-status:not(:empty), audio:not([hidden]) { margin-top: 8px; }
 audio { display: block; width: 100%; height: 36px; }
@@ -73,13 +111,37 @@ footer { justify-content: flex-end; margin-top: 14px; }
 footer a, footer span { font-size: .74rem; padding: 6px 13px; }
 .picker { display: flex; align-items: center; gap: .3em; padding: 5px 10px; }
 .picker select { font: inherit; color: var(--ink); background: transparent; border: 0; cursor: pointer; }
+#character { max-width: 15ch; }
+#history-drawer {
+  position: fixed; inset: 0 0 0 auto; z-index: 2; width: min(400px, 100%);
+  display: grid; grid-template-rows: auto minmax(0, 1fr);
+  background: #fffaf0f2; backdrop-filter: blur(12px); border-inline-start: 1px solid #cbbfa7;
+  box-shadow: -8px 0 30px #493b2529;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #history-drawer { animation: drawer-arrive .2s ease-out; }
+  @keyframes drawer-arrive { from { transform: translateX(100%); } to { transform: translateX(0); } }
+}
+.drawer-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 16px; border-bottom: 1px solid #d5ccb7; }
+.drawer-header h2 { margin-inline-end: auto; font-size: 1.1rem; color: var(--ink); }
+#history-list {
+  display: flex; flex-direction: column; gap: 10px; padding: 16px; overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.msg-item { max-width: 90%; padding: 8px 12px; border: 1px solid; border-radius: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.msg-item.user { align-self: flex-end; background: #e1ece1; border-color: #bbcdbf; border-bottom-right-radius: 3px; }
+.msg-item.assistant { align-self: flex-start; background: #fffcf5; border-color: #d7cdb5; border-bottom-left-radius: 3px; }
+.msg-meta { font-size: .74rem; color: #59665d; margin-bottom: 3px; }
 :focus-visible { outline: 3px solid #44776a; outline-offset: 3px; }
 @media (max-width: 640px) {
   .cottage { padding: 14px 14px 16px; }
   .cottage::before { background-position: 32% center; }
+  .header-controls { flex-basis: 100%; justify-content: flex-start; }
+  #history-drawer { width: min(100%, 360px); }
+  .drawer-header, #history-list { padding: 12px; }
   .portrait { height: clamp(280px, calc(100svh - 280px), 550px); }
   .dialogue { padding: 15px 16px; }
-  form { gap: 7px 10px; }
+  #speech-form { gap: 7px 10px; }
   button { padding: 10px 16px; }
   textarea { font-size: 1rem; }
   footer { margin-top: 10px; }

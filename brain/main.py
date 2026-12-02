@@ -367,8 +367,11 @@ def chat_endpoint(payload: ChatPayload):
 
 
 @app.get("/chat/history")
-def chat_history(limit: int = 50):
-    return {"messages": chat_store.get_recent_messages(limit=min(max(1, limit), 200))}
+def chat_history(limit: int = 50, after_id: Optional[int] = None):
+    safe_limit = min(max(1, limit), 200)
+    if after_id is not None:
+        return {"messages": chat_store.get_messages_after(after_id, limit=safe_limit)}
+    return {"messages": chat_store.get_recent_messages(limit=safe_limit)}
 
 
 @app.post("/chat/clear")

@@ -454,6 +454,17 @@ async def api_update_config(payload: ConfigUpdatePayload):
         load_config(), payload.model_dump(exclude_none=True, exclude={"restart_services"})
     )
 
+    agent_sets_vision = isinstance(payload.agent, dict) and "vision_enabled" in payload.agent
+    screen_watch = payload.probe.get("screen_watch") if isinstance(payload.probe, dict) else None
+    screen_watch_sets_vision = isinstance(screen_watch, dict) and "use_vision" in screen_watch
+
+    if agent_sets_vision and not screen_watch_sets_vision:
+        cfg.setdefault("probe", {}).setdefault("screen_watch", {})["use_vision"] = bool(
+            cfg["agent"]["vision_enabled"]
+        )
+    elif screen_watch_sets_vision and not agent_sets_vision:
+        cfg.setdefault("agent", {})["vision_enabled"] = bool(cfg["probe"]["screen_watch"]["use_vision"])
+
     save_config(cfg, sync_env=True)
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")
 

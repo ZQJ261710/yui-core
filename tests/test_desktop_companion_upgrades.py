@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, call, patch, sentinel
 
-from brain import chat_store, db, llm, main, pc_tools, screen_watcher, token_tracker, tts
+from brain import chat_store, db, llm, main, pc_agent, pc_tools, screen_watcher, token_tracker, tts
 from brain import webui_api, webui_store
 from voice_discord import bot
 
@@ -257,6 +257,54 @@ class ScreenWatcherTests(unittest.TestCase):
     def configure_screen_watch(self, **overrides):
         watch = {"enabled": True, "cooldown_sec": 180, "use_vision": False, **overrides}
         webui_store.save_config({"probe": {"screen_watch": watch}}, sync_env=False)
+
+    def test_vision_toggle_defaults_sync_and_screenshot_fallback(self):
+        self.assertIs(webui_store.get_agent_config()["vision_enabled"], True)
+
+        with patch.object(webui_api, "process_manager"):
+            disabled = asyncio.run(webui_api.api_update_config(webui_api.ConfigUpdatePayload(
+                probe={"screen_watch": {"use_vision": False}},
+            )))
+            self.assertIs(disabled["config"]["agent"]["vision_enabled"], False)
+            self.assertIs(webui_store.get_agent_config()["vision_enabled"], False)
+
+            enabled = asyncio.run(webui_api.api_update_config(webui_api.ConfigUpdatePayload(
+                agent={"vision_enabled": True},
+            )))
+            self.assertIs(enabled["config"]["probe"]["screen_watch"]["use_vision"], True)
+            self.assertIs(webui_store.get_screen_watch_config()["use_vision"], True)
+
+        self.configure_screen_watch(enabled=True, use_vision=True)
+        cfg = {"vision_enabled": False}
+        spec = pc_tools.get_tool_spec("pc_screenshot")
+        self.assertIsNotNone(spec)
+        png = pc_tools.encode_rgb_png([b"\x00\x00\x00"], width=1, height=1)
+
+        def capture(path, *, max_width):
+            path.write_bytes(png)
+            return {
+                "path": str(path),
+                "url": f"/api/agent/screenshots/{path.name}",
+                "filename": path.name,
+            }
+
+        with (
+            patch.object(pc_tools, "_capture_screen_png", side_effect=capture),
+            patch.object(llm, "has_api_key", return_value=True),
+            patch.object(
+                llm, "analyze_image_with_vision", side_effect=["A desktop window", RuntimeError("no vision")],
+            ) as analyze,
+        ):
+            result, [attachment] = pc_agent._run_tool_now(spec, {}, cfg)
+            analyze.assert_called_once_with(attachment["path"], ANY)
+            self.assertEqual(result["vision_analysis"], "A desktop window")
+
+            analyze.reset_mock()
+            result, [attachment] = pc_agent._run_tool_now(spec, {}, cfg)
+            analyze.assert_called_once_with(attachment["path"], ANY)
+            self.assertIn("no vision", result["vision_note"])
+            self.assertNotIn("vision_analysis", result)
+            self.assertEqual(Path(attachment["path"]).read_bytes(), png)
 
     def test_classifies_foreground_processes(self):
         for process, expected in (

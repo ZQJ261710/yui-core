@@ -157,7 +157,7 @@ def _default_config() -> dict[str, Any]:
         "agent": {
             "enabled": True,
             "auth_mode": "tiered",
-            "vision_enabled": False,
+            "vision_enabled": True,
             "allowed_dirs": "",
             "groups": {
                 "system": True,
@@ -380,7 +380,7 @@ def get_agent_config() -> dict[str, Any]:
     return {
         "enabled": bool(ag.get("enabled", True)),
         "auth_mode": auth_mode,
-        "vision_enabled": bool(ag.get("vision_enabled", False)),
+        "vision_enabled": bool(ag.get("vision_enabled", True)),
         "allowed_dirs": raw_allowed,
         "allowed_dirs_list": allowed_list,
         "groups": groups,

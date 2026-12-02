@@ -3,7 +3,7 @@ import re
 from datetime import timedelta
 from typing import Any, Optional
 
-from brain import db, llm, pc_tools, time_utils
+from brain import db, llm, pc_tools, time_utils, webui_store
 from brain.process_manager import process_manager
 from brain.webui_store import get_agent_config
 
@@ -163,7 +163,11 @@ def _run_tool_now(
     question = str(res.pop("_question", "") or "").strip()
 
     if spec["name"] == "pc_screenshot" and att and att.get("path"):
-        if cfg.get("vision_enabled") and llm.has_api_key():
+        sw_cfg = webui_store.get_screen_watch_config()
+        vision_on = bool(cfg.get("vision_enabled")) or (
+            bool(sw_cfg.get("enabled")) and bool(sw_cfg.get("use_vision"))
+        )
+        if vision_on and llm.has_api_key():
             try:
                 analysis = llm.analyze_image_with_vision(
                     att["path"],

@@ -750,7 +750,7 @@
         </label>
         <label class="checkbox-row">
           <input id="screenWatchUseVision" type="checkbox" checked />
-          启用截屏识图
+          启用截屏识图（与「电脑控制 → 多模态识图」同步；不支持识图的模型会自动降级）
         </label>
         <div class="field">
           <label for="screenWatchCooldownSec">冷却时间（秒）</label>
@@ -943,7 +943,7 @@
           </label>
           <label class="checkbox-row" style="margin:0;margin-left:16px;">
             <input type="checkbox" id="agentVisionEnabled" />
-            开启多模态识图（截图后调用当前模型看懂画面；不支持识图的模型会自动降级仅发图）
+            开启多模态识图（与「平台与感知 → 启用截屏识图」同步；不支持识图的模型会自动降级）
           </label>
         </div>
         <div style="border-top:1px dashed var(--border); padding-top:12px;">
@@ -1506,7 +1506,7 @@
       document.getElementById("agentAuthMode").value = cfg.agent?.auth_mode || "tiered";
       document.getElementById("agentAllowedDirs").value = cfg.agent?.allowed_dirs || "";
       document.getElementById("agentEnabled").checked = cfg.agent?.enabled !== false;
-      document.getElementById("agentVisionEnabled").checked = Boolean(cfg.agent?.vision_enabled);
+      document.getElementById("agentVisionEnabled").checked = cfg.agent?.vision_enabled !== false;
       const grps = cfg.agent?.groups || {};
       document.getElementById("agentGrpSystem").checked = grps.system !== false;
       document.getElementById("agentGrpFiles").checked = grps.files !== false;
@@ -1870,6 +1870,8 @@
             restart_services: restart,
           }),
         });
+        document.getElementById("agentVisionEnabled").checked = saved.config?.agent?.vision_enabled !== false;
+        document.getElementById("screenWatchUseVision").checked = saved.config?.probe?.screen_watch?.use_vision !== false;
         const watch = saved.config.probe.screen_watch;
         state.screenWatchRevision++;
         updateScreenWatchStatus({ ...state.screenWatch, enabled: watch.enabled, sleep_mode: watch.sleep_mode });
@@ -2168,7 +2170,7 @@
     /* PC Control Agent */
     async function saveAgentConfig() {
       try {
-        await api("/api/config", {
+        const res = await api("/api/config", {
           method: "PUT",
           body: JSON.stringify({
             agent: {
@@ -2187,6 +2189,8 @@
             },
           }),
         });
+        document.getElementById("screenWatchUseVision").checked = res.config?.probe?.screen_watch?.use_vision !== false;
+        document.getElementById("agentVisionEnabled").checked = res.config?.agent?.vision_enabled !== false;
         toast("电脑控制权限配置已保存");
         await refreshStatus();
       } catch (e) {
