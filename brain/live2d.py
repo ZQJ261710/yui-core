@@ -217,11 +217,14 @@ def register_live2d(app: FastAPI):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="准备 Live2D 本地运行库并导入模型")
+    parser.add_argument("--runtime-only", action="store_true", help="仅安装网页运行库，保留现有模型")
     parser.add_argument("--id", choices=MODELS, default=DEFAULT_MODEL)
     parser.add_argument("archive", nargs="?", type=Path)
     args = parser.parse_args()
     try:
         install_runtime()
+        if args.runtime_only:
+            parser.exit(0, "网页运行库已就绪。\n")
         archive = args.archive
         if archive is None:
             source = DATA / "models" / args.id / "source"

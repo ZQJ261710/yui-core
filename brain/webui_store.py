@@ -12,6 +12,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 CONFIG_PATH = DATA_DIR / "webui_config.json"
 ENV_PATH = PROJECT_ROOT / ".env"
+DEFAULT_TTS_VOICE = "zh-CN-XiaoyiNeural"
 
 LLM_KEY_CANDIDATES = {
     "api_key": ("LLM_API_KEY", "OPENAI_API_KEY", "API_KEY"),
@@ -27,7 +28,7 @@ LLM_PRICING_DEFAULTS = {
     "monthly_budget": 50.0,
 }
 TTS_DEFAULTS = {
-    "voice": "zh-CN-XiaoyiNeural",
+    "voice": DEFAULT_TTS_VOICE,
     "provider": "edge",
     "gemini_api_key": "",
     "gemini_voice": "Aoede",
@@ -68,12 +69,20 @@ def _tts_env_name(key: str) -> str:
     return f"TTS_{key.upper()}"
 
 
+def _normalize_tts_voice(voice: Any) -> str:
+    return (voice.strip() if isinstance(voice, str) else "") or DEFAULT_TTS_VOICE
+
+
 def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
-    tts = cfg.get("tts", {})
-    return {
+    tts = cfg.get("tts")
+    if not isinstance(tts, dict):
+        tts = {}
+    env = {
         _tts_env_name(key): str(tts.get(key, default))
         for key, default in TTS_DEFAULTS.items()
     }
+    env["TTS_VOICE"] = _normalize_tts_voice(tts.get("voice"))
+    return env
 
 
 def build_proactive_env(cfg: dict[str, Any]) -> dict[str, str]:
@@ -130,6 +139,7 @@ def _default_config() -> dict[str, Any]:
             except ValueError:
                 value = default
         tts[key] = value
+    tts["voice"] = _normalize_tts_voice(tts["voice"])
 
     default_persona_id = "default_yui"
     return {
@@ -226,7 +236,6 @@ def _sync_to_env_file(cfg: dict[str, Any]) -> None:
         env_keys.get("api_key", "LLM_API_KEY"): cfg["llm"].get("api_key", ""),
         env_keys.get("model", "LLM_MODEL"): cfg["llm"].get("model", ""),
         **build_tts_env(cfg),
-        **build_proactive_env(cfg),
         "DISCORD_BOT_TOKEN": cfg["discord"].get("bot_token", ""),
         "TARGET_USER_ID": str(cfg["discord"].get("target_user_id", "")),
         "BRAIN_BASE_URL": cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000"),
@@ -335,8 +344,10 @@ def get_llm_pricing() -> dict[str, Any]:
 
 
 def get_tts_config() -> dict[str, Any]:
-    tts = load_config().get("tts")
-    return _deep_merge(TTS_DEFAULTS, tts) if isinstance(tts, dict) else dict(TTS_DEFAULTS)
+    saved = load_config().get("tts")
+    tts = _deep_merge(TTS_DEFAULTS, saved) if isinstance(saved, dict) else dict(TTS_DEFAULTS)
+    tts["voice"] = _normalize_tts_voice(tts["voice"])
+    return tts
 
 
 def get_screen_watch_config() -> dict[str, Any]:

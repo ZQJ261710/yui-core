@@ -2173,8 +2173,7 @@
 
     async function playAudioFromTTS(text, playerId, showControls = true, settings = {}) {
       const { volume = state.config?.tts?.volume ?? 100, ...overrides } = settings;
-      const voice = (overrides.voice ?? document.getElementById("ttsVoice").value.trim()) || "zh-CN-XiaoyiNeural";
-      const payload = { text, ...overrides, voice };
+      const payload = { text, ...overrides };
       if (overrides.provider === undefined && state.config?.tts?.provider === "gemini") {
         payload.gemini_api_key = state.config.tts.gemini_api_key || state.config.llm?.api_key || "";
       }

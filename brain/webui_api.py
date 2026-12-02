@@ -28,6 +28,7 @@ from brain.process_manager import process_manager
 from brain.screen_watcher import get_foreground_window, screen_watcher
 from brain.tts import synthesize_gemini_audio
 from brain.webui_store import (
+    DEFAULT_TTS_VOICE,
     PROJECT_ROOT,
     _deep_merge,
     activate_persona,
@@ -57,11 +58,11 @@ class PersonaPayload(BaseModel):
 
 class TTSPreviewPayload(BaseModel):
     text: str
-    voice: str = ""
-    provider: str = ""
-    gemini_voice: str = ""
-    gemini_model: str = ""
-    gemini_api_key: str = ""
+    voice: str | None = None
+    provider: str | None = None
+    gemini_voice: str | None = None
+    gemini_model: str | None = None
+    gemini_api_key: str | None = None
 
 
 class LLMProbePayload(BaseModel):
@@ -611,20 +612,21 @@ def _clean_text_for_tts(text: str) -> str:
 
 async def synthesize_tts_bytes(
     text: str,
-    voice: str = "",
-    provider: str = "",
-    gemini_voice: str = "",
-    gemini_model: str = "",
-    gemini_api_key: str = "",
+    voice: str | None = None,
+    provider: str | None = None,
+    gemini_voice: str | None = None,
+    gemini_model: str | None = None,
+    gemini_api_key: str | None = None,
 ) -> tuple[bytes, str]:
     cfg = get_tts_config()
-    edge_voice = voice.strip() or cfg["voice"]
-    if (provider.strip() or cfg["provider"]).lower() == "gemini":
+    edge_voice = (voice or "").strip() or (cfg.get("voice") or "").strip() or DEFAULT_TTS_VOICE
+    if ((provider or "").strip() or cfg["provider"] or "").strip().lower() == "gemini":
         try:
             return await synthesize_gemini_audio(
-                text, gemini_voice.strip() or cfg["gemini_voice"],
-                gemini_model.strip() or cfg["gemini_model"],
-                gemini_api_key.strip() or cfg["gemini_api_key"],
+                text,
+                (gemini_voice or "").strip() or cfg["gemini_voice"],
+                (gemini_model or "").strip() or cfg["gemini_model"],
+                (gemini_api_key or "").strip() or cfg["gemini_api_key"],
             )
         except Exception as exc:
             process_manager.add_log("brain", f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
@@ -645,7 +647,14 @@ async def api_tts_preview(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        audio, media_type = await synthesize_tts_bytes(**{**payload.model_dump(), "text": text})
+        audio, media_type = await synthesize_tts_bytes(
+            text=text,
+            voice=payload.voice,
+            provider=payload.provider,
+            gemini_voice=payload.gemini_voice,
+            gemini_model=payload.gemini_model,
+            gemini_api_key=payload.gemini_api_key,
+        )
         return Response(content=audio, media_type=media_type)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
