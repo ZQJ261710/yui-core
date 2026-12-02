@@ -13,7 +13,7 @@ Use Python 3.11+ and run these PowerShell commands from the repository root.
 - On a fresh checkout, use `Copy-Item .env.example .env` and fill in the credentials for the services you intend to use. Discord voice playback requires `ffmpeg` on `PATH`.
 - Run `.\start.bat` to create the virtual environment on first launch and open the console at `http://127.0.0.1:8000`. Use the console to manage the probe and bot.
 - After editing `requirements.txt`, run `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` to refresh the existing environment.
-- Keep `.env`, `.venv/`, local workspace settings, and runtime files under `data/` out of commits. Chat history and window titles can contain personal information.
+- Commit the active model pointers and web assets under `data/live2d/models/`. Keep source archives, personal data, `.env`, `.venv/`, and local workspace settings out of commits.
 
 ## Coding Style
 

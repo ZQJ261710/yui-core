@@ -18,6 +18,7 @@ from brain.process_manager import process_manager
 from brain.screen_watcher import get_foreground_window, screen_watcher
 from brain.tts import synthesize_gemini_audio
 from brain.webui_store import (
+    DEFAULT_TTS_VOICE,
     PROJECT_ROOT,
     _deep_merge,
     activate_persona,
@@ -47,26 +48,7 @@ class PersonaPayload(BaseModel):
 
 class TTSPreviewPayload(BaseModel):
     text: str
-    voice: str = ""
-    provider: str = ""
-    gemini_voice: str = ""
-    gemini_model: str = ""
-    gemini_api_key: str = ""
-
-
-class LLMProbePayload(BaseModel):
-    base_url: str = ""
-    api_key: str = ""
-    timeout_sec: float = 15.0
-
-
-class ProbeSleepPayload(BaseModel):
-    sleep: bool
-
-
-class ScreenWatchTriggerPayload(BaseModel):
-    process_name: str = ""
-    window_title: str = ""
+    voice: str | None = None
 
 
 class GreetTestPayload(BaseModel):
@@ -596,8 +578,18 @@ async def api_tts_preview(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        audio, media_type = await synthesize_tts_bytes(**{**payload.model_dump(), "text": text})
-        return Response(content=audio, media_type=media_type)
+        voice = (payload.voice or "").strip()
+        if not voice:
+            saved_voice = load_config()["tts"].get("voice")
+            voice = saved_voice.strip() if isinstance(saved_voice, str) else ""
+        communicate = edge_tts.Communicate(text=text, voice=voice or DEFAULT_TTS_VOICE)
+        chunks = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                chunks.extend(chunk["data"])
+        if not chunks:
+            raise RuntimeError("TTS 未返回音频数据")
+        return Response(content=bytes(chunks), media_type="audio/mpeg")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
 

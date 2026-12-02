@@ -2026,13 +2026,7 @@
       }
     }
 
-    async function playAudioFromTTS(text, playerId, showControls = true, settings = {}) {
-      const { volume = state.config?.tts?.volume ?? 100, ...overrides } = settings;
-      const voice = (overrides.voice ?? document.getElementById("ttsVoice").value.trim()) || "zh-CN-XiaoyiNeural";
-      const payload = { text, ...overrides, voice };
-      if (overrides.provider === undefined && state.config?.tts?.provider === "gemini") {
-        payload.gemini_api_key = state.config.tts.gemini_api_key || state.config.llm?.api_key || "";
-      }
+    async function playAudioFromTTS(text, playerId, showControls = true, voice) {
       const resp = await fetch("/api/tts/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2061,7 +2055,7 @@
       }
       toast("正在生成试听语音...");
       try {
-        await playAudioFromTTS(text, "ttsAudioPlayer", true, settings);
+        await playAudioFromTTS(text, "ttsAudioPlayer", true, document.getElementById("ttsVoice").value.trim());
       } catch (e) {
         toast(e.message);
       }

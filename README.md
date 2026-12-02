@@ -74,7 +74,9 @@ python voice_discord/bot.py
 
 右上角的「角色」可切换本机已导入的鲨鱼修女、神宫白子和简。首次打开默认选择鲨鱼修女，之后记住本浏览器上次成功加载的角色。切换时可以继续播放当前台词。鲨鱼修女的模型作者为いちごミルク。[模型下载与使用条款](https://booth.pm/zh-tw/items/4499251)
 
-将原包导入对应角色后刷新页面。在仓库根目录运行（替换示例路径，Windows 使用系统 tar 读取 RAR）：
+此分支包含三个角色的网页模型。首次克隆并安装 Python 依赖后，在仓库根目录运行 `.\.venv\Scripts\python.exe -m brain.live2d --runtime-only` 下载并校验网页运行库。控制台保存音色后，已打开的海边小屋会在下次点击「试听」时使用新音色。
+
+替换某个角色时，运行对应命令并刷新页面（Windows 使用系统 tar 读取 RAR）：
 
 ```powershell
 .\.venv\Scripts\python.exe -m brain.live2d --id same-sister "D:\Models\Same_Sister.zip"
@@ -82,7 +84,7 @@ python voice_discord/bot.py
 .\.venv\Scripts\python.exe -m brain.live2d --id jian "D:\Models\简__1_.rar"
 ```
 
-首次准备会下载并校验网页运行库。模型保存在 `data/live2d/models/<角色 ID>/` 下，`source/` 保留原包，网页从 `runtime/` 加载。旧版已导入的鲨鱼修女会自动迁入。模型和原包均在 Git 忽略范围内。
+Git 同步 `data/live2d/models/<角色 ID>/active` 及 `runtime/` 中的网页模型资源。`source/` 中的原包、网页运行库、个人配置和数据库仅保存在本机。神宫白子由神宫小铺发布。[模型作者页面](https://booth.pm/ja/items/7254041)
 
 ## 隐私说明
 
