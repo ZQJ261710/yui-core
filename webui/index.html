@@ -141,6 +141,18 @@
     .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); margin-bottom: 10px; cursor: pointer; }
     .checkbox-row input { width: auto; }
 
+    .reminder-form { margin-bottom: 12px; }
+    .reminder-form input, .reminder-form select { width: auto; padding: 5px 8px; font-size: 13px; }
+    .reminder-form input { flex: 1 1 160px; min-width: 0; }
+    .reminder-row { padding: 8px 0; border-top: 1px solid var(--border); }
+    .reminder-details { flex: 1 1 200px; overflow-wrap: anywhere; }
+    .reminder-meta { color: var(--muted); font-size: 12px; }
+    #remindersPendingBadge {
+      padding: 2px 8px; border: 1px solid var(--border); border-radius: 12px;
+      color: var(--muted); font-size: 12px; font-weight: normal;
+    }
+    #remindersPendingBadge:empty { display: none; }
+
     /* Logs */
     .log-box {
       background: #080c17; border: 1px solid var(--border); border-radius: 10px;
@@ -400,6 +412,29 @@
         </div>
         <div id="lifeThoughtText" class="life-thought" style="display:none;"></div>
         <div id="lifeEventsList" class="life-events" style="display:none;"></div>
+      </div>
+
+      <div class="card" id="remindersCard">
+        <h3>
+          <span>⏰ 定时提醒与日程</span>
+          <span class="btn-row">
+            <span id="remindersPendingBadge" class="chip"></span>
+            <button type="button" class="btn sm" onclick="loadReminders()">刷新</button>
+          </span>
+        </h3>
+        <div class="field btn-row reminder-form">
+          <input id="reminderTitle" type="text" aria-label="提醒事项" placeholder="提醒事项，例如：喝水 / 看天象">
+          <input id="reminderDelayMin" type="number" min="1" step="any" aria-label="延迟分钟数" placeholder="多少分钟后（可选）">
+          <input id="reminderDueAt" type="text" aria-label="指定提醒时间" placeholder="或指定时间如 22:30 / 2026-12-03 09:00">
+          <select id="reminderRepeat" aria-label="重复频率">
+            <option value="none">仅一次</option>
+            <option value="daily">每天</option>
+            <option value="weekdays">工作日</option>
+            <option value="weekly">每周</option>
+          </select>
+          <button type="button" id="addReminderBtn" class="btn sm primary" onclick="createReminderFromUI()">添加提醒</button>
+        </div>
+        <div id="remindersList"></div>
       </div>
 
       <div class="card" id="greetTestCard" style="display:none;">
@@ -741,6 +776,7 @@
 
       <div class="card">
         <h3>主动多模态看屏感知</h3>
+        <div class="hint">开启「✨ 自主搭话」后，后台心跳触发的看屏观察统一交给「自主搭话」处理，避免重复插话。仍可随时手动点击「👀 立即看屏点评」。</div>
         <label class="checkbox-row">
           <input id="screenWatchEnabled" type="checkbox" />
           启用主动看屏
@@ -781,9 +817,9 @@
           <div class="field">
             <label for="proactiveFrequency">搭话频率</label>
             <select id="proactiveFrequency" onchange="document.getElementById('proactiveCooldownSec').value = 0">
-              <option value="quiet">安静 · 约 25 分钟</option>
-              <option value="balanced">适中 · 约 12 分钟</option>
-              <option value="lively">活泼 · 约 5 分钟</option>
+              <option value="quiet">安静 · 约 45 分钟</option>
+              <option value="balanced">适中 · 约 20 分钟</option>
+              <option value="lively">活泼 · 约 8 分钟</option>
             </select>
           </div>
           <div class="field">
@@ -792,11 +828,11 @@
           </div>
           <div class="field">
             <label for="proactiveDwellSec">前台停留门槛秒数</label>
-            <input id="proactiveDwellSec" type="number" min="5" max="600" value="25" required />
+            <input id="proactiveDwellSec" type="number" min="5" max="600" value="60" required />
           </div>
           <div class="field">
             <label for="proactiveMaxUnanswered">连续未回复退避上限</label>
-            <input id="proactiveMaxUnanswered" type="number" min="1" max="10" value="2" required />
+            <input id="proactiveMaxUnanswered" type="number" min="1" max="10" value="1" required />
           </div>
         </div>
         <label class="checkbox-row"><input id="proactiveTrigShift" type="checkbox" /> 活动切换：专注后切换场景</label>
@@ -1040,6 +1076,8 @@
       screenWatchSaving: false,
       screenWatchRevision: 0,
       lastProactiveMessageId: null,
+      remindersPending: null,
+      remindersRequest: 0,
       llmProbeRevision: 0,
       tokenStatsScope: "day",
       tokenStatsRequest: 0,
@@ -1094,6 +1132,14 @@
       const screenWatchRevision = state.screenWatchRevision;
       try {
         const data = await api("/api/status");
+        if (typeof data.reminders_pending === "number") {
+          const previousCount = state.remindersPending;
+          state.remindersPending = data.reminders_pending;
+          document.getElementById("remindersPendingBadge").textContent = `${data.reminders_pending} 项待提醒`;
+          if (previousCount !== null && previousCount !== data.reminders_pending) {
+            loadReminders();
+          }
+        }
         const stats = data.tokens_today;
         if (stats) {
           document.getElementById("todayRequests").textContent = formatTokenNumber(stats.requests);
@@ -1135,6 +1181,105 @@
           badge.style.display = pendingCnt > 0 ? "inline-block" : "none";
         }
       } catch (e) {}
+    }
+
+    async function loadReminders() {
+      const request = ++state.remindersRequest;
+      const list = document.getElementById("remindersList");
+      try {
+        const { reminders } = await api("/api/reminders?status=pending");
+        if (request !== state.remindersRequest) return;
+        const repeatOptions = document.getElementById("reminderRepeat").options;
+        const repeatLabels = new Map(Array.from(repeatOptions, option => [option.value, option.textContent]));
+        const rows = document.createDocumentFragment();
+        for (const reminder of reminders) {
+          const row = document.createElement("div");
+          row.className = "btn-row reminder-row";
+          const details = document.createElement("div");
+          details.className = "reminder-details";
+          const title = document.createElement("div");
+          title.textContent = reminder.title;
+          const meta = document.createElement("div");
+          meta.className = "reminder-meta";
+          const repeat = reminder.repeat_rule !== "none" && repeatLabels.get(reminder.repeat_rule);
+          meta.textContent = repeat ? `${reminder.due_at} · ${repeat}` : reminder.due_at;
+          details.append(title, meta);
+
+          const cancel = document.createElement("button");
+          cancel.type = "button";
+          cancel.className = "btn sm";
+          cancel.textContent = "取消";
+          cancel.onclick = () => cancelReminderFromUI(reminder.id);
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "btn sm danger";
+          remove.textContent = "删除";
+          remove.onclick = () => deleteReminderFromUI(reminder.id);
+          row.append(details, cancel, remove);
+          rows.append(row);
+        }
+        list.replaceChildren(rows);
+        if (!reminders.length) list.textContent = "暂无待提醒事项";
+      } catch (e) {
+        if (request === state.remindersRequest) toast("读取提醒失败：" + e.message);
+      }
+    }
+
+    async function createReminderFromUI() {
+      const title = document.getElementById("reminderTitle");
+      const delay = document.getElementById("reminderDelayMin");
+      const dueAt = document.getElementById("reminderDueAt");
+      const repeat = document.getElementById("reminderRepeat");
+      const button = document.getElementById("addReminderBtn");
+      if (button.disabled) return;
+      if (!title.value.trim()) {
+        toast("请输入提醒事项");
+        title.focus();
+        return;
+      }
+      if (!delay.reportValidity()) return;
+      if (!delay.value && !dueAt.value.trim()) {
+        toast("请输入延迟分钟数或指定时间");
+        delay.focus();
+        return;
+      }
+      button.disabled = true;
+      try {
+        await api("/api/reminders", {
+          method: "POST",
+          body: JSON.stringify({
+            title: title.value.trim(),
+            delay_minutes: delay.value ? delay.valueAsNumber : null,
+            due_at: dueAt.value.trim(),
+            repeat_rule: repeat.value,
+          }),
+        });
+        title.value = delay.value = dueAt.value = "";
+        repeat.value = "none";
+        await loadReminders();
+      } catch (e) {
+        toast("添加提醒失败：" + e.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function cancelReminderFromUI(id) {
+      try {
+        await api(`/api/reminders/${id}/cancel`, { method: "POST" });
+        await loadReminders();
+      } catch (e) {
+        toast("取消提醒失败：" + e.message);
+      }
+    }
+
+    async function deleteReminderFromUI(id) {
+      try {
+        await api(`/api/reminders/${id}`, { method: "DELETE" });
+        await loadReminders();
+      } catch (e) {
+        toast("删除提醒失败：" + e.message);
+      }
     }
 
     function renderScreenWatchStatus() {
@@ -1604,8 +1749,8 @@
       document.getElementById("proactiveEnabled").checked = proactive.enabled !== false;
       document.getElementById("proactiveFrequency").value = proactive.frequency || "balanced";
       document.getElementById("proactiveCooldownSec").value = proactive.min_cooldown_sec ?? 0;
-      document.getElementById("proactiveDwellSec").value = proactive.dwell_sec ?? 25;
-      document.getElementById("proactiveMaxUnanswered").value = proactive.max_unanswered ?? 2;
+      document.getElementById("proactiveDwellSec").value = proactive.dwell_sec ?? 60;
+      document.getElementById("proactiveMaxUnanswered").value = proactive.max_unanswered ?? 1;
       document.getElementById("proactiveUseVision").checked = proactive.use_vision !== false;
       document.getElementById("proactiveDiscordText").checked = proactive.deliver_discord_text !== false;
       document.getElementById("proactiveDiscordVoice").checked = proactive.deliver_discord_voice !== false;
@@ -2026,7 +2171,12 @@
       }
     }
 
-    async function playAudioFromTTS(text, playerId, showControls = true, voice) {
+    async function playAudioFromTTS(text, playerId, showControls = true, settings = {}) {
+      const { volume = state.config?.tts?.volume ?? 100, ...overrides } = settings;
+      const payload = { text, ...overrides };
+      if (overrides.provider === undefined && state.config?.tts?.provider === "gemini") {
+        payload.gemini_api_key = state.config.tts.gemini_api_key || state.config.llm?.api_key || "";
+      }
       const resp = await fetch("/api/tts/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2055,7 +2205,7 @@
       }
       toast("正在生成试听语音...");
       try {
-        await playAudioFromTTS(text, "ttsAudioPlayer", true, document.getElementById("ttsVoice").value.trim());
+        await playAudioFromTTS(text, "ttsAudioPlayer", true, settings);
       } catch (e) {
         toast(e.message);
       }
@@ -2412,6 +2562,7 @@
     (async function init() {
       await loadAllConfig();
       await refreshStatus();
+      await loadReminders();
       await refreshLogs();
       await loadChatHistory();
       setInterval(refreshStatus, 3000);

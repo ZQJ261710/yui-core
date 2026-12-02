@@ -11,7 +11,17 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools, token_tracker
+from brain import (
+    chat_store,
+    db,
+    life_engine,
+    llm,
+    memory_engine,
+    pc_agent,
+    pc_tools,
+    reminder_engine,
+    token_tracker,
+)
 from brain.live2d import register_live2d
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
@@ -49,6 +59,10 @@ class PersonaPayload(BaseModel):
 class TTSPreviewPayload(BaseModel):
     text: str
     voice: str | None = None
+    provider: str | None = None
+    gemini_voice: str | None = None
+    gemini_model: str | None = None
+    gemini_api_key: str | None = None
 
 
 class LLMProbePayload(BaseModel):
@@ -105,6 +119,14 @@ class MemoryRecallPayload(BaseModel):
     top_k: int | None = None
 
 
+class ReminderCreatePayload(BaseModel):
+    title: str
+    delay_minutes: float | None = None
+    due_at: str = ""
+    repeat_rule: str = "none"
+    note: str = ""
+
+
 router = APIRouter(prefix="/api", tags=["webui"])
 
 
@@ -143,6 +165,7 @@ async def api_status():
         "llm_health": llm.get_llm_runtime_health(),
         "screen_watch": screen_watcher.get_status(),
         "proactive": proactive_engine.get_status(),
+        "reminders_pending": len(reminder_engine.list_reminders(status="pending", limit=20)),
     }
 
 
@@ -192,6 +215,36 @@ def api_proactive_status():
 @router.post("/proactive/trigger")
 async def api_proactive_trigger():
     return await asyncio.to_thread(proactive_engine.evaluate_and_chime, True, "manual")
+
+
+@router.get("/reminders")
+def api_list_reminders(status: str = "pending", limit: int = 50):
+    return {"reminders": reminder_engine.list_reminders(status=status, limit=limit)}
+
+
+@router.post("/reminders")
+def api_create_reminder(payload: ReminderCreatePayload):
+    try:
+        created = reminder_engine.create_reminder(**payload.model_dump(), source="webui")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "reminder": created}
+
+
+@router.post("/reminders/{reminder_id}/cancel")
+def api_cancel_reminder(reminder_id: int):
+    try:
+        cancelled = reminder_engine.cancel_reminder(reminder_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Reminder not found") from exc
+    return {"ok": True, "reminder": cancelled}
+
+
+@router.delete("/reminders/{reminder_id}")
+def api_delete_reminder(reminder_id: int):
+    if not reminder_engine.delete_reminder(reminder_id):
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    return {"ok": True}
 
 
 @router.get("/life")
@@ -559,20 +612,21 @@ def _clean_text_for_tts(text: str) -> str:
 
 async def synthesize_tts_bytes(
     text: str,
-    voice: str = "",
-    provider: str = "",
-    gemini_voice: str = "",
-    gemini_model: str = "",
-    gemini_api_key: str = "",
+    voice: str | None = None,
+    provider: str | None = None,
+    gemini_voice: str | None = None,
+    gemini_model: str | None = None,
+    gemini_api_key: str | None = None,
 ) -> tuple[bytes, str]:
     cfg = get_tts_config()
-    edge_voice = voice.strip() or cfg["voice"]
-    if (provider.strip() or cfg["provider"]).lower() == "gemini":
+    edge_voice = (voice or "").strip() or (cfg.get("voice") or "").strip() or DEFAULT_TTS_VOICE
+    if ((provider or "").strip() or cfg["provider"] or "").strip().lower() == "gemini":
         try:
             return await synthesize_gemini_audio(
-                text, gemini_voice.strip() or cfg["gemini_voice"],
-                gemini_model.strip() or cfg["gemini_model"],
-                gemini_api_key.strip() or cfg["gemini_api_key"],
+                text,
+                (gemini_voice or "").strip() or cfg["gemini_voice"],
+                (gemini_model or "").strip() or cfg["gemini_model"],
+                (gemini_api_key or "").strip() or cfg["gemini_api_key"],
             )
         except Exception as exc:
             process_manager.add_log("brain", f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
@@ -593,18 +647,15 @@ async def api_tts_preview(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        voice = (payload.voice or "").strip()
-        if not voice:
-            saved_voice = load_config()["tts"].get("voice")
-            voice = saved_voice.strip() if isinstance(saved_voice, str) else ""
-        communicate = edge_tts.Communicate(text=text, voice=voice or DEFAULT_TTS_VOICE)
-        chunks = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                chunks.extend(chunk["data"])
-        if not chunks:
-            raise RuntimeError("TTS 未返回音频数据")
-        return Response(content=bytes(chunks), media_type="audio/mpeg")
+        audio, media_type = await synthesize_tts_bytes(
+            text=text,
+            voice=payload.voice,
+            provider=payload.provider,
+            gemini_voice=payload.gemini_voice,
+            gemini_model=payload.gemini_model,
+            gemini_api_key=payload.gemini_api_key,
+        )
+        return Response(content=audio, media_type=media_type)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
 

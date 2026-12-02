@@ -97,7 +97,7 @@ class ScreenWatchManager:
         except (ValueError, TypeError, OverflowError):
             scene_sec = default
         scene_sec = max(0.0, scene_sec) if math.isfinite(scene_sec) else default
-        return min(30.0, scene_sec), scene_sec
+        return scene_sec, scene_sec
 
     @staticmethod
     def _remaining(last: float | None, duration: float, now: float) -> float:

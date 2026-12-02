@@ -9,7 +9,16 @@ from pydantic import BaseModel
 
 load_dotenv()
 
-from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, time_utils
+from brain import (
+    chat_store,
+    db,
+    life_engine,
+    llm,
+    memory_engine,
+    pc_agent,
+    reminder_engine,
+    time_utils,
+)
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import screen_watcher
@@ -18,6 +27,7 @@ from brain.webui_store import (
     get_active_persona,
     get_cooldown_minutes,
     get_memory_config,
+    get_proactive_config,
     get_screen_watch_config,
 )
 
@@ -54,6 +64,15 @@ async def _proactive_scheduler_loop() -> None:
             process_manager.add_log("brain", f"[PROACTIVE WARN] Scheduler: {type(exc).__name__}")
 
 
+async def _reminder_scheduler_loop() -> None:
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await asyncio.to_thread(reminder_engine.fire_due_reminders)
+        except Exception as exc:
+            process_manager.add_log("brain", f"[REMINDER WARN] Scheduler: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
@@ -61,17 +80,22 @@ async def lifespan(_: FastAPI):
     life_engine.init_life_db()
     memory_engine.init_memory_db()
     pc_agent.init_agent_db()
+    reminder_engine.init_reminder_db()
     life_task = asyncio.create_task(_life_scheduler_loop())
     proactive_task = asyncio.create_task(_proactive_scheduler_loop())
+    reminder_task = asyncio.create_task(_reminder_scheduler_loop())
     try:
         yield
     finally:
         life_task.cancel()
         proactive_task.cancel()
+        reminder_task.cancel()
         with suppress(asyncio.CancelledError):
             await life_task
         with suppress(asyncio.CancelledError):
             await proactive_task
+        with suppress(asyncio.CancelledError):
+            await reminder_task
 
 
 app = FastAPI(title="Yui-Core Brain", version="0.1.0", lifespan=lifespan)
@@ -124,7 +148,8 @@ def pc_heartbeat(payload: HeartbeatPayload):
     except Exception as exc:
         process_manager.add_log("brain", f"[PROACTIVE WARN] Heartbeat: {type(exc).__name__}")
     try:
-        screen_watcher.maybe_schedule_observation(payload.process_name, payload.window_title)
+        if not get_proactive_config()["enabled"]:
+            screen_watcher.maybe_schedule_observation(payload.process_name, payload.window_title)
     except Exception:
         pass
     return {"ok": True}
