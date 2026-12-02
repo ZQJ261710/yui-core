@@ -8,7 +8,18 @@ venv/
 .env
 .env.*
 !/.env.example
-data/
+!/data/
+/data/**
+# Track model manifests, textures, and Cubism binaries used by the web page.
+!/data/live2d/
+!/data/live2d/models/
+!/data/live2d/models/*/
+!/data/live2d/models/*/active
+!/data/live2d/models/*/runtime/
+!/data/live2d/models/*/runtime/**/
+!/data/live2d/models/*/runtime/**/*.json
+!/data/live2d/models/*/runtime/**/*.moc3
+!/data/live2d/models/*/runtime/**/*.png
 *.db
 *.sqlite3
 
@@ -16,6 +27,9 @@ data/
 *.mp3
 *.wav
 temp_audio/
+!/data/live2d/models/*/runtime/**/*.wav
+!/data/live2d/models/*/runtime/**/*.mp3
+!/data/live2d/models/*/runtime/**/*.ogg
 
 # IDE & OS
 .vscode/

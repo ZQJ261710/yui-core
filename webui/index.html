@@ -1099,8 +1099,7 @@
       }
     }
 
-    async function playAudioFromTTS(text, playerId, showControls = true) {
-      const voice = document.getElementById("ttsVoice").value.trim() || "zh-CN-XiaoyiNeural";
+    async function playAudioFromTTS(text, playerId, showControls = true, voice) {
       const resp = await fetch("/api/tts/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1124,7 +1123,7 @@
       if (!text) return toast("请输入试听文本");
       toast("正在生成试听语音...");
       try {
-        await playAudioFromTTS(text, "ttsAudioPlayer", true);
+        await playAudioFromTTS(text, "ttsAudioPlayer", true, document.getElementById("ttsVoice").value.trim());
       } catch (e) {
         toast(e.message);
       }

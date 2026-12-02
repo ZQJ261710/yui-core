@@ -11,6 +11,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 CONFIG_PATH = DATA_DIR / "webui_config.json"
 ENV_PATH = PROJECT_ROOT / ".env"
+DEFAULT_TTS_VOICE = "zh-CN-XiaoyiNeural"
 
 LLM_KEY_CANDIDATES = {
     "api_key": ("LLM_API_KEY", "OPENAI_API_KEY", "API_KEY"),
@@ -84,7 +85,7 @@ def _default_config() -> dict[str, Any]:
             },
         },
         "tts": {
-            "voice": pick("TTS_VOICE", "zh-CN-XiaoyiNeural"),
+            "voice": pick("TTS_VOICE", DEFAULT_TTS_VOICE),
         },
         "discord": {
             "bot_token": pick("DISCORD_BOT_TOKEN", ""),
@@ -125,7 +126,7 @@ def _sync_to_env_file(cfg: dict[str, Any]) -> None:
         env_keys.get("base_url", "LLM_BASE_URL"): cfg["llm"].get("base_url", ""),
         env_keys.get("api_key", "LLM_API_KEY"): cfg["llm"].get("api_key", ""),
         env_keys.get("model", "LLM_MODEL"): cfg["llm"].get("model", ""),
-        "TTS_VOICE": cfg["tts"].get("voice", "zh-CN-XiaoyiNeural"),
+        "TTS_VOICE": cfg["tts"].get("voice", DEFAULT_TTS_VOICE),
         "DISCORD_BOT_TOKEN": cfg["discord"].get("bot_token", ""),
         "TARGET_USER_ID": str(cfg["discord"].get("target_user_id", "")),
         "BRAIN_BASE_URL": cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000"),

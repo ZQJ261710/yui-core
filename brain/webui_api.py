@@ -15,6 +15,7 @@ from brain import chat_store, db, life_engine
 from brain.live2d import register_live2d
 from brain.process_manager import process_manager
 from brain.webui_store import (
+    DEFAULT_TTS_VOICE,
     PROJECT_ROOT,
     activate_persona,
     delete_persona,
@@ -38,7 +39,7 @@ class PersonaPayload(BaseModel):
 
 class TTSPreviewPayload(BaseModel):
     text: str
-    voice: str = "zh-CN-XiaoyiNeural"
+    voice: str | None = None
 
 
 class GreetTestPayload(BaseModel):
@@ -247,7 +248,11 @@ async def api_tts_preview(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        communicate = edge_tts.Communicate(text=text, voice=payload.voice.strip())
+        voice = (payload.voice or "").strip()
+        if not voice:
+            saved_voice = load_config()["tts"].get("voice")
+            voice = saved_voice.strip() if isinstance(saved_voice, str) else ""
+        communicate = edge_tts.Communicate(text=text, voice=voice or DEFAULT_TTS_VOICE)
         chunks = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
