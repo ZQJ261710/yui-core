@@ -14,6 +14,7 @@ from brain.process_manager import process_manager
 class ProactiveEngine:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._started_at = time.monotonic()
         self._current: dict[str, Any] | None = None
         self._prev_focused: dict[str, Any] | None = None
         self._pending_shift: dict[str, Any] | None = None
@@ -21,7 +22,8 @@ class ProactiveEngine:
         self._return_generation = 0
         self._last_user_chat_at: float | None = None
         self._last_proactive_at: float | None = None
-        self._last_proactive_was_skip = False
+        self._deep_focus_notified_at: float | None = None
+        self._last_scene_interest_scene: str = ""
         self._consecutive_unanswered = 0
         self._last_topic_tag = ""
         self._active: tuple[object, float] | None = None
@@ -37,21 +39,26 @@ class ProactiveEngine:
                 return
 
             now = time.monotonic()
-            if previous:
-                duration = now - previous["started_at"]
-                if duration >= webui_store.get_proactive_config()["dwell_sec"]:
+            scene_started_at = now
+            if previous and previous["scene"] == scene:
+                scene_started_at = previous["scene_started_at"]
+            elif previous:
+                self._last_scene_interest_scene = ""
+                self._pending_shift = None
+                scene_duration = now - previous["scene_started_at"]
+                if scene_duration >= webui_store.get_proactive_config()["dwell_sec"]:
                     self._prev_focused = {
                         "process_name": previous["process_name"],
                         "window_title": previous["window_title"],
                         "scene": previous["scene"],
-                        "duration_sec": duration,
+                        "duration_sec": scene_duration,
                         "ended_at": now,
                     }
-                if duration >= 480 and previous["scene"] != scene:
+                if scene_duration >= 480 and previous["scene"] in ("coding", "gaming", "general"):
                     self._pending_shift = {
                         "from_scene": previous["scene"],
                         "from_title": previous["window_title"],
-                        "from_duration_sec": duration,
+                        "from_duration_sec": scene_duration,
                         "to_scene": scene,
                         "to_title": window_title,
                         "at": now,
@@ -61,6 +68,7 @@ class ProactiveEngine:
                 "window_title": window_title,
                 "scene": scene,
                 "started_at": now,
+                "scene_started_at": scene_started_at,
             }
 
     def on_user_returned(self, away_seconds: int = 0) -> None:
@@ -74,6 +82,7 @@ class ProactiveEngine:
             self._consecutive_unanswered = 0
             self._last_user_chat_at = time.monotonic()
             self._pending_return_away_sec = 0
+            self._last_scene_interest_scene = ""
 
     @staticmethod
     def _watchdog_seconds() -> float:
@@ -86,8 +95,6 @@ class ProactiveEngine:
     def _cooldown_remaining_locked(self, now: float, cooldown: float) -> float:
         if self._last_proactive_at is None:
             return 0.0
-        if self._last_proactive_was_skip:
-            cooldown /= 2
         return max(0.0, cooldown - (now - self._last_proactive_at))
 
     def _interruption_locked(
@@ -109,18 +116,41 @@ class ProactiveEngine:
         return timestamp is not None and 0 <= (time_utils.now_local() - timestamp).total_seconds() < 120
 
     def _select_trigger_locked(
-        self, triggers: dict[str, Any], process_name: str, scene: str,
-        dwell: float, min_dwell: int, now: float,
+        self, cfg: dict[str, Any], scene: str, window_dwell: float,
+        scene_dwell: float, scene_started_at: float | None, quiet_sec: float, now: float,
     ) -> str:
+        triggers = cfg["triggers"]
+        min_dwell = cfg["dwell_sec"]
+        min_sustained_dwell = max(min_dwell, 60)
         if triggers["returned_pc"] and self._pending_return_away_sec >= 300:
             return "returned_pc"
-        if triggers["activity_shift"] and self._pending_shift and now - self._pending_shift["at"] <= 180:
+        if (
+            triggers["activity_shift"]
+            and self._pending_shift
+            and now - self._pending_shift["at"] <= 180
+            and window_dwell >= min_dwell
+        ):
             return "activity_shift"
-        if triggers["deep_focus"] and dwell >= 1800 and scene in ("coding", "gaming", "general"):
+        if (
+            triggers["deep_focus"]
+            and scene_dwell >= 2700
+            and scene in ("coding", "gaming")
+            and self._deep_focus_notified_at != scene_started_at
+        ):
             return "deep_focus"
-        if triggers["scene_interest"] and dwell >= min_dwell and scene in ("gaming", "video", "coding", "browsing"):
+        if (
+            triggers["scene_interest"]
+            and scene in ("gaming", "video")
+            and scene_dwell >= min_sustained_dwell
+            and scene != self._last_scene_interest_scene
+        ):
             return "scene_interest"
-        if triggers["idle_impulse"] and (dwell >= min_dwell or not process_name):
+        if (
+            triggers["idle_impulse"]
+            and quiet_sec >= max(cfg["min_cooldown_sec"] * 2, 1800)
+            and scene_dwell >= min_sustained_dwell
+            and window_dwell >= min_sustained_dwell
+        ):
             return "idle_impulse"
         return ""
 
@@ -193,15 +223,20 @@ class ProactiveEngine:
             current = self._current
             if current:
                 proc, title, scene = current["process_name"], current["window_title"], current["scene"]
-                dwell = now - current["started_at"]
+                window_dwell = now - current["started_at"]
+                scene_started_at = current["scene_started_at"]
+                scene_dwell = now - scene_started_at
             else:
-                proc, title, scene, dwell = "", "", "general", 0.0
+                proc, title, scene = "", "", "general"
+                window_dwell = scene_dwell = 0.0
+                scene_started_at = None
+            quiet_sec = now - (last_chat if last_chat is not None else self._started_at)
             immune = bool(proc or title) and screen_watcher.is_self_immune(proc, title, sw_cfg)
             if immune and not force:
                 return {"ok": False, "reason": "self_immune"}
 
             trigger = trigger_override or self._select_trigger_locked(
-                cfg["triggers"], proc, scene, dwell, cfg["dwell_sec"], now,
+                cfg, scene, window_dwell, scene_dwell, scene_started_at, quiet_sec, now,
             )
             if not trigger and not force:
                 return {"ok": False, "reason": "dwell"}
@@ -260,7 +295,7 @@ class ProactiveEngine:
                 current_title=title,
                 current_scene=scene,
                 activity_summary="\n".join(filter(None, activity_details)),
-                dwell_minutes=dwell / 60,
+                dwell_minutes=window_dwell / 60,
                 history=history,
                 time_context=time_context,
                 life_context=life_context,
@@ -285,25 +320,34 @@ class ProactiveEngine:
                 reason = self._interruption_locked(call_id, watchdog_sec, force, last_chat)
                 if reason:
                     return {"ok": False, "reason": reason, "trigger": trigger}
-                if not result["should_speak"] and not force:
-                    self._last_proactive_at = time.monotonic()
-                    self._last_proactive_was_skip = True
+                model_skip = not result["should_speak"] and not force
+                if not msg and not model_skip:
+                    return {"ok": False, "reason": "empty", "trigger": trigger}
+                if not model_skip:
+                    message = chat_store.add_message("assistant", msg, source="proactive", meta=meta)
+                    saved = bool(attachments)
+
+                self._last_proactive_at = time.monotonic()
+                if (
+                    trigger == "scene_interest"
+                    and self._current
+                    and self._current["scene_started_at"] == scene_started_at
+                    and self._last_user_chat_at == last_chat
+                ):
+                    self._last_scene_interest_scene = scene
+                if trigger == "deep_focus":
+                    self._deep_focus_notified_at = scene_started_at
+                if shift is not None and shift is self._pending_shift:
+                    self._pending_shift = None
+
+                if model_skip:
                     process_manager.add_log("brain", f"[PROACTIVE SKIP] {trigger}")
                     return {
                         "ok": False, "reason": "model_skip", "trigger": trigger,
                         "topic_tag": result["topic_tag"],
                     }
-                if not msg:
-                    return {"ok": False, "reason": "empty", "trigger": trigger}
-
-                message = chat_store.add_message("assistant", msg, source="proactive", meta=meta)
-                saved = bool(attachments)
                 self._consecutive_unanswered += 1
-                self._last_proactive_at = time.monotonic()
-                self._last_proactive_was_skip = False
                 self._last_topic_tag = result["topic_tag"]
-                if shift is not None and shift is self._pending_shift:
-                    self._pending_shift = None
                 if trigger == "returned_pc" and self._return_generation == return_generation:
                     self._pending_return_away_sec = 0
                 self._last_result = {

@@ -46,10 +46,10 @@ SCREEN_WATCH_DEFAULTS = {
 PROACTIVE_DEFAULTS = {
     "enabled": True,
     "frequency": "balanced",
-    "min_cooldown_sec": 720,
-    "dwell_sec": 25,
-    "max_unanswered": 2,
-    "min_silence_after_chat_sec": 180,
+    "min_cooldown_sec": 1200,
+    "dwell_sec": 60,
+    "max_unanswered": 1,
+    "min_silence_after_chat_sec": 300,
     "use_vision": True,
     "deliver_discord_text": True,
     "deliver_discord_voice": True,
@@ -61,7 +61,7 @@ PROACTIVE_DEFAULTS = {
         "scene_interest": True,
     },
 }
-_PROACTIVE_COOLDOWN_PRESETS = {"quiet": 1500, "balanced": 720, "lively": 300}
+_PROACTIVE_COOLDOWN_PRESETS = {"quiet": 2700, "balanced": 1200, "lively": 480}
 
 
 def _tts_env_name(key: str) -> str:

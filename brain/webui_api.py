@@ -11,7 +11,17 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools, token_tracker
+from brain import (
+    chat_store,
+    db,
+    life_engine,
+    llm,
+    memory_engine,
+    pc_agent,
+    pc_tools,
+    reminder_engine,
+    token_tracker,
+)
 from brain.live2d import register_live2d
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
@@ -108,6 +118,14 @@ class MemoryRecallPayload(BaseModel):
     top_k: int | None = None
 
 
+class ReminderCreatePayload(BaseModel):
+    title: str
+    delay_minutes: float | None = None
+    due_at: str = ""
+    repeat_rule: str = "none"
+    note: str = ""
+
+
 router = APIRouter(prefix="/api", tags=["webui"])
 
 
@@ -146,6 +164,7 @@ async def api_status():
         "llm_health": llm.get_llm_runtime_health(),
         "screen_watch": screen_watcher.get_status(),
         "proactive": proactive_engine.get_status(),
+        "reminders_pending": len(reminder_engine.list_reminders(status="pending", limit=20)),
     }
 
 
@@ -195,6 +214,36 @@ def api_proactive_status():
 @router.post("/proactive/trigger")
 async def api_proactive_trigger():
     return await asyncio.to_thread(proactive_engine.evaluate_and_chime, True, "manual")
+
+
+@router.get("/reminders")
+def api_list_reminders(status: str = "pending", limit: int = 50):
+    return {"reminders": reminder_engine.list_reminders(status=status, limit=limit)}
+
+
+@router.post("/reminders")
+def api_create_reminder(payload: ReminderCreatePayload):
+    try:
+        created = reminder_engine.create_reminder(**payload.model_dump(), source="webui")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "reminder": created}
+
+
+@router.post("/reminders/{reminder_id}/cancel")
+def api_cancel_reminder(reminder_id: int):
+    try:
+        cancelled = reminder_engine.cancel_reminder(reminder_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Reminder not found") from exc
+    return {"ok": True, "reminder": cancelled}
+
+
+@router.delete("/reminders/{reminder_id}")
+def api_delete_reminder(reminder_id: int):
+    if not reminder_engine.delete_reminder(reminder_id):
+        raise HTTPException(status_code=404, detail="Reminder not found")
+    return {"ok": True}
 
 
 @router.get("/life")

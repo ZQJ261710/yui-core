@@ -329,7 +329,7 @@ class ScreenWatcherTests(unittest.TestCase):
                 self.assertIs(screen_watcher.is_self_immune(process, title), expected)
 
     def test_global_and_per_scene_cooldowns(self):
-        self.configure_screen_watch()
+        self.configure_screen_watch(cooldown_sec=40)
         clock = Mock(return_value=100.0)
         coding = ("Code.exe", "main.py - yui")
         browsing = ("chrome.exe", "New tab")
@@ -350,9 +350,18 @@ class ScreenWatcherTests(unittest.TestCase):
             self.assertFalse(self.manager.maybe_schedule_observation(*coding))
             thread.assert_not_called()
             self.assertEqual(self.manager.observe_now(*coding)["reason"], "cooldown")
+            blocked = self.manager.observe_now(*browsing)
+            self.assertIs(blocked["ok"], False)
+            self.assertEqual(blocked["reason"], "cooldown")
+            reaction.assert_called_once()
+
+            clock.return_value = 140.0
+            status = self.manager.get_status()
+            self.assertEqual(status["global_cooldown_remaining_sec"], 0)
+            self.assertEqual(status["scene_cooldowns"]["coding"], 0)
             self.assertTrue(self.manager.observe_now(*browsing)["ok"])
 
-            clock.return_value = 281.0
+            clock.return_value = 180.0
             self.assertTrue(self.manager.observe_now(*coding)["ok"])
             self.assertEqual(reaction.call_count, 3)
 
@@ -374,6 +383,7 @@ class ScreenWatcherTests(unittest.TestCase):
         with (
             patch.object(screen_watcher.threading, "Thread") as thread,
             patch.object(main, "screen_watcher", self.manager),
+            patch.object(main, "get_proactive_config", return_value={"enabled": False}),
         ):
             self.assertFalse(self.manager.maybe_schedule_observation(process, title))
             with patch.object(

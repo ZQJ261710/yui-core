@@ -3,7 +3,7 @@ import re
 from datetime import timedelta
 from typing import Any, Optional
 
-from brain import db, llm, pc_tools, time_utils, webui_store
+from brain import db, llm, pc_tools, reminder_engine, time_utils, webui_store
 from brain.process_manager import process_manager
 from brain.webui_store import get_agent_config
 
@@ -142,11 +142,112 @@ def parse_confirmation_intent(user_text: str) -> Optional[str]:
     return None
 
 
+def _create_reminder(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        row = reminder_engine.create_reminder(
+            title=args.get("title", ""),
+            delay_minutes=args.get("delay_minutes"),
+            due_at=args.get("due_at", ""),
+            repeat_rule=args.get("repeat_rule", "none"),
+            note=args.get("note", ""),
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "reminder": row}
+
+
+def _list_reminders(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "reminders": reminder_engine.list_reminders(status=args.get("status", "pending")),
+    }
+
+
+def _cancel_reminder(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    try:
+        row = reminder_engine.cancel_reminder(int(args["reminder_id"]))
+    except (KeyError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "reminder": row}
+
+
+_REMINDER_TOOLS: dict[str, dict[str, Any]] = {
+    "yui_create_reminder": {
+        "name": "yui_create_reminder",
+        "group": "system",
+        "risk": "safe",
+        "label": "设置提醒",
+        "description": "设置提醒。请提供延迟分钟数或本地提醒时间。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "delay_minutes": {"type": "number"},
+                "due_at": {"type": "string", "description": "本地时间 YYYY-MM-DD HH:MM 或 HH:MM"},
+                "repeat_rule": {
+                    "type": "string",
+                    "enum": ["none", "daily", "weekdays", "weekly"],
+                    "default": "none",
+                },
+                "note": {"type": "string"},
+            },
+            "required": ["title"],
+        },
+        "handler": _create_reminder,
+    },
+    "yui_list_reminders": {
+        "name": "yui_list_reminders",
+        "group": "system",
+        "risk": "safe",
+        "label": "查看提醒",
+        "description": "按状态列出提醒，默认列出待触发的提醒。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "fired", "cancelled", "all"],
+                    "default": "pending",
+                },
+            },
+            "required": [],
+        },
+        "handler": _list_reminders,
+    },
+    "yui_cancel_reminder": {
+        "name": "yui_cancel_reminder",
+        "group": "system",
+        "risk": "safe",
+        "label": "取消提醒",
+        "description": "按提醒 ID 取消提醒。",
+        "parameters": {
+            "type": "object",
+            "properties": {"reminder_id": {"type": "integer"}},
+            "required": ["reminder_id"],
+        },
+        "handler": _cancel_reminder,
+    },
+}
+
+
 def get_active_tools() -> list[dict[str, Any]]:
     cfg = get_agent_config()
     if not cfg["enabled"]:
         return []
-    return pc_tools.get_openai_tool_schemas(cfg["groups"])
+    schemas = pc_tools.get_openai_tool_schemas(cfg["groups"])
+    for spec in _REMINDER_TOOLS.values():
+        if cfg["groups"].get(spec["group"], False):
+            schemas.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec["name"],
+                        "description": spec["description"],
+                        "parameters": spec["parameters"],
+                    },
+                }
+            )
+    return schemas
 
 
 def _run_tool_now(
@@ -255,7 +356,8 @@ def handle_tool_call(
             "attachments": [],
         }
 
-    spec = pc_tools.get_tool_spec(tool_name)
+    reminder_spec = _REMINDER_TOOLS.get(tool_name)
+    spec = reminder_spec or pc_tools.get_tool_spec(tool_name)
     if spec is None:
         return {
             "ok": False,
@@ -274,7 +376,12 @@ def handle_tool_call(
         }
 
     clean_args = args if isinstance(args, dict) else {}
-    summary = pc_tools.summarize_action(tool_name, clean_args)
+    if tool_name == "yui_create_reminder":
+        summary = f"设置提醒：{clean_args.get('title', '')}"
+    elif reminder_spec:
+        summary = spec["label"]
+    else:
+        summary = pc_tools.summarize_action(tool_name, clean_args)
     risk = spec["risk"]
     auth_mode = cfg["auth_mode"]
 

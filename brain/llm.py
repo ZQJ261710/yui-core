@@ -1081,6 +1081,29 @@ def generate_action_followup_reply(
     return _strip_dsml_markup(resp.choices[0].message.content or "")
 
 
+def generate_reminder_message(
+    reminder: dict[str, Any], history: Optional[list[dict[str, Any]]] = None
+) -> str:
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_static_system_prompt()}
+    ]
+    messages.extend(_build_history_messages((history or [])[-8:]))
+    details = [f"提醒事项：{reminder['title']}"]
+    if reminder.get("note"):
+        details.append(f"备注：{reminder['note']}")
+    if reminder.get("repeat_rule") not in (None, "", "none"):
+        details.append(f"重复规则：{reminder['repeat_rule']}")
+    details.append("请用 Yui 的口吻现在就自然地提醒用户，说一两句轻松的口语，不用括号或星号。")
+    messages.append({"role": "user", "content": "\n".join(details)})
+    resp = _tracked_completion(
+        _get_client(), _get_model(), "reminder",
+        temperature=0.8,
+        max_tokens=256,
+        messages=messages,
+    )
+    return _strip_dsml_markup(resp.choices[0].message.content or "").strip()
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     cleaned = (raw_text or "").strip()
     if not cleaned:
