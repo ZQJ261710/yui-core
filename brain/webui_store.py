@@ -43,6 +43,25 @@ SCREEN_WATCH_DEFAULTS = {
     "self_immune_keywords": "Yui Core,yui-core,127.0.0.1:8000,localhost:8000",
     "ignore_processes": "Taskmgr.exe,LockApp.exe,SearchHost.exe,ShellExperienceHost.exe",
 }
+PROACTIVE_DEFAULTS = {
+    "enabled": True,
+    "frequency": "balanced",
+    "min_cooldown_sec": 720,
+    "dwell_sec": 25,
+    "max_unanswered": 2,
+    "min_silence_after_chat_sec": 180,
+    "use_vision": True,
+    "deliver_discord_text": True,
+    "deliver_discord_voice": True,
+    "triggers": {
+        "activity_shift": True,
+        "deep_focus": True,
+        "returned_pc": True,
+        "idle_impulse": True,
+        "scene_interest": True,
+    },
+}
+_PROACTIVE_COOLDOWN_PRESETS = {"quiet": 1500, "balanced": 720, "lively": 300}
 
 
 def _tts_env_name(key: str) -> str:
@@ -54,6 +73,16 @@ def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
     return {
         _tts_env_name(key): str(tts.get(key, default))
         for key, default in TTS_DEFAULTS.items()
+    }
+
+
+def build_proactive_env(cfg: dict[str, Any]) -> dict[str, str]:
+    proactive = cfg.get("proactive")
+    if not isinstance(proactive, dict):
+        proactive = {}
+    return {
+        "DISCORD_PROACTIVE_TEXT": "1" if proactive.get("deliver_discord_text", True) else "0",
+        "DISCORD_PROACTIVE_VOICE": "1" if proactive.get("deliver_discord_voice", True) else "0",
     }
 
 
@@ -148,6 +177,7 @@ def _default_config() -> dict[str, Any]:
             "auto_start": True,
             "screen_watch": dict(SCREEN_WATCH_DEFAULTS),
         },
+        "proactive": _deep_merge({}, PROACTIVE_DEFAULTS),
         "memory": {
             "enabled": True,
             "share_across_personas": False,
@@ -196,6 +226,7 @@ def _sync_to_env_file(cfg: dict[str, Any]) -> None:
         env_keys.get("api_key", "LLM_API_KEY"): cfg["llm"].get("api_key", ""),
         env_keys.get("model", "LLM_MODEL"): cfg["llm"].get("model", ""),
         **build_tts_env(cfg),
+        **build_proactive_env(cfg),
         "DISCORD_BOT_TOKEN": cfg["discord"].get("bot_token", ""),
         "TARGET_USER_ID": str(cfg["discord"].get("target_user_id", "")),
         "BRAIN_BASE_URL": cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000"),
@@ -238,6 +269,10 @@ def load_config() -> dict[str, Any]:
         return defaults
     try:
         saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        proactive = saved.get("proactive")
+        if isinstance(proactive, dict):
+            # An omitted cooldown uses the frequency preset, even after merging defaults.
+            proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
         if not cfg.get("personas"):
             cfg["personas"] = defaults["personas"]
@@ -308,6 +343,43 @@ def get_screen_watch_config() -> dict[str, Any]:
     probe = load_config().get("probe")
     watch = probe.get("screen_watch") if isinstance(probe, dict) else None
     return _deep_merge(SCREEN_WATCH_DEFAULTS, watch) if isinstance(watch, dict) else dict(SCREEN_WATCH_DEFAULTS)
+
+
+def get_proactive_config() -> dict[str, Any]:
+    saved = load_config().get("proactive")
+    if not isinstance(saved, dict):
+        saved = {}
+    config = _deep_merge(PROACTIVE_DEFAULTS, saved)
+    if not isinstance(config["triggers"], dict):
+        config["triggers"] = PROACTIVE_DEFAULTS["triggers"]
+    config["triggers"] = dict(config["triggers"])
+
+    frequency = str(config["frequency"]).strip().lower()
+    if frequency not in _PROACTIVE_COOLDOWN_PRESETS:
+        frequency = PROACTIVE_DEFAULTS["frequency"]
+    config["frequency"] = frequency
+
+    try:
+        cooldown = float(saved.get("min_cooldown_sec", 0))
+    except (TypeError, ValueError, OverflowError):
+        cooldown = 0
+    config["min_cooldown_sec"] = (
+        min(7200, max(30, cooldown))
+        if math.isfinite(cooldown) and cooldown > 0
+        else _PROACTIVE_COOLDOWN_PRESETS[frequency]
+    )
+
+    for key, lower, upper in (
+        ("dwell_sec", 5, 600),
+        ("max_unanswered", 1, 10),
+        ("min_silence_after_chat_sec", 0, 3600),
+    ):
+        try:
+            value = int(config[key])
+        except (TypeError, ValueError, OverflowError):
+            value = PROACTIVE_DEFAULTS[key]
+        config[key] = min(upper, max(lower, value))
+    return config
 
 
 def get_life_config() -> dict[str, Any]:

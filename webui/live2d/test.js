@@ -19,7 +19,7 @@ const autoKey = "yui.live2d.autoTTS";
 const renderedIds = new Set();
 const sourceLabels = new Map(Object.entries({
   live2d: "海边小屋", webui: "控制台", discord: "Discord",
-  screen_watch: "主动看屏", voice_greet: "语音连线"
+  proactive: "主动搭话", screen_watch: "主动看屏", voice_greet: "语音连线"
 }));
 let context, analyser, samples, ttsAbortController, audioUrl, currentModel;
 let autoTTS = true;

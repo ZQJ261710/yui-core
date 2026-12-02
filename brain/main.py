@@ -10,6 +10,7 @@ from pydantic import BaseModel
 load_dotenv()
 
 from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, time_utils
+from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import screen_watcher
 from brain.webui_api import register_webui
@@ -44,6 +45,15 @@ async def _life_scheduler_loop() -> None:
         raise
 
 
+async def _proactive_scheduler_loop() -> None:
+    while True:
+        await asyncio.sleep(20)
+        try:
+            await asyncio.to_thread(proactive_engine.evaluate_and_chime, False)
+        except Exception as exc:
+            process_manager.add_log("brain", f"[PROACTIVE WARN] Scheduler: {type(exc).__name__}")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
@@ -52,12 +62,16 @@ async def lifespan(_: FastAPI):
     memory_engine.init_memory_db()
     pc_agent.init_agent_db()
     life_task = asyncio.create_task(_life_scheduler_loop())
+    proactive_task = asyncio.create_task(_proactive_scheduler_loop())
     try:
         yield
     finally:
         life_task.cancel()
+        proactive_task.cancel()
         with suppress(asyncio.CancelledError):
             await life_task
+        with suppress(asyncio.CancelledError):
+            await proactive_task
 
 
 app = FastAPI(title="Yui-Core Brain", version="0.1.0", lifespan=lifespan)
@@ -106,6 +120,10 @@ def pc_heartbeat(payload: HeartbeatPayload):
     ts = payload.timestamp or db.to_iso_utc()
     db.log_activity(payload.process_name, payload.window_title, ts)
     try:
+        proactive_engine.on_heartbeat(payload.process_name, payload.window_title)
+    except Exception as exc:
+        process_manager.add_log("brain", f"[PROACTIVE WARN] Heartbeat: {type(exc).__name__}")
+    try:
         screen_watcher.maybe_schedule_observation(payload.process_name, payload.window_title)
     except Exception:
         pass
@@ -124,7 +142,20 @@ def pc_event(payload: EventPayload):
         memory_engine.maybe_schedule_extraction(force_min_messages=4)
         return {"ok": True, "summary": summary}
 
+    away_seconds = payload.idle_seconds
+    if payload.event == "USER_RETURNED_PC" and away_seconds < 300:
+        # Older probes report time since the input that marked the user's return.
+        with suppress(Exception):
+            state = db.get_user_state()
+            if state.get("status") == "AWAY" and state.get("last_left_at"):
+                elapsed = db.parse_iso_utc(ts) - db.parse_iso_utc(state["last_left_at"])
+                away_seconds = max(away_seconds, int(elapsed.total_seconds()))
     db.set_user_returned(ts)
+    if payload.event == "USER_RETURNED_PC":
+        try:
+            proactive_engine.on_user_returned(away_seconds)
+        except Exception as exc:
+            process_manager.add_log("brain", f"[PROACTIVE WARN] PC return: {type(exc).__name__}")
     return {"ok": True, "summary": ""}
 
 
@@ -210,6 +241,7 @@ def chat_endpoint(payload: ChatPayload):
     if not user_text:
         raise HTTPException(status_code=400, detail="消息不能为空")
 
+    proactive_engine.on_user_message()
     history = chat_store.get_recent_messages(limit=20)
 
     # Check if user is replying to approve or reject a pending high-risk PC action

@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from brain.webui_store import PROJECT_ROOT, build_tts_env, load_config
+from brain.webui_store import PROJECT_ROOT, build_proactive_env, build_tts_env, load_config
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -69,6 +69,7 @@ class ProcessManager:
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env.update(build_tts_env(cfg))
+        env.update(build_proactive_env(cfg))
         if cfg.get("llm", {}).get("api_key"):
             env["LLM_API_KEY"] = cfg["llm"]["api_key"]
         env["DISCORD_BOT_TOKEN"] = cfg["discord"].get("bot_token", "")

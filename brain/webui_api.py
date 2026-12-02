@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools, token_tracker
 from brain.live2d import register_live2d
+from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import get_foreground_window, screen_watcher
 from brain.tts import synthesize_gemini_audio
@@ -80,6 +81,7 @@ class ConfigUpdatePayload(BaseModel):
     life: dict[str, Any] | None = None
     memory: dict[str, Any] | None = None
     agent: dict[str, Any] | None = None
+    proactive: dict[str, Any] | None = None
     restart_services: bool = False
 
 
@@ -143,6 +145,7 @@ async def api_status():
         "tokens_today": token_tracker.get_stats(pricing=get_llm_pricing()),
         "llm_health": llm.get_llm_runtime_health(),
         "screen_watch": screen_watcher.get_status(),
+        "proactive": proactive_engine.get_status(),
     }
 
 
@@ -182,6 +185,16 @@ async def api_screen_watch_trigger(payload: ScreenWatchTriggerPayload | None = N
 @router.get("/screen_watch/status")
 def api_screen_watch_status():
     return screen_watcher.get_status()
+
+
+@router.get("/proactive/status")
+def api_proactive_status():
+    return proactive_engine.get_status()
+
+
+@router.post("/proactive/trigger")
+async def api_proactive_trigger():
+    return await asyncio.to_thread(proactive_engine.evaluate_and_chime, True, "manual")
 
 
 @router.get("/life")

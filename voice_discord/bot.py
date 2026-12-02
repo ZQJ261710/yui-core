@@ -33,9 +33,21 @@ from brain.tts import synthesize_gemini_audio
 
 load_dotenv()
 
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 TARGET_USER_ID = int(os.getenv("TARGET_USER_ID", "0"))
 BRAIN_BASE_URL = os.getenv("BRAIN_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+DISCORD_PROACTIVE_TEXT = _env_flag("DISCORD_PROACTIVE_TEXT", True)
+DISCORD_PROACTIVE_VOICE = _env_flag("DISCORD_PROACTIVE_VOICE", True)
+PROACTIVE_SOURCES = {"proactive", "screen_watch"}
+SCREENSHOT_DIR = Path(__file__).resolve().parents[1] / "data" / "screenshots"
 TTS_VOICE = os.getenv("TTS_VOICE", "").strip() or "zh-CN-XiaoyiNeural"
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge").strip().lower()
 if TTS_PROVIDER not in {"edge", "gemini"}:
@@ -56,12 +68,9 @@ except ValueError:
 TTS_MAX_SECONDS = max(5.0, TTS_MAX_SECONDS) if math.isfinite(TTS_MAX_SECONDS) else 25.0
 
 
-def _parse_channel_ids(raw: str) -> set[int]:
-    ids: set[int] = set()
-    for part in re.split(r"[,，\s]+", raw.strip()):
-        if part.isdigit():
-            ids.add(int(part))
-    return ids
+def _parse_channel_ids(raw: str) -> tuple[int, ...]:
+    parts = re.split(r"[,，\s]+", raw.strip())
+    return tuple(dict.fromkeys(int(part) for part in parts if part.isdigit()))
 
 
 CHAT_CHANNEL_IDS = _parse_channel_ids(os.getenv("DISCORD_CHAT_CHANNEL_IDS", ""))
@@ -77,6 +86,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 speak_lock = asyncio.Lock()
 _tts_queue: asyncio.Queue[tuple[discord.VoiceChannel, str]] = asyncio.Queue(maxsize=8)
 _tts_worker_task: asyncio.Task[None] | None = None
+_proactive_task: asyncio.Task[None] | None = None
 
 
 class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
@@ -540,23 +550,129 @@ def enqueue_tts_utterance(channel: discord.VoiceChannel, spoken_text: str) -> bo
     return True
 
 
-async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
+async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> bool:
     spoken_text = clean_text_for_tts(text)
     print(f"[TTS CLEAN] {spoken_text!r}")
     if not spoken_text:
         print("[TTS] 过滤动作描写后无可朗读台词，跳过播放")
-        return
-    enqueue_tts_utterance(channel, spoken_text)
+        return False
+    return enqueue_tts_utterance(channel, spoken_text)
+
+
+async def _resolve_proactive_text_channel() -> discord.abc.Messageable | None:
+    for channel_id in CHAT_CHANNEL_IDS:
+        try:
+            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+        except (discord.HTTPException, discord.InvalidData) as exc:
+            print(f"[PROACTIVE WARN] Channel {channel_id} lookup failed: {exc}")
+            continue
+        if not isinstance(channel, discord.abc.Messageable):
+            continue
+        if isinstance(channel, (discord.abc.GuildChannel, discord.Thread)):
+            member = channel.guild.me
+            if member is not None:
+                permissions = channel.permissions_for(member)
+                can_send = (
+                    permissions.send_messages_in_threads
+                    if isinstance(channel, discord.Thread)
+                    else permissions.send_messages
+                )
+                if not permissions.view_channel or not can_send:
+                    continue
+        return channel
+
+    if TARGET_USER_ID:
+        return bot.get_user(TARGET_USER_ID) or await bot.fetch_user(TARGET_USER_ID)
+    return None
+
+
+async def deliver_proactive_message(msg: dict) -> bool:
+    if msg.get("role") != "assistant" or msg.get("source") not in PROACTIVE_SOURCES:
+        return False
+    content = (msg.get("content") or "").strip()
+    if not content:
+        return False
+
+    delivered = False
+    if DISCORD_PROACTIVE_TEXT:
+        files: list[discord.File] = []
+        try:
+            channel = await _resolve_proactive_text_channel()
+            if channel is not None:
+                attachments = (msg.get("meta") or {}).get("attachments") or []
+                for attachment in attachments:
+                    if not isinstance(attachment, dict):
+                        continue
+                    path_value = attachment.get("path")
+                    if not isinstance(path_value, str) or not path_value:
+                        continue
+                    try:
+                        path = Path(path_value).absolute()
+                        if path.parent != SCREENSHOT_DIR:
+                            continue
+                        path = path.resolve()
+                        if path.parent == SCREENSHOT_DIR and path.suffix.lower() == ".png" and path.is_file():
+                            files.append(discord.File(path))
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        print(f"[PROACTIVE WARN] Screenshot attachment skipped: {exc}")
+                if files:
+                    await channel.send(content, files=files)
+                else:
+                    await channel.send(content)
+                delivered = True
+        except Exception as exc:
+            print(f"[PROACTIVE WARN] Text delivery failed: {exc}")
+        finally:
+            for file in files:
+                file.close()
+
+    if DISCORD_PROACTIVE_VOICE:
+        try:
+            voice_ch = find_user_voice_channel(TARGET_USER_ID)
+            if voice_ch is not None:
+                queued = await speak_in_channel(voice_ch, content)
+                delivered = delivered or queued
+        except Exception as exc:
+            print(f"[PROACTIVE WARN] Voice delivery failed: {exc}")
+    return delivered
+
+
+async def _proactive_poller() -> None:
+    last_seen_id: int | None = None
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        while True:
+            try:
+                params = {"limit": 1}
+                if last_seen_id is not None:
+                    params = {"after_id": last_seen_id, "limit": 20}
+                response = await client.get(f"{BRAIN_BASE_URL}/chat/history", params=params)
+                response.raise_for_status()
+                messages = response.json()["messages"]
+                if not isinstance(messages, list):
+                    raise ValueError("Invalid chat history response")
+                if last_seen_id is None:
+                    last_seen_id = messages[0]["id"] if messages else 0
+                else:
+                    for msg in messages:
+                        last_seen_id = msg["id"]
+                        if msg.get("role") == "assistant" and msg.get("source") in PROACTIVE_SOURCES:
+                            await deliver_proactive_message(msg)
+            except Exception as exc:
+                print(f"[PROACTIVE WARN] History poll failed: {exc}")
+            await asyncio.sleep(4)
 
 
 @bot.event
 async def on_ready():
+    global _proactive_task
     print(
         f"[DISCORD] 已登录为 {bot.user} | discord.py={discord.__version__} "
         f"| 目标用户 ID={TARGET_USER_ID} | TTS={TTS_PROVIDER} "
         f"| 音色={TTS_GEMINI_VOICE if TTS_PROVIDER == 'gemini' else TTS_VOICE} "
         f"| 免@频道={sorted(CHAT_CHANNEL_IDS) or '无'}"
     )
+    if _proactive_task is None or _proactive_task.done():
+        _proactive_task = asyncio.create_task(_proactive_poller(), name="discord-proactive")
 
 
 @bot.event

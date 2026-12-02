@@ -381,6 +381,7 @@
           <div><dt>缓存命中率</dt><dd id="todayCacheHitRate">—</dd></div>
           <div><dt>估算费用</dt><dd id="todayCost">—</dd></div>
           <div><dt>主动看屏</dt><dd id="dashboardScreenWatch">—</dd></div>
+          <div><dt>✨ 自主搭话</dt><dd id="dashboardProactive">—</dd></div>
         </dl>
       </div>
 
@@ -771,6 +772,47 @@
       </div>
 
       <div class="card">
+        <h3>✨ 自主搭话 / 主动插话引擎</h3>
+        <label class="checkbox-row">
+          <input id="proactiveEnabled" type="checkbox" />
+          启用自主搭话（主动识别你正在做的事并找时机自然插话）
+        </label>
+        <div class="grid-2">
+          <div class="field">
+            <label for="proactiveFrequency">搭话频率</label>
+            <select id="proactiveFrequency" onchange="document.getElementById('proactiveCooldownSec').value = 0">
+              <option value="quiet">安静 · 约 25 分钟</option>
+              <option value="balanced">适中 · 约 12 分钟</option>
+              <option value="lively">活泼 · 约 5 分钟</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="proactiveCooldownSec">最小冷却秒数（切换频率时重置为 0，按所选频率计算）</label>
+            <input id="proactiveCooldownSec" type="number" min="0" max="7200" step="any" value="0" required />
+          </div>
+          <div class="field">
+            <label for="proactiveDwellSec">前台停留门槛秒数</label>
+            <input id="proactiveDwellSec" type="number" min="5" max="600" value="25" required />
+          </div>
+          <div class="field">
+            <label for="proactiveMaxUnanswered">连续未回复退避上限</label>
+            <input id="proactiveMaxUnanswered" type="number" min="1" max="10" value="2" required />
+          </div>
+        </div>
+        <label class="checkbox-row"><input id="proactiveTrigShift" type="checkbox" /> 活动切换：专注后切换场景</label>
+        <label class="checkbox-row"><input id="proactiveTrigFocus" type="checkbox" /> 长时间专注提醒/互动</label>
+        <label class="checkbox-row"><input id="proactiveTrigReturn" type="checkbox" /> 离开后回到电脑</label>
+        <label class="checkbox-row"><input id="proactiveTrigIdle" type="checkbox" /> 安静时随机想聊</label>
+        <label class="checkbox-row"><input id="proactiveTrigScene" type="checkbox" /> 看到有趣界面/内容</label>
+        <label class="checkbox-row"><input id="proactiveUseVision" type="checkbox" /> 允许附带截屏识图，需开启多模态识图</label>
+        <label class="checkbox-row"><input id="proactiveDiscordText" type="checkbox" /> 同步推送到 Discord 文字频道/私信</label>
+        <label class="checkbox-row"><input id="proactiveDiscordVoice" type="checkbox" /> 你在语音频道时直接在耳机里开口</label>
+        <button id="proactiveTriggerBtn" class="btn sm primary" onclick="triggerProactiveChime()">✨ 试着主动搭句话</button>
+        <div id="proactiveTriggerResult" class="inline-result" role="status"></div>
+        <div id="proactiveLiveStatus" class="inline-result">等待状态更新…</div>
+      </div>
+
+      <div class="card">
         <h3>自主生活与时间流逝引擎</h3>
         <div class="field">
           <label>生活状态自然推进间隔（分钟，最小 10，默认 60）</label>
@@ -997,6 +1039,7 @@
       screenWatch: null,
       screenWatchSaving: false,
       screenWatchRevision: 0,
+      lastProactiveMessageId: null,
       llmProbeRevision: 0,
       tokenStatsScope: "day",
       tokenStatsRequest: 0,
@@ -1060,6 +1103,16 @@
         }
         if (data.screen_watch && screenWatchRevision === state.screenWatchRevision) {
           updateScreenWatchStatus(data.screen_watch);
+        }
+        if (data.proactive) {
+          renderProactiveStatus(data.proactive);
+          const messageId = data.proactive.last_result?.message_id;
+          if (messageId != null && messageId !== state.lastProactiveMessageId) {
+            state.lastProactiveMessageId = messageId;
+            if (document.getElementById("tab-chat").classList.contains("active")) {
+              loadChatHistory();
+            }
+          }
         }
         document.getElementById("sidebarPersonaName").textContent = data.active_persona?.name || "-";
         for (const key of ["probe", "discord"]) {
@@ -1147,6 +1200,57 @@
         await refreshStatus();
       } catch (e) {
         result.textContent = "看屏点评失败：" + e.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function renderProactiveStatus(proactive) {
+      const cooldown = Math.ceil(proactive.cooldown_remaining_sec ?? 0);
+      const dwell = Math.floor(proactive.dwell_sec ?? 0);
+      const current = proactive.current?.scene || "—";
+      const unanswered = proactive.consecutive_unanswered ?? 0;
+      const last = proactive.last_result;
+      const lastTopic = last?.topic_tag || last?.trigger;
+      document.getElementById("proactiveLiveStatus").textContent =
+        `当前场景：${current} · 已停留 ${dwell} 秒 · 冷却剩余 ${cooldown} 秒 · 连续未回复 ${unanswered} 次`;
+      const status = [proactive.enabled ? "已启用" : "已关闭", cooldown > 0 ? `冷却 ${cooldown} 秒` : "冷却结束"];
+      if (proactive.in_flight) status.push("生成中");
+      if (lastTopic) status.push(`上次：${lastTopic}`);
+      document.getElementById("dashboardProactive").textContent = status.join(" · ");
+    }
+
+    async function triggerProactiveChime() {
+      const button = document.getElementById("proactiveTriggerBtn");
+      const result = document.getElementById("proactiveTriggerResult");
+      button.disabled = true;
+      result.textContent = "正在尝试搭话…";
+      try {
+        const data = await api("/api/proactive/trigger", { method: "POST" });
+        const reasons = {
+          disabled: "自主搭话已关闭",
+          sleep_mode: "睡眠模式已开启",
+          no_api_key: "尚未配置 LLM API Key",
+          recent_chat: "刚聊过天",
+          unanswered_backoff: "连续未回复次数已达上限",
+          cooldown: "仍在冷却中",
+          in_flight: "已有搭话正在生成",
+          self_immune: "当前窗口受保护或在忽略列表中",
+          dwell: "尚未达到触发条件",
+          watchdog: "搭话生成超时",
+          model_skip: "她决定先保持安静",
+          empty: "模型未返回搭话内容",
+          error: "搭话生成失败",
+        };
+        const reason = reasons[data.reason] || data.reason || "未知原因";
+        const details = [data.trigger && `触发：${data.trigger}`, data.topic_tag && `话题：${data.topic_tag}`];
+        result.textContent = [data.ok ? data.text : `未搭话 · ${reason}`, ...details].filter(Boolean).join("\n");
+        await refreshStatus();
+        if (data.ok && !document.getElementById("tab-chat").classList.contains("active")) {
+          await loadChatHistory();
+        }
+      } catch (e) {
+        result.textContent = "自主搭话失败：" + e.message;
       } finally {
         button.disabled = false;
       }
@@ -1495,6 +1599,22 @@
       document.getElementById("screenWatchImmuneKeywords").value = watch.self_immune_keywords ?? "";
       document.getElementById("screenWatchIgnoreProcesses").value = watch.ignore_processes ?? "";
 
+      const proactive = cfg.proactive || {};
+      const triggers = proactive.triggers || {};
+      document.getElementById("proactiveEnabled").checked = proactive.enabled !== false;
+      document.getElementById("proactiveFrequency").value = proactive.frequency || "balanced";
+      document.getElementById("proactiveCooldownSec").value = proactive.min_cooldown_sec ?? 0;
+      document.getElementById("proactiveDwellSec").value = proactive.dwell_sec ?? 25;
+      document.getElementById("proactiveMaxUnanswered").value = proactive.max_unanswered ?? 2;
+      document.getElementById("proactiveUseVision").checked = proactive.use_vision !== false;
+      document.getElementById("proactiveDiscordText").checked = proactive.deliver_discord_text !== false;
+      document.getElementById("proactiveDiscordVoice").checked = proactive.deliver_discord_voice !== false;
+      document.getElementById("proactiveTrigShift").checked = triggers.activity_shift !== false;
+      document.getElementById("proactiveTrigFocus").checked = triggers.deep_focus !== false;
+      document.getElementById("proactiveTrigReturn").checked = triggers.returned_pc !== false;
+      document.getElementById("proactiveTrigIdle").checked = triggers.idle_impulse !== false;
+      document.getElementById("proactiveTrigScene").checked = triggers.scene_interest !== false;
+
       document.getElementById("lifeIntervalMinutes").value = cfg.life?.interval_minutes ?? 60;
       document.getElementById("lifeEnabled").checked = cfg.life?.enabled !== false;
 
@@ -1830,7 +1950,11 @@
 
     async function savePlatformAndProbe(restart) {
       const cooldown = document.getElementById("screenWatchCooldownSec");
-      if (state.screenWatchSaving || !cooldown.reportValidity()) return;
+      const proactiveCooldown = document.getElementById("proactiveCooldownSec");
+      const proactiveDwell = document.getElementById("proactiveDwellSec");
+      const proactiveMaxUnanswered = document.getElementById("proactiveMaxUnanswered");
+      if (state.screenWatchSaving || ![cooldown, proactiveCooldown, proactiveDwell, proactiveMaxUnanswered]
+        .every(input => input.reportValidity())) return;
       state.screenWatchSaving = true;
       renderScreenWatchStatus();
       try {
@@ -1855,6 +1979,23 @@
                 use_vision: document.getElementById("screenWatchUseVision").checked,
                 self_immune_keywords: document.getElementById("screenWatchImmuneKeywords").value.trim(),
                 ignore_processes: document.getElementById("screenWatchIgnoreProcesses").value.trim(),
+              },
+            },
+            proactive: {
+              enabled: document.getElementById("proactiveEnabled").checked,
+              frequency: document.getElementById("proactiveFrequency").value,
+              min_cooldown_sec: proactiveCooldown.valueAsNumber,
+              dwell_sec: proactiveDwell.valueAsNumber,
+              max_unanswered: proactiveMaxUnanswered.valueAsNumber,
+              use_vision: document.getElementById("proactiveUseVision").checked,
+              deliver_discord_text: document.getElementById("proactiveDiscordText").checked,
+              deliver_discord_voice: document.getElementById("proactiveDiscordVoice").checked,
+              triggers: {
+                activity_shift: document.getElementById("proactiveTrigShift").checked,
+                deep_focus: document.getElementById("proactiveTrigFocus").checked,
+                returned_pc: document.getElementById("proactiveTrigReturn").checked,
+                idle_impulse: document.getElementById("proactiveTrigIdle").checked,
+                scene_interest: document.getElementById("proactiveTrigScene").checked,
               },
             },
             life: {
