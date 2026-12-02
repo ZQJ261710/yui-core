@@ -2,9 +2,9 @@ import threading
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from brain import db, llm, time_utils
+from brain import db, llm, memory_engine, time_utils
 from brain.process_manager import process_manager
-from brain.webui_store import get_active_persona, get_life_config
+from brain.webui_store import get_active_persona, get_life_config, get_memory_config
 
 _life_lock = threading.Lock()
 
@@ -168,6 +168,10 @@ def ensure_life_up_to_date(
             if not llm.has_api_key():
                 return state, events
             try:
+                mem_cfg = get_memory_config()
+                mem_stats = memory_engine.get_memory_stats(
+                    persona_id, share_across_personas=mem_cfg["share_across_personas"]
+                )
                 update = llm.generate_life_update(
                     persona=persona,
                     now=now,
@@ -175,6 +179,7 @@ def ensure_life_up_to_date(
                     recent_events=events,
                     recent_chat=recent_chat or [],
                     user_state=user_state or {},
+                    memory_stats=mem_stats,
                 )
                 _save_life_update(persona_id, now, update, events)
                 process_manager.add_log(
@@ -194,38 +199,9 @@ def format_life_context_block(
     events: list[dict[str, Any]],
     now: datetime,
 ) -> str:
-    if not state and not events:
+    if not state:
         return ""
-
-    lines = ["[你自己的生活状态]"]
-    if state:
-        updated_dt = time_utils.parse_local_str(state.get("updated_at"))
-        if updated_dt is not None:
-            elapsed = max(0.0, (now - updated_dt).total_seconds())
-            age_label = "刚刚" if elapsed < 90 else f"更新于 {time_utils.format_duration_zh(elapsed)}前"
-        else:
-            age_label = "近期"
-
-        lines.append(f"此刻状态（{age_label}）：{state['activity']}（心情：{state['mood']}）")
-        if state.get("thought"):
-            lines.append(f"心里刚闪过的念头：{state['thought']}")
-
-    prior_events = list(events)
-    if state and prior_events:
-        last_ev = prior_events[-1]
-        if (
-            last_ev.get("activity") == state.get("activity")
-            and last_ev.get("created_at") == state.get("updated_at")
-        ):
-            prior_events = prior_events[:-1]
-
-    if prior_events:
-        lines.append("今天早些时候的轨迹：")
-        for ev in prior_events[-3:]:
-            ev_dt = time_utils.parse_local_str(ev.get("created_at"))
-            hhmm = ev_dt.strftime("%H:%M") if ev_dt else ""
-            period = ev.get("day_period") or ""
-            tag = f"{hhmm} {period}".strip()
-            lines.append(f"- [{tag}] {ev['diary_note']}")
-
-    return "\n".join(lines)
+    line = f"你刚才：{state['activity']}（{state['mood']}）"
+    if state.get("thought"):
+        line += f"，心里在想「{state['thought']}」"
+    return line

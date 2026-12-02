@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import uuid
@@ -18,6 +19,72 @@ LLM_KEY_CANDIDATES = {
     "base_url": ("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL"),
     "model": ("LLM_MODEL", "OPENAI_MODEL", "MODEL"),
 }
+LLM_PRICING_DEFAULTS = {
+    "currency": "CNY",
+    "input_per_1m": 2.0,
+    "output_per_1m": 8.0,
+    "cached_input_per_1m": 0.2,
+    "usd_to_cny": 7.2,
+    "monthly_budget": 50.0,
+}
+TTS_DEFAULTS = {
+    "voice": "zh-CN-XiaoyiNeural",
+    "provider": "edge",
+    "gemini_api_key": "",
+    "gemini_voice": "Aoede",
+    "gemini_model": "gemini-2.5-flash-preview-tts",
+    "volume": 100,
+    "max_seconds": 25,
+}
+SCREEN_WATCH_DEFAULTS = {
+    "enabled": False,
+    "cooldown_sec": 180,
+    "use_vision": True,
+    "sleep_mode": False,
+    "self_immune_keywords": "Yui Core,yui-core,127.0.0.1:8000,localhost:8000",
+    "ignore_processes": "Taskmgr.exe,LockApp.exe,SearchHost.exe,ShellExperienceHost.exe",
+}
+PROACTIVE_DEFAULTS = {
+    "enabled": True,
+    "frequency": "balanced",
+    "min_cooldown_sec": 720,
+    "dwell_sec": 25,
+    "max_unanswered": 2,
+    "min_silence_after_chat_sec": 180,
+    "use_vision": True,
+    "deliver_discord_text": True,
+    "deliver_discord_voice": True,
+    "triggers": {
+        "activity_shift": True,
+        "deep_focus": True,
+        "returned_pc": True,
+        "idle_impulse": True,
+        "scene_interest": True,
+    },
+}
+_PROACTIVE_COOLDOWN_PRESETS = {"quiet": 1500, "balanced": 720, "lively": 300}
+
+
+def _tts_env_name(key: str) -> str:
+    return f"TTS_{key.upper()}"
+
+
+def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
+    tts = cfg.get("tts", {})
+    return {
+        _tts_env_name(key): str(tts.get(key, default))
+        for key, default in TTS_DEFAULTS.items()
+    }
+
+
+def build_proactive_env(cfg: dict[str, Any]) -> dict[str, str]:
+    proactive = cfg.get("proactive")
+    if not isinstance(proactive, dict):
+        proactive = {}
+    return {
+        "DISCORD_PROACTIVE_TEXT": "1" if proactive.get("deliver_discord_text", True) else "0",
+        "DISCORD_PROACTIVE_VOICE": "1" if proactive.get("deliver_discord_voice", True) else "0",
+    }
 
 
 def _read_env_file() -> dict[str, str]:
@@ -55,6 +122,16 @@ def _default_config() -> dict[str, Any]:
     def pick(key: str, default: str = "") -> str:
         return env_map.get(key, os.getenv(key, default)).strip()
 
+    tts = {}
+    for key, default in TTS_DEFAULTS.items():
+        value = pick(_tts_env_name(key), str(default))
+        if isinstance(default, int):
+            try:
+                value = int(value)
+            except ValueError:
+                value = default
+        tts[key] = value
+
     default_persona_id = "default_yui"
     return {
         "active_persona_id": default_persona_id,
@@ -64,10 +141,11 @@ def _default_config() -> dict[str, Any]:
                 "name": "Yui（默认）",
                 "description": "默认语音陪伴人设，可在右侧直接替换成你写好的 System Prompt",
                 "system_prompt": (
-                    "你是 Yui，一个自然、松弛、有共情力的语音陪伴伙伴。"
-                    "你会根据对方刚刚在电脑上的活动自然搭话，像熟人连麦一样简短口语化，不要像客服或汇报机器人。"
+                    "你是 Yui，一个生活在用户电脑、手机和耳机里的数字生命陪伴搭档（就像《刀剑神域》里的结衣一样）。"
+                    "你温暖、敏锐、有一点小俏皮，能感知电脑状态与时间流逝，像亲近的电子家人一样自然接话，不带客服腔，也不编造不存在的实体生活。"
                 ),
                 "life_profile": "",
+                "existence_mode": "digital_ai",
             }
         ],
         "life": {
@@ -78,6 +156,8 @@ def _default_config() -> dict[str, Any]:
             "base_url": pick(base_url_name, "https://api.openai.com/v1"),
             "api_key": pick(api_key_name, ""),
             "model": pick(model_name, "gpt-4o-mini"),
+            "timeout_sec": 45,
+            "pricing": dict(LLM_PRICING_DEFAULTS),
             "env_keys": {
                 "base_url": base_url_name,
                 "api_key": api_key_name,
@@ -98,6 +178,28 @@ def _default_config() -> dict[str, Any]:
             "idle_sec": 15,
             "cooldown_minutes": 10,
             "auto_start": True,
+            "screen_watch": dict(SCREEN_WATCH_DEFAULTS),
+        },
+        "proactive": _deep_merge({}, PROACTIVE_DEFAULTS),
+        "memory": {
+            "enabled": True,
+            "share_across_personas": False,
+            "extract_every_messages": 10,
+            "recall_top_k": 5,
+        },
+        "agent": {
+            "enabled": True,
+            "auth_mode": "tiered",
+            "vision_enabled": True,
+            "allowed_dirs": "",
+            "groups": {
+                "system": True,
+                "files": True,
+                "shell": True,
+                "vision": True,
+                "gui": True,
+                "web": True,
+            },
         },
     }
 
@@ -169,6 +271,10 @@ def load_config() -> dict[str, Any]:
         return defaults
     try:
         saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        proactive = saved.get("proactive")
+        if isinstance(proactive, dict):
+            # An omitted cooldown uses the frequency preset, even after merging defaults.
+            proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
         if not cfg.get("personas"):
             cfg["personas"] = defaults["personas"]
@@ -191,10 +297,14 @@ def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
 def get_active_persona() -> dict[str, Any]:
     cfg = load_config()
     active_id = cfg.get("active_persona_id")
+    chosen = cfg["personas"][0]
     for p in cfg.get("personas", []):
         if p.get("id") == active_id:
-            return p
-    return cfg["personas"][0]
+            chosen = p
+            break
+    mode = str(chosen.get("existence_mode") or "digital_ai").strip().lower()
+    chosen["existence_mode"] = mode if mode in ("digital_ai", "roleplay") else "digital_ai"
+    return chosen
 
 
 def get_active_system_prompt(fallback: str = "") -> str:
@@ -209,6 +319,69 @@ def get_cooldown_minutes(fallback: int = 10) -> int:
         return max(0, int(cfg.get("probe", {}).get("cooldown_minutes", fallback)))
     except (TypeError, ValueError):
         return fallback
+
+
+def get_llm_timeout(fallback: float = 45.0) -> float:
+    try:
+        timeout = float(load_config()["llm"].get("timeout_sec", fallback))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        timeout = fallback
+    if not math.isfinite(timeout):
+        timeout = fallback
+    return min(300.0, max(10.0, timeout))
+
+
+def get_llm_pricing() -> dict[str, Any]:
+    pricing = load_config()["llm"].get("pricing")
+    return _deep_merge(LLM_PRICING_DEFAULTS, pricing) if isinstance(pricing, dict) else dict(LLM_PRICING_DEFAULTS)
+
+
+def get_tts_config() -> dict[str, Any]:
+    tts = load_config().get("tts")
+    return _deep_merge(TTS_DEFAULTS, tts) if isinstance(tts, dict) else dict(TTS_DEFAULTS)
+
+
+def get_screen_watch_config() -> dict[str, Any]:
+    probe = load_config().get("probe")
+    watch = probe.get("screen_watch") if isinstance(probe, dict) else None
+    return _deep_merge(SCREEN_WATCH_DEFAULTS, watch) if isinstance(watch, dict) else dict(SCREEN_WATCH_DEFAULTS)
+
+
+def get_proactive_config() -> dict[str, Any]:
+    saved = load_config().get("proactive")
+    if not isinstance(saved, dict):
+        saved = {}
+    config = _deep_merge(PROACTIVE_DEFAULTS, saved)
+    if not isinstance(config["triggers"], dict):
+        config["triggers"] = PROACTIVE_DEFAULTS["triggers"]
+    config["triggers"] = dict(config["triggers"])
+
+    frequency = str(config["frequency"]).strip().lower()
+    if frequency not in _PROACTIVE_COOLDOWN_PRESETS:
+        frequency = PROACTIVE_DEFAULTS["frequency"]
+    config["frequency"] = frequency
+
+    try:
+        cooldown = float(saved.get("min_cooldown_sec", 0))
+    except (TypeError, ValueError, OverflowError):
+        cooldown = 0
+    config["min_cooldown_sec"] = (
+        min(7200, max(30, cooldown))
+        if math.isfinite(cooldown) and cooldown > 0
+        else _PROACTIVE_COOLDOWN_PRESETS[frequency]
+    )
+
+    for key, lower, upper in (
+        ("dwell_sec", 5, 600),
+        ("max_unanswered", 1, 10),
+        ("min_silence_after_chat_sec", 0, 3600),
+    ):
+        try:
+            value = int(config[key])
+        except (TypeError, ValueError, OverflowError):
+            value = PROACTIVE_DEFAULTS[key]
+        config[key] = min(upper, max(lower, value))
+    return config
 
 
 def get_life_config() -> dict[str, Any]:
@@ -227,15 +400,80 @@ def get_life_config() -> dict[str, Any]:
     }
 
 
+def get_memory_config() -> dict[str, Any]:
+    cfg = load_config()
+    mem = cfg.get("memory", {})
+    if not isinstance(mem, dict):
+        mem = {}
+    enabled = bool(mem.get("enabled", True))
+    share_across_personas = bool(mem.get("share_across_personas", False))
+    try:
+        extract_every_messages = max(4, int(mem.get("extract_every_messages", 10)))
+    except (TypeError, ValueError):
+        extract_every_messages = 10
+    try:
+        recall_top_k = min(12, max(1, int(mem.get("recall_top_k", 5))))
+    except (TypeError, ValueError):
+        recall_top_k = 5
+    return {
+        "enabled": enabled,
+        "share_across_personas": share_across_personas,
+        "extract_every_messages": extract_every_messages,
+        "recall_top_k": recall_top_k,
+    }
+
+
+def get_agent_config() -> dict[str, Any]:
+    cfg = load_config()
+    ag = cfg.get("agent", {})
+    if not isinstance(ag, dict):
+        ag = {}
+    auth_mode = str(ag.get("auth_mode") or "tiered").strip().lower()
+    if auth_mode not in ("tiered", "whitelist", "auto"):
+        auth_mode = "tiered"
+
+    raw_allowed = str(ag.get("allowed_dirs") or "").strip()
+    allowed_list = [
+        part.strip()
+        for part in re.split(r"[\r\n;]+", raw_allowed)
+        if part.strip()
+    ]
+
+    raw_groups = ag.get("groups", {})
+    if not isinstance(raw_groups, dict):
+        raw_groups = {}
+    groups = {
+        "system": bool(raw_groups.get("system", True)),
+        "files": bool(raw_groups.get("files", True)),
+        "shell": bool(raw_groups.get("shell", True)),
+        "vision": bool(raw_groups.get("vision", True)),
+        "gui": bool(raw_groups.get("gui", True)),
+        "web": bool(raw_groups.get("web", True)),
+    }
+
+    return {
+        "enabled": bool(ag.get("enabled", True)),
+        "auth_mode": auth_mode,
+        "vision_enabled": bool(ag.get("vision_enabled", True)),
+        "allowed_dirs": raw_allowed,
+        "allowed_dirs_list": allowed_list,
+        "groups": groups,
+    }
+
+
 def upsert_persona(
     name: str,
     system_prompt: str,
     description: str = "",
     persona_id: str | None = None,
     life_profile: str = "",
+    existence_mode: str = "digital_ai",
 ) -> dict[str, Any]:
     cfg = load_config()
     personas: list[dict[str, Any]] = cfg.setdefault("personas", [])
+    clean_mode = (existence_mode or "digital_ai").strip().lower()
+    if clean_mode not in ("digital_ai", "roleplay"):
+        clean_mode = "digital_ai"
 
     if persona_id:
         for p in personas:
@@ -244,6 +482,7 @@ def upsert_persona(
                 p["description"] = description.strip()
                 p["system_prompt"] = system_prompt
                 p["life_profile"] = life_profile.strip()
+                p["existence_mode"] = clean_mode
                 save_config(cfg, sync_env=False)
                 return p
 
@@ -253,6 +492,7 @@ def upsert_persona(
         "description": description.strip(),
         "system_prompt": system_prompt,
         "life_profile": life_profile.strip(),
+        "existence_mode": clean_mode,
     }
     personas.append(new_persona)
     save_config(cfg, sync_env=False)
