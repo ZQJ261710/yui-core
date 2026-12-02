@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from brain.webui_store import PROJECT_ROOT, load_config
+from brain.webui_store import PROJECT_ROOT, build_tts_env, load_config
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -68,7 +68,9 @@ class ProcessManager:
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
-        env["TTS_VOICE"] = cfg["tts"].get("voice", "zh-CN-XiaoyiNeural")
+        env.update(build_tts_env(cfg))
+        if cfg.get("llm", {}).get("api_key"):
+            env["LLM_API_KEY"] = cfg["llm"]["api_key"]
         env["DISCORD_BOT_TOKEN"] = cfg["discord"].get("bot_token", "")
         env["TARGET_USER_ID"] = str(cfg["discord"].get("target_user_id", ""))
         env["BRAIN_BASE_URL"] = cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000")

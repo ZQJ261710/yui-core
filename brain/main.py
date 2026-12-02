@@ -11,11 +11,13 @@ load_dotenv()
 
 from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, time_utils
 from brain.process_manager import process_manager
+from brain.screen_watcher import screen_watcher
 from brain.webui_api import register_webui
 from brain.webui_store import (
     get_active_persona,
     get_cooldown_minutes,
     get_memory_config,
+    get_screen_watch_config,
 )
 
 COOLDOWN_MINUTES = 10
@@ -103,6 +105,10 @@ def health():
 def pc_heartbeat(payload: HeartbeatPayload):
     ts = payload.timestamp or db.to_iso_utc()
     db.log_activity(payload.process_name, payload.window_title, ts)
+    try:
+        screen_watcher.maybe_schedule_observation(payload.process_name, payload.window_title)
+    except Exception:
+        pass
     return {"ok": True}
 
 
@@ -124,6 +130,8 @@ def pc_event(payload: EventPayload):
 
 @app.post("/voice/greet")
 def voice_greet(payload: GreetPayload):
+    if not payload.force and get_screen_watch_config()["sleep_mode"]:
+        return {"should_speak": False, "reason": "sleep_mode", "text": ""}
     now = db.now_utc()
     ts = payload.timestamp or db.to_iso_utc(now)
     state = db.get_user_state()

@@ -97,6 +97,19 @@
     .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
     .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,.7); }
     .dot.off { background: var(--red); }
+    .metric-list { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+    .metric-list dt, .inline-result { color: var(--muted); font-size: 13px; }
+    .metric-list dd { margin-top: 4px; font-size: 14px; font-weight: 600; }
+    .inline-result { margin-top: 8px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
+    .inline-result:empty { display: none; }
+    .budget-progress { display: grid; gap: 6px; margin: 14px 0; font-size: 13px; }
+    .budget-progress progress {
+      width: 100%; height: 8px; border: 0; border-radius: 6px; overflow: hidden;
+      background: var(--border); accent-color: var(--accent);
+    }
+    .budget-progress progress::-webkit-progress-bar { background: var(--border); }
+    .budget-progress progress::-webkit-progress-value { background: var(--accent); }
+    .budget-progress progress::-moz-progress-bar { background: var(--accent); }
 
     /* Buttons */
     .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -357,6 +370,20 @@
         </div>
       </div>
 
+      <div class="card">
+        <h3 class="btn-row">
+          <span>今日 Token / 缓存 / 费用</span>
+          <button id="sleepModeToggleBtn" class="btn sm" aria-pressed="false" onclick="toggleSleepMode()" disabled>😴 睡眠模式</button>
+        </h3>
+        <dl class="metric-list">
+          <div><dt>请求数</dt><dd id="todayRequests">—</dd></div>
+          <div><dt>总 Token</dt><dd id="todayTokens">—</dd></div>
+          <div><dt>缓存命中率</dt><dd id="todayCacheHitRate">—</dd></div>
+          <div><dt>估算费用</dt><dd id="todayCost">—</dd></div>
+          <div><dt>主动看屏</dt><dd id="dashboardScreenWatch">—</dd></div>
+        </dl>
+      </div>
+
       <div class="card" id="lifeStateCard">
         <h3>
           <span>她的此刻生活</span>
@@ -490,7 +517,7 @@
       <div class="page-head">
         <div>
           <h2>模型与语音合成</h2>
-          <p>配置 OpenAI 兼容大语言模型接口，并挑选与在线试听 edge-tts 音色</p>
+          <p>配置 OpenAI 兼容接口、Token 预算与语音合成</p>
         </div>
         <button class="btn primary" onclick="saveModelAndTTS(true)">保存并热重载语音端</button>
       </div>
@@ -498,29 +525,114 @@
       <div class="card">
         <h3>大语言模型（OpenAI 兼容接口）</h3>
         <div class="field">
-          <label>API Base URL</label>
-          <input id="llmBaseUrl" placeholder="https://api.openai.com/v1" />
+          <label for="llmBaseUrl">API Base URL</label>
+          <input id="llmBaseUrl" placeholder="https://api.openai.com/v1" oninput="clearLLMProbeResults()" />
+          <div class="btn-row" style="margin-top:8px;">
+            <button class="btn sm" value="https://api.openai.com/v1" onclick="setLLMEndpoint(this.value)">OpenAI</button>
+            <button class="btn sm" value="https://api.deepseek.com" onclick="setLLMEndpoint(this.value)">DeepSeek</button>
+            <button class="btn sm" value="https://generativelanguage.googleapis.com/v1beta/openai" onclick="setLLMEndpoint(this.value)">Gemini OpenAI 兼容</button>
+            <button class="btn sm" value="https://openrouter.ai/api/v1" onclick="setLLMEndpoint(this.value)">OpenRouter</button>
+          </div>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label>API Key</label>
+            <label for="llmApiKey">API Key</label>
             <div class="input-group">
-              <input id="llmApiKey" type="password" placeholder="sk-..." />
+              <input id="llmApiKey" type="password" placeholder="sk-..." oninput="clearLLMProbeResults()" />
               <button class="btn" onclick="toggleSecret('llmApiKey')">显示</button>
             </div>
           </div>
           <div class="field">
-            <label>模型名称（Model）</label>
-            <input id="llmModel" placeholder="例如：deepseek-chat / gpt-4o-mini" />
+            <label for="llmModel">模型名称（Model）</label>
+            <input id="llmModel" list="llmModelList" placeholder="例如：deepseek-chat / gpt-4o-mini" />
+            <datalist id="llmModelList"></datalist>
+          </div>
+          <div class="field">
+            <label for="llmTimeoutSec">请求超时（秒）</label>
+            <input id="llmTimeoutSec" type="number" min="10" max="300" step="any" value="45" required />
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="llmModelsBtn" class="btn sm" onclick="refreshLLMModels()">🔄 刷新模型列表</button>
+          <button id="llmBalanceBtn" class="btn sm" onclick="queryLLMBalance()">💰 查询余额</button>
+        </div>
+        <div id="llmModelsResult" class="inline-result" role="status"></div>
+        <div id="llmBalanceResult" class="inline-result" role="status"></div>
+      </div>
+
+      <div class="card">
+        <h3 class="btn-row">
+          <span>Token 消耗与月度预算</span>
+          <span id="tokenScopeButtons" class="btn-row" role="group" aria-label="Token 统计范围">
+            <button class="btn sm primary" data-scope="day" aria-pressed="true" onclick="loadTokenStats('day')">日</button>
+            <button class="btn sm" data-scope="month" aria-pressed="false" onclick="loadTokenStats('month')">月</button>
+            <button class="btn sm" data-scope="all" aria-pressed="false" onclick="loadTokenStats('all')">累计</button>
+          </span>
+        </h3>
+        <div id="tokenStatsStatus" class="inline-result" role="status"></div>
+        <div id="tokenStatsDetails" hidden>
+          <dl class="metric-list">
+            <div><dt>请求数</dt><dd id="tokenRequests">—</dd></div>
+            <div><dt>输入 Token</dt><dd id="tokenPrompt">—</dd></div>
+            <div><dt>输出 Token</dt><dd id="tokenCompletion">—</dd></div>
+            <div><dt>缓存 Token</dt><dd id="tokenCached">—</dd></div>
+            <div><dt>缓存命中率</dt><dd id="tokenCacheHitRate">—</dd></div>
+            <div><dt>估算费用</dt><dd id="tokenCost">—</dd></div>
+          </dl>
+          <div class="budget-progress">
+            <label id="monthlyBudgetLabel" for="monthlyBudgetProgress">月度预算</label>
+            <progress id="monthlyBudgetProgress" max="100" value="0"></progress>
+          </div>
+        </div>
+        <div id="llmPricing" class="grid-2">
+          <div class="field">
+            <label for="llmCurrency">计价币种</label>
+            <select id="llmCurrency" name="currency">
+              <option value="CNY">CNY</option>
+              <option value="USD">USD</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="llmMonthlyBudget">月度预算（0 表示未设置）</label>
+            <input id="llmMonthlyBudget" name="monthly_budget" type="number" min="0" step="any" value="50" required />
+          </div>
+          <div class="field">
+            <label for="llmInputPrice">输入单价（每百万 Token）</label>
+            <input id="llmInputPrice" name="input_per_1m" type="number" min="0" step="any" value="2" required />
+          </div>
+          <div class="field">
+            <label for="llmOutputPrice">输出单价（每百万 Token）</label>
+            <input id="llmOutputPrice" name="output_per_1m" type="number" min="0" step="any" value="8" required />
+          </div>
+          <div class="field">
+            <label for="llmCachedInputPrice">缓存输入单价（每百万 Token）</label>
+            <input id="llmCachedInputPrice" name="cached_input_per_1m" type="number" min="0" step="any" value="0.2" required />
+          </div>
+          <div class="field">
+            <label for="llmUsdToCny">美元兑人民币汇率</label>
+            <input id="llmUsdToCny" name="usd_to_cny" type="number" min="0.000001" step="any" value="7.2" required />
           </div>
         </div>
       </div>
 
       <div class="card">
-        <h3>语音音色（edge-tts）</h3>
+        <h3>语音合成（TTS）</h3>
         <div class="grid-2">
           <div class="field">
-            <label>常用中文 / 日文音色</label>
+            <label for="ttsProvider">TTS 引擎</label>
+            <select id="ttsProvider">
+              <option value="edge">Edge TTS</option>
+              <option value="gemini">Gemini TTS</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ttsVolume">播报音量 (%) · <span id="ttsVolumeValue">100%</span></label>
+            <input id="ttsVolume" type="range" min="0" max="100" value="100" oninput="updateTTSVolume()" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ttsVoiceSelect">Edge 常用中文 / 日文音色</label>
             <select id="ttsVoiceSelect" onchange="document.getElementById('ttsVoice').value = this.value">
               <option value="zh-CN-XiaoyiNeural">晓伊 zh-CN-XiaoyiNeural（活泼自然女声）</option>
               <option value="zh-CN-XiaoxiaoNeural">晓晓 zh-CN-XiaoxiaoNeural（温柔通用女声）</option>
@@ -531,8 +643,31 @@
             </select>
           </div>
           <div class="field">
-            <label>实际生效音色 ID（支持手填任意 edge-tts 音色）</label>
+            <label for="ttsVoice">Edge 音色 ID（支持手填）</label>
             <input id="ttsVoice" placeholder="zh-CN-XiaoyiNeural" />
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="ttsGeminiVoice">Gemini 音色</label>
+            <select id="ttsGeminiVoice">
+              <option>Aoede</option>
+              <option>Kore</option>
+              <option>Puck</option>
+              <option>Fenrir</option>
+              <option>Charon</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="ttsGeminiModel">Gemini 模型名</label>
+            <input id="ttsGeminiModel" value="gemini-2.5-flash-preview-tts" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="ttsGeminiApiKey">Gemini TTS Key</label>
+          <div class="input-group">
+            <input id="ttsGeminiApiKey" type="password" placeholder="留空自动复用上方 LLM Key" />
+            <button class="btn" onclick="toggleSecret('ttsGeminiApiKey')">显示</button>
           </div>
         </div>
         <div class="field">
@@ -601,6 +736,38 @@
           <input type="checkbox" id="probeAutoStart" />
           启动主程序时自动拉起 Windows 感知探针
         </label>
+      </div>
+
+      <div class="card">
+        <h3>主动多模态看屏感知</h3>
+        <label class="checkbox-row">
+          <input id="screenWatchEnabled" type="checkbox" />
+          启用主动看屏
+        </label>
+        <label class="checkbox-row">
+          <input id="screenWatchSleepMode" type="checkbox" />
+          睡眠模式
+        </label>
+        <label class="checkbox-row">
+          <input id="screenWatchUseVision" type="checkbox" checked />
+          启用截屏识图
+        </label>
+        <div class="field">
+          <label for="screenWatchCooldownSec">冷却时间（秒）</label>
+          <input id="screenWatchCooldownSec" type="number" min="0" step="any" value="180" required />
+        </div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="screenWatchImmuneKeywords">自我免疫窗口关键词（逗号分隔）</label>
+            <input id="screenWatchImmuneKeywords" type="text" />
+          </div>
+          <div class="field">
+            <label for="screenWatchIgnoreProcesses">忽略进程列表（逗号分隔）</label>
+            <input id="screenWatchIgnoreProcesses" type="text" />
+          </div>
+        </div>
+        <button id="screenWatchTriggerBtn" class="btn sm primary" onclick="triggerScreenWatch()">👀 立即看屏点评</button>
+        <div id="screenWatchTriggerResult" class="inline-result" role="status"></div>
       </div>
 
       <div class="card">
@@ -827,6 +994,12 @@
       editingMemoryId: null,
       agentActions: [],
       pendingActionIds: new Set(),
+      screenWatch: null,
+      screenWatchSaving: false,
+      screenWatchRevision: 0,
+      llmProbeRevision: 0,
+      tokenStatsScope: "day",
+      tokenStatsRequest: 0,
     };
 
     function toast(msg) {
@@ -851,6 +1024,7 @@
       document.getElementById("tab-" + id).classList.add("active");
       btn.classList.add("active");
       if (id === "chat") loadChatHistory();
+      if (id === "model") loadTokenStats();
       if (id === "memory") loadMemories();
       if (id === "agent") loadAgentActions();
     }
@@ -874,8 +1048,19 @@
     }
 
     async function refreshStatus() {
+      const screenWatchRevision = state.screenWatchRevision;
       try {
         const data = await api("/api/status");
+        const stats = data.tokens_today;
+        if (stats) {
+          document.getElementById("todayRequests").textContent = formatTokenNumber(stats.requests);
+          document.getElementById("todayTokens").textContent = formatTokenNumber(stats.total_tokens);
+          document.getElementById("todayCacheHitRate").textContent = formatPercent(stats.cache_hit_rate * 100);
+          document.getElementById("todayCost").textContent = formatTokenCost(stats);
+        }
+        if (data.screen_watch && screenWatchRevision === state.screenWatchRevision) {
+          updateScreenWatchStatus(data.screen_watch);
+        }
         document.getElementById("sidebarPersonaName").textContent = data.active_persona?.name || "-";
         for (const key of ["probe", "discord"]) {
           const s = data.services[key];
@@ -897,6 +1082,74 @@
           badge.style.display = pendingCnt > 0 ? "inline-block" : "none";
         }
       } catch (e) {}
+    }
+
+    function renderScreenWatchStatus() {
+      const watch = state.screenWatch;
+      const button = document.getElementById("sleepModeToggleBtn");
+      button.disabled = !watch || state.screenWatchSaving;
+      if (!watch) return;
+      button.textContent = `😴 睡眠模式：${watch.sleep_mode ? "开" : "关"}`;
+      button.setAttribute("aria-pressed", String(watch.sleep_mode));
+      button.classList.toggle("primary", watch.sleep_mode);
+      const status = watch.sleep_mode ? "睡眠中" : watch.enabled ? "已启用" : "已关闭";
+      document.getElementById("dashboardScreenWatch").textContent =
+        watch.in_flight ? `${status} · 点评中` : status;
+    }
+
+    function updateScreenWatchStatus(watch) {
+      const sleepInput = document.getElementById("screenWatchSleepMode");
+      // Keep a pending platform edit until the user saves it.
+      if (!state.screenWatch || sleepInput.checked === state.screenWatch.sleep_mode) {
+        sleepInput.checked = watch.sleep_mode;
+      }
+      state.screenWatch = watch;
+      renderScreenWatchStatus();
+    }
+
+    async function toggleSleepMode() {
+      if (!state.screenWatch || state.screenWatchSaving) return;
+      state.screenWatchSaving = true;
+      renderScreenWatchStatus();
+      try {
+        const data = await api("/api/probe/sleep", {
+          method: "POST",
+          body: JSON.stringify({ sleep: !state.screenWatch.sleep_mode }),
+        });
+        state.screenWatchRevision++;
+        updateScreenWatchStatus({ ...state.screenWatch, sleep_mode: data.sleep_mode });
+        await refreshStatus();
+      } catch (e) {
+        toast("切换睡眠模式失败：" + e.message);
+      } finally {
+        state.screenWatchSaving = false;
+        renderScreenWatchStatus();
+      }
+    }
+
+    async function triggerScreenWatch() {
+      const button = document.getElementById("screenWatchTriggerBtn");
+      const result = document.getElementById("screenWatchTriggerResult");
+      button.disabled = true;
+      result.textContent = "正在看屏点评...";
+      try {
+        const data = await api("/api/screen_watch/trigger", { method: "POST" });
+        const reasons = {
+          self_immune: "当前窗口受保护或在忽略列表中",
+          in_flight: "已有点评正在生成",
+          no_api_key: "尚未配置 LLM API Key",
+          empty: "模型未返回点评",
+          watchdog: "点评超时",
+          error: "点评生成失败",
+        };
+        const reason = reasons[data.reason] || data.reason || "未知原因";
+        result.textContent = `场景：${data.scene || "—"}\n${data.ok ? data.text : `未生成点评 · ${reason}`}`;
+        await refreshStatus();
+      } catch (e) {
+        result.textContent = "看屏点评失败：" + e.message;
+      } finally {
+        button.disabled = false;
+      }
     }
 
     function renderLifeState(lifeData) {
@@ -1194,14 +1447,36 @@
       state.activePersonaId = cfg.active_persona_id;
       if (!state.selectedPersonaId) state.selectedPersonaId = cfg.active_persona_id;
 
-      document.getElementById("llmBaseUrl").value = cfg.llm?.base_url || "";
-      document.getElementById("llmApiKey").value = cfg.llm?.api_key || "";
-      document.getElementById("llmModel").value = cfg.llm?.model || "";
+      const llm = cfg.llm || {};
+      const baseUrl = document.getElementById("llmBaseUrl");
+      const apiKey = document.getElementById("llmApiKey");
+      if (baseUrl.value !== (llm.base_url || "") || apiKey.value !== (llm.api_key || "")) {
+        clearLLMProbeResults();
+      }
+      baseUrl.value = llm.base_url || "";
+      apiKey.value = llm.api_key || "";
+      document.getElementById("llmModel").value = llm.model || "";
+      document.getElementById("llmTimeoutSec").value = llm.timeout_sec ?? 45;
+      for (const field of document.querySelectorAll("#llmPricing [name]")) {
+        field.value = llm.pricing?.[field.name] ?? (field.defaultValue ?? "CNY");
+      }
 
       const voice = cfg.tts?.voice || "zh-CN-XiaoyiNeural";
       document.getElementById("ttsVoice").value = voice;
       const sel = document.getElementById("ttsVoiceSelect");
       if ([...sel.options].some(o => o.value === voice)) sel.value = voice;
+      document.getElementById("ttsProvider").value = cfg.tts?.provider === "gemini" ? "gemini" : "edge";
+      const geminiVoice = document.getElementById("ttsGeminiVoice");
+      const savedGeminiVoice = cfg.tts?.gemini_voice || "Aoede";
+      if (![...geminiVoice.options].some(option => option.value === savedGeminiVoice)) {
+        geminiVoice.add(new Option(savedGeminiVoice, savedGeminiVoice));
+      }
+      geminiVoice.value = savedGeminiVoice;
+      const geminiModel = document.getElementById("ttsGeminiModel");
+      geminiModel.value = cfg.tts?.gemini_model || geminiModel.defaultValue;
+      document.getElementById("ttsGeminiApiKey").value = cfg.tts?.gemini_api_key || "";
+      document.getElementById("ttsVolume").value = cfg.tts?.volume ?? 100;
+      updateTTSVolume();
 
       document.getElementById("dcToken").value = cfg.discord?.bot_token || "";
       document.getElementById("dcUserId").value = cfg.discord?.target_user_id || "";
@@ -1212,6 +1487,13 @@
       document.getElementById("probeIdleSec").value = cfg.probe?.idle_sec ?? 15;
       document.getElementById("probeCooldown").value = cfg.probe?.cooldown_minutes ?? 10;
       document.getElementById("probeAutoStart").checked = cfg.probe?.auto_start !== false;
+      const watch = cfg.probe?.screen_watch || {};
+      document.getElementById("screenWatchEnabled").checked = Boolean(watch.enabled);
+      document.getElementById("screenWatchSleepMode").checked = Boolean(watch.sleep_mode);
+      document.getElementById("screenWatchUseVision").checked = watch.use_vision !== false;
+      document.getElementById("screenWatchCooldownSec").value = watch.cooldown_sec ?? 180;
+      document.getElementById("screenWatchImmuneKeywords").value = watch.self_immune_keywords ?? "";
+      document.getElementById("screenWatchIgnoreProcesses").value = watch.ignore_processes ?? "";
 
       document.getElementById("lifeIntervalMinutes").value = cfg.life?.interval_minutes ?? 60;
       document.getElementById("lifeEnabled").checked = cfg.life?.enabled !== false;
@@ -1373,30 +1655,186 @@
       }
     }
 
-    async function saveModelAndTTS(restart) {
+    /* Model, usage, and voice */
+    function clearLLMProbeResults() {
+      state.llmProbeRevision++;
+      document.getElementById("llmModelList").replaceChildren();
+      document.getElementById("llmModelsResult").textContent = "";
+      document.getElementById("llmBalanceResult").textContent = "";
+    }
+
+    function setLLMEndpoint(url) {
+      const input = document.getElementById("llmBaseUrl");
+      if (input.value === url) return;
+      input.value = url;
+      clearLLMProbeResults();
+    }
+
+    function readLLMConnection() {
+      const timeout = document.getElementById("llmTimeoutSec");
+      if (!timeout.reportValidity()) return null;
+      return {
+        base_url: document.getElementById("llmBaseUrl").value.trim(),
+        api_key: document.getElementById("llmApiKey").value.trim(),
+        timeout_sec: timeout.valueAsNumber,
+      };
+    }
+
+    async function refreshLLMModels() {
+      const connection = readLLMConnection();
+      if (!connection) return;
+      const button = document.getElementById("llmModelsBtn");
+      const result = document.getElementById("llmModelsResult");
+      const list = document.getElementById("llmModelList");
+      const revision = state.llmProbeRevision;
+      button.disabled = true;
+      result.textContent = "正在获取模型列表...";
       try {
-        await api("/api/config", {
+        const data = await api("/api/llm/models", { method: "POST", body: JSON.stringify(connection) });
+        if (revision !== state.llmProbeRevision) return;
+        if (!data.ok) throw new Error(data.error || "服务商未返回模型列表");
+        list.replaceChildren(...data.models.map(model => new Option(model, model)));
+        result.textContent = `已获取 ${data.count ?? data.models.length} 个模型，可在模型名称输入框中选择。`;
+      } catch (e) {
+        if (revision === state.llmProbeRevision) {
+          list.replaceChildren();
+          result.textContent = "获取模型列表失败：" + e.message;
+        }
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function queryLLMBalance() {
+      const connection = readLLMConnection();
+      if (!connection) return;
+      const button = document.getElementById("llmBalanceBtn");
+      const result = document.getElementById("llmBalanceResult");
+      const revision = state.llmProbeRevision;
+      button.disabled = true;
+      result.textContent = "正在查询余额...";
+      try {
+        const data = await api("/api/llm/balance", { method: "POST", body: JSON.stringify(connection) });
+        if (revision !== state.llmProbeRevision) return;
+        const balance = data.ok ? data.balance_text : "余额查询失败";
+        result.textContent = [data.provider, balance, data.detail].filter(Boolean).join(" · ");
+      } catch (e) {
+        if (revision === state.llmProbeRevision) result.textContent = "余额查询失败：" + e.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    const tokenNumberFormat = new Intl.NumberFormat("zh-CN");
+    const tokenCostFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 6 });
+    const tokenPercentFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+
+    function formatTokenNumber(value) {
+      return Number.isFinite(value) ? tokenNumberFormat.format(value) : "—";
+    }
+
+    function formatPercent(value) {
+      return Number.isFinite(value) ? `${tokenPercentFormat.format(value)}%` : "—";
+    }
+
+    function formatTokenCost(stats) {
+      if (!Number.isFinite(stats.estimated_cost)) return "—";
+      const currency = stats.currency === "USD" ? "USD" : "CNY";
+      const primary = `${tokenCostFormat.format(stats.estimated_cost)} ${currency}`;
+      const alternate = currency === "USD" ? stats.estimated_cost_cny : stats.estimated_cost_usd;
+      return Number.isFinite(alternate)
+        ? `${primary} / ${tokenCostFormat.format(alternate)} ${currency === "USD" ? "CNY" : "USD"}`
+        : primary;
+    }
+
+    async function loadTokenStats(scope = state.tokenStatsScope) {
+      state.tokenStatsScope = scope;
+      const request = ++state.tokenStatsRequest;
+      for (const button of document.querySelectorAll("#tokenScopeButtons button")) {
+        const selected = button.dataset.scope === scope;
+        button.classList.toggle("primary", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      }
+      const status = document.getElementById("tokenStatsStatus");
+      const details = document.getElementById("tokenStatsDetails");
+      status.textContent = "正在加载 Token 统计...";
+      details.hidden = true;
+      try {
+        const stats = await api(`/api/tokens/stats?scope=${scope}`);
+        if (request !== state.tokenStatsRequest) return;
+        document.getElementById("tokenRequests").textContent = formatTokenNumber(stats.requests);
+        document.getElementById("tokenPrompt").textContent = formatTokenNumber(stats.prompt_tokens);
+        document.getElementById("tokenCompletion").textContent = formatTokenNumber(stats.completion_tokens);
+        document.getElementById("tokenCached").textContent = formatTokenNumber(stats.cached_tokens);
+        document.getElementById("tokenCacheHitRate").textContent = formatPercent(stats.cache_hit_rate * 100);
+        document.getElementById("tokenCost").textContent = formatTokenCost(stats);
+
+        const percent = stats.budget_percent ?? 0;
+        document.getElementById("monthlyBudgetProgress").value = Math.min(100, Math.max(0, percent));
+        document.getElementById("monthlyBudgetLabel").textContent = stats.monthly_budget > 0
+          ? `月度预算 · 已用 ${formatPercent(percent)}（预算 ${tokenCostFormat.format(stats.monthly_budget)} ${stats.currency}）`
+          : "月度预算未设置";
+        details.hidden = false;
+        status.textContent = "";
+      } catch (e) {
+        if (request === state.tokenStatsRequest) status.textContent = "加载 Token 统计失败：" + e.message;
+      }
+    }
+
+    function readTTSSettings() {
+      const model = document.getElementById("ttsGeminiModel");
+      return {
+        voice: document.getElementById("ttsVoice").value.trim(),
+        provider: document.getElementById("ttsProvider").value,
+        gemini_voice: document.getElementById("ttsGeminiVoice").value,
+        gemini_model: model.value.trim() || model.defaultValue,
+        gemini_api_key: document.getElementById("ttsGeminiApiKey").value.trim(),
+        volume: document.getElementById("ttsVolume").valueAsNumber,
+      };
+    }
+
+    function updateTTSVolume() {
+      const volume = document.getElementById("ttsVolume").valueAsNumber;
+      document.getElementById("ttsVolumeValue").textContent = `${volume}%`;
+      document.getElementById("ttsAudioPlayer").volume = volume / 100;
+    }
+
+    async function saveModelAndTTS(restart) {
+      const connection = readLLMConnection();
+      if (!connection) return;
+      const pricing = {};
+      for (const field of document.querySelectorAll("#llmPricing [name]")) {
+        if (!field.reportValidity()) return;
+        pricing[field.name] = field.type === "number" ? field.valueAsNumber : field.value;
+      }
+      try {
+        const saved = await api("/api/config", {
           method: "PUT",
           body: JSON.stringify({
             llm: {
-              base_url: document.getElementById("llmBaseUrl").value.trim(),
-              api_key: document.getElementById("llmApiKey").value.trim(),
+              ...connection,
               model: document.getElementById("llmModel").value.trim(),
+              pricing,
             },
-            tts: { voice: document.getElementById("ttsVoice").value.trim() },
+            tts: readTTSSettings(),
             restart_services: restart,
           }),
         });
+        state.config = saved.config;
         toast("模型与语音配置已保存");
-        await refreshStatus();
+        await Promise.all([refreshStatus(), loadTokenStats()]);
       } catch (e) {
         toast("保存失败：" + e.message);
       }
     }
 
     async function savePlatformAndProbe(restart) {
+      const cooldown = document.getElementById("screenWatchCooldownSec");
+      if (state.screenWatchSaving || !cooldown.reportValidity()) return;
+      state.screenWatchSaving = true;
+      renderScreenWatchStatus();
       try {
-        await api("/api/config", {
+        const saved = await api("/api/config", {
           method: "PUT",
           body: JSON.stringify({
             discord: {
@@ -1410,6 +1848,14 @@
               idle_sec: Number(document.getElementById("probeIdleSec").value) || 15,
               cooldown_minutes: Number(document.getElementById("probeCooldown").value) || 0,
               auto_start: document.getElementById("probeAutoStart").checked,
+              screen_watch: {
+                enabled: document.getElementById("screenWatchEnabled").checked,
+                sleep_mode: document.getElementById("screenWatchSleepMode").checked,
+                cooldown_sec: cooldown.valueAsNumber,
+                use_vision: document.getElementById("screenWatchUseVision").checked,
+                self_immune_keywords: document.getElementById("screenWatchImmuneKeywords").value.trim(),
+                ignore_processes: document.getElementById("screenWatchIgnoreProcesses").value.trim(),
+              },
             },
             life: {
               enabled: document.getElementById("lifeEnabled").checked,
@@ -1424,19 +1870,30 @@
             restart_services: restart,
           }),
         });
+        const watch = saved.config.probe.screen_watch;
+        state.screenWatchRevision++;
+        updateScreenWatchStatus({ ...state.screenWatch, enabled: watch.enabled, sleep_mode: watch.sleep_mode });
         toast("平台与感知配置已保存");
         await refreshStatus();
       } catch (e) {
         toast("保存失败：" + e.message);
+      } finally {
+        state.screenWatchSaving = false;
+        renderScreenWatchStatus();
       }
     }
 
-    async function playAudioFromTTS(text, playerId, showControls = true) {
-      const voice = document.getElementById("ttsVoice").value.trim() || "zh-CN-XiaoyiNeural";
+    async function playAudioFromTTS(text, playerId, showControls = true, settings = {}) {
+      const { volume = state.config?.tts?.volume ?? 100, ...overrides } = settings;
+      const voice = (overrides.voice ?? document.getElementById("ttsVoice").value.trim()) || "zh-CN-XiaoyiNeural";
+      const payload = { text, ...overrides, voice };
+      if (overrides.provider === undefined && state.config?.tts?.provider === "gemini") {
+        payload.gemini_api_key = state.config.tts.gemini_api_key || state.config.llm?.api_key || "";
+      }
       const resp = await fetch("/api/tts/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify(payload),
       });
       if (!resp.ok) {
         const d = await resp.json().catch(() => ({}));
@@ -1447,16 +1904,21 @@
       state.audioUrl = URL.createObjectURL(blob);
       const player = document.getElementById(playerId);
       player.src = state.audioUrl;
+      player.volume = Math.min(100, Math.max(0, Number(volume) || 0)) / 100;
       if (showControls) player.style.display = "block";
-      player.play();
+      await player.play();
     }
 
     async function previewTTS() {
       const text = document.getElementById("ttsPreviewText").value.trim();
       if (!text) return toast("请输入试听文本");
+      const settings = readTTSSettings();
+      if (settings.provider === "gemini" && !settings.gemini_api_key) {
+        settings.gemini_api_key = document.getElementById("llmApiKey").value.trim();
+      }
       toast("正在生成试听语音...");
       try {
-        await playAudioFromTTS(text, "ttsAudioPlayer", true);
+        await playAudioFromTTS(text, "ttsAudioPlayer", true, settings);
       } catch (e) {
         toast(e.message);
       }

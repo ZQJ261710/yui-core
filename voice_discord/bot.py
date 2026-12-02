@@ -8,8 +8,10 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -23,12 +25,35 @@ from discord.enums import SpeakingState
 from discord.ext import commands
 from dotenv import load_dotenv
 
+if not __package__:
+    # The service manager also starts this file directly.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from brain.tts import synthesize_gemini_audio
+
 load_dotenv()
 
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 TARGET_USER_ID = int(os.getenv("TARGET_USER_ID", "0"))
 BRAIN_BASE_URL = os.getenv("BRAIN_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-TTS_VOICE = os.getenv("TTS_VOICE", "zh-CN-XiaoyiNeural")
+TTS_VOICE = os.getenv("TTS_VOICE", "").strip() or "zh-CN-XiaoyiNeural"
+TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge").strip().lower()
+if TTS_PROVIDER not in {"edge", "gemini"}:
+    TTS_PROVIDER = "edge"
+TTS_GEMINI_VOICE = os.getenv("TTS_GEMINI_VOICE", "").strip() or "Aoede"
+TTS_GEMINI_MODEL = os.getenv("TTS_GEMINI_MODEL", "").strip() or "gemini-2.5-flash-preview-tts"
+TTS_GEMINI_API_KEY = os.getenv("TTS_GEMINI_API_KEY", "").strip() or os.getenv("LLM_API_KEY", "").strip()
+
+try:
+    TTS_VOLUME = min(100, max(0, int(os.getenv("TTS_VOLUME", "100"))))
+except ValueError:
+    TTS_VOLUME = 100
+
+try:
+    TTS_MAX_SECONDS = float(os.getenv("TTS_MAX_SECONDS", "25"))
+except ValueError:
+    TTS_MAX_SECONDS = 25.0
+TTS_MAX_SECONDS = max(5.0, TTS_MAX_SECONDS) if math.isfinite(TTS_MAX_SECONDS) else 25.0
 
 
 def _parse_channel_ids(raw: str) -> set[int]:
@@ -42,7 +67,6 @@ def _parse_channel_ids(raw: str) -> set[int]:
 CHAT_CHANNEL_IDS = _parse_channel_ids(os.getenv("DISCORD_CHAT_CHANNEL_IDS", ""))
 
 TEMP_AUDIO_DIR = Path("temp_audio")
-TEMP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 intents = discord.Intents.default()
@@ -51,6 +75,8 @@ intents.voice_states = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 speak_lock = asyncio.Lock()
+_tts_queue: asyncio.Queue[tuple[discord.VoiceChannel, str]] = asyncio.Queue(maxsize=8)
+_tts_worker_task: asyncio.Task[None] | None = None
 
 
 class _PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
@@ -108,8 +134,32 @@ def clean_text_for_tts(text: str) -> str:
     return text.lstrip(" ，。").strip()
 
 
+async def synthesize_tts_to_file(clean_text: str, out_base: Path) -> Path:
+    if TTS_PROVIDER == "gemini":
+        try:
+            audio, media_type = await synthesize_gemini_audio(
+                clean_text,
+                TTS_GEMINI_VOICE,
+                TTS_GEMINI_MODEL,
+                TTS_GEMINI_API_KEY,
+            )
+            if not audio:
+                raise ValueError("Gemini returned empty audio")
+            path = out_base.with_suffix(".wav" if media_type == "audio/wav" else ".mp3")
+            path.write_bytes(audio)
+            return path
+        except Exception as exc:
+            print(f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
+
+    path = out_base.with_suffix(".mp3")
+    communicate = edge_tts.Communicate(text=clean_text, voice=TTS_VOICE)
+    await communicate.save(str(path))
+    return path
+
+
 async def decode_mp3_to_pcm(audio_path: Path) -> bytes:
-    """播放前一次性解码到内存 48kHz 立体声 PCM，避免边转码边推流卡顿"""
+    """Decode an MP3 or WAV to 48 kHz stereo PCM before playback."""
+    volume_args = ["-filter:a", f"volume={TTS_VOLUME / 100:g}"] if TTS_VOLUME < 100 else []
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg",
         "-nostdin",
@@ -118,6 +168,7 @@ async def decode_mp3_to_pcm(audio_path: Path) -> bytes:
         "error",
         "-i",
         str(audio_path),
+        *volume_args,
         "-f",
         "s16le",
         "-ar",
@@ -129,7 +180,13 @@ async def decode_mp3_to_pcm(audio_path: Path) -> bytes:
         stderr=asyncio.subprocess.PIPE,
         creationflags=CREATE_NO_WINDOW,
     )
-    pcm_data, err = await proc.communicate()
+    try:
+        pcm_data, err = await proc.communicate()
+    except asyncio.CancelledError:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
     if proc.returncode != 0 or not pcm_data:
         err_msg = err.decode("utf-8", errors="ignore").strip()
         raise RuntimeError(f"FFmpeg 解码失败 (code={proc.returncode}): {err_msg}")
@@ -263,7 +320,7 @@ class SmoothAudioPlayer(discord_player.AudioPlayer):
             self.send_silence()
 
 
-def play_smooth(
+async def play_smooth(
     vc: discord.VoiceClient,
     source: discord.AudioSource,
     *,
@@ -283,8 +340,10 @@ def play_smooth(
             expected_packet_loss=0.25,
             signal_type="voice",
         )
-    vc._player = SmoothAudioPlayer(source, vc, after=after)
-    vc._player.start()
+    player = SmoothAudioPlayer(source, vc, after=after)
+    # Register first so the watchdog can stop this player even during thread startup.
+    vc._player = player
+    await asyncio.to_thread(player.start)
 
 
 class BeepSource(discord.AudioSource):
@@ -376,21 +435,55 @@ async def fetch_chat_reply(message_text: str, channel_name: str = "") -> dict:
         return resp.json()
 
 
-async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
-    spoken_text = clean_text_for_tts(text)
-    print(f"[TTS CLEAN] {spoken_text!r}")
-    if not spoken_text:
-        print("[TTS] 过滤动作描写后无可朗读台词，跳过播放")
-        return
+async def _play_with_watchdog(
+    vc: discord.VoiceClient, source: discord.AudioSource, max_seconds: float,
+) -> None:
+    loop = asyncio.get_running_loop()
+    finished: asyncio.Future[Exception | None] = loop.create_future()
 
+    def complete(error: Exception | None) -> None:
+        if not finished.done():
+            finished.set_result(error)
+
+    def after(error: Exception | None) -> None:
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(complete, error)
+
+    try:
+        async with asyncio.timeout(max_seconds):
+            await play_smooth(vc, source, after=after)
+            error = await asyncio.shield(finished)
+    except TimeoutError:
+        print(f"[PLAY WARN] 播放超过 {max_seconds:g} 秒，已停止")
+        vc.stop()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(finished), timeout=0.3)
+        return
+    except (Exception, asyncio.CancelledError):
+        vc.stop()
+        raise
+    finally:
+        finished.cancel()
+    if error is not None:
+        raise error
+
+
+def _user_left_channel(channel: discord.VoiceChannel) -> bool:
+    member = channel.guild.get_member(TARGET_USER_ID)
+    return member is not None and (member.voice is None or member.voice.channel != channel)
+
+
+async def _play_tts_line(channel: discord.VoiceChannel, spoken_text: str) -> None:
     async with speak_lock:
-        audio_path = TEMP_AUDIO_DIR / f"tts_{uuid.uuid4().hex}.mp3"
+        if _user_left_channel(channel):
+            return
+        TEMP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = TEMP_AUDIO_DIR / f"tts_{uuid.uuid4().hex}"
         try:
-            communicate = edge_tts.Communicate(text=spoken_text, voice=TTS_VOICE)
-            await communicate.save(str(audio_path))
+            audio_path = await asyncio.wait_for(synthesize_tts_to_file(spoken_text, out_path), timeout=90.0)
             print(f"[TTS] 生成完成: {audio_path} ({audio_path.stat().st_size} bytes)")
 
-            pcm_bytes = await decode_mp3_to_pcm(audio_path)
+            pcm_bytes = await asyncio.wait_for(decode_mp3_to_pcm(audio_path), timeout=30.0)
 
             try:
                 source: discord.AudioSource = await asyncio.to_thread(
@@ -401,35 +494,67 @@ async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
                 print(f"[OPUS WARN] 预编码失败，回退 PCM 实时编码: {exc}")
                 source = discord.PCMAudio(io.BytesIO(pcm_bytes))
 
+            if _user_left_channel(channel):
+                return
             vc = await ensure_connected(channel)
-            if vc.is_playing():
+            if _user_left_channel(channel):
+                await vc.disconnect()
+                return
+            if vc.is_playing() or vc.is_paused():
                 vc.stop()
 
             print("[PLAY] 开始高精度定时推流到 Discord...")
-            play_smooth(
-                vc,
-                source,
-                after=lambda e: print(f"[PLAY ERROR] {e}") if e else print("[PLAY] 播放结束"),
-            )
-
-            while vc.is_playing():
-                await asyncio.sleep(0.2)
+            await _play_with_watchdog(vc, source, TTS_MAX_SECONDS)
             await asyncio.sleep(0.3)
+        finally:
+            for suffix in (".mp3", ".wav"):
+                with suppress(OSError):
+                    out_path.with_suffix(suffix).unlink(missing_ok=True)
+
+
+async def _tts_queue_worker(queue: asyncio.Queue[tuple[discord.VoiceChannel, str]]) -> None:
+    while not queue.empty():
+        channel, text = await queue.get()
+        try:
+            await _play_tts_line(channel, text)
         except Exception as exc:
             print(f"[SPEAK ERROR] {exc}")
         finally:
-            if audio_path.exists():
-                try:
-                    audio_path.unlink()
-                except OSError:
-                    pass
+            queue.task_done()
+
+
+def enqueue_tts_utterance(channel: discord.VoiceChannel, spoken_text: str) -> bool:
+    """Queue cleaned text for playback and return whether it was accepted."""
+    global _tts_queue, _tts_worker_task
+    loop = asyncio.get_running_loop()
+    if _tts_worker_task is not None and _tts_worker_task.get_loop() is not loop:
+        _tts_queue = asyncio.Queue(maxsize=8)
+        _tts_worker_task = None
+    try:
+        _tts_queue.put_nowait((channel, spoken_text))
+    except asyncio.QueueFull:
+        print("[TTS WARN] Playback queue is full, skipping utterance")
+        return False
+    if _tts_worker_task is None or _tts_worker_task.done():
+        _tts_worker_task = loop.create_task(_tts_queue_worker(_tts_queue), name="discord-tts")
+    return True
+
+
+async def speak_in_channel(channel: discord.VoiceChannel, text: str) -> None:
+    spoken_text = clean_text_for_tts(text)
+    print(f"[TTS CLEAN] {spoken_text!r}")
+    if not spoken_text:
+        print("[TTS] 过滤动作描写后无可朗读台词，跳过播放")
+        return
+    enqueue_tts_utterance(channel, spoken_text)
 
 
 @bot.event
 async def on_ready():
     print(
         f"[DISCORD] 已登录为 {bot.user} | discord.py={discord.__version__} "
-        f"| 目标用户 ID={TARGET_USER_ID} | 音色={TTS_VOICE} "
+        f"| 目标用户 ID={TARGET_USER_ID} | TTS={TTS_PROVIDER} "
+        f"| 音色={TTS_GEMINI_VOICE if TTS_PROVIDER == 'gemini' else TTS_VOICE} "
         f"| 免@频道={sorted(CHAT_CHANNEL_IDS) or '无'}"
     )
 
@@ -562,13 +687,7 @@ async def test_beep(ctx: commands.Context):
         if vc.is_playing():
             vc.stop()
         await ctx.send("🔊 正在发 2 秒测试音...")
-        play_smooth(
-            vc,
-            BeepSource(),
-            after=lambda e: print(f"[BEEP ERROR] {e}") if e else print("[BEEP] 播放结束"),
-        )
-        while vc.is_playing():
-            await asyncio.sleep(0.2)
+        await _play_with_watchdog(vc, BeepSource(), max_seconds=5.0)
 
 
 @bot.command(name="testgreet")

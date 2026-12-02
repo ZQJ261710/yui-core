@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import uuid
@@ -17,6 +18,43 @@ LLM_KEY_CANDIDATES = {
     "base_url": ("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL"),
     "model": ("LLM_MODEL", "OPENAI_MODEL", "MODEL"),
 }
+LLM_PRICING_DEFAULTS = {
+    "currency": "CNY",
+    "input_per_1m": 2.0,
+    "output_per_1m": 8.0,
+    "cached_input_per_1m": 0.2,
+    "usd_to_cny": 7.2,
+    "monthly_budget": 50.0,
+}
+TTS_DEFAULTS = {
+    "voice": "zh-CN-XiaoyiNeural",
+    "provider": "edge",
+    "gemini_api_key": "",
+    "gemini_voice": "Aoede",
+    "gemini_model": "gemini-2.5-flash-preview-tts",
+    "volume": 100,
+    "max_seconds": 25,
+}
+SCREEN_WATCH_DEFAULTS = {
+    "enabled": False,
+    "cooldown_sec": 180,
+    "use_vision": True,
+    "sleep_mode": False,
+    "self_immune_keywords": "Yui Core,yui-core,127.0.0.1:8000,localhost:8000",
+    "ignore_processes": "Taskmgr.exe,LockApp.exe,SearchHost.exe,ShellExperienceHost.exe",
+}
+
+
+def _tts_env_name(key: str) -> str:
+    return f"TTS_{key.upper()}"
+
+
+def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
+    tts = cfg.get("tts", {})
+    return {
+        _tts_env_name(key): str(tts.get(key, default))
+        for key, default in TTS_DEFAULTS.items()
+    }
 
 
 def _read_env_file() -> dict[str, str]:
@@ -54,6 +92,16 @@ def _default_config() -> dict[str, Any]:
     def pick(key: str, default: str = "") -> str:
         return env_map.get(key, os.getenv(key, default)).strip()
 
+    tts = {}
+    for key, default in TTS_DEFAULTS.items():
+        value = pick(_tts_env_name(key), str(default))
+        if isinstance(default, int):
+            try:
+                value = int(value)
+            except ValueError:
+                value = default
+        tts[key] = value
+
     default_persona_id = "default_yui"
     return {
         "active_persona_id": default_persona_id,
@@ -78,15 +126,15 @@ def _default_config() -> dict[str, Any]:
             "base_url": pick(base_url_name, "https://api.openai.com/v1"),
             "api_key": pick(api_key_name, ""),
             "model": pick(model_name, "gpt-4o-mini"),
+            "timeout_sec": 45,
+            "pricing": dict(LLM_PRICING_DEFAULTS),
             "env_keys": {
                 "base_url": base_url_name,
                 "api_key": api_key_name,
                 "model": model_name,
             },
         },
-        "tts": {
-            "voice": pick("TTS_VOICE", "zh-CN-XiaoyiNeural"),
-        },
+        "tts": tts,
         "discord": {
             "bot_token": pick("DISCORD_BOT_TOKEN", ""),
             "target_user_id": pick("TARGET_USER_ID", ""),
@@ -98,6 +146,7 @@ def _default_config() -> dict[str, Any]:
             "idle_sec": 15,
             "cooldown_minutes": 10,
             "auto_start": True,
+            "screen_watch": dict(SCREEN_WATCH_DEFAULTS),
         },
         "memory": {
             "enabled": True,
@@ -146,7 +195,7 @@ def _sync_to_env_file(cfg: dict[str, Any]) -> None:
         env_keys.get("base_url", "LLM_BASE_URL"): cfg["llm"].get("base_url", ""),
         env_keys.get("api_key", "LLM_API_KEY"): cfg["llm"].get("api_key", ""),
         env_keys.get("model", "LLM_MODEL"): cfg["llm"].get("model", ""),
-        "TTS_VOICE": cfg["tts"].get("voice", "zh-CN-XiaoyiNeural"),
+        **build_tts_env(cfg),
         "DISCORD_BOT_TOKEN": cfg["discord"].get("bot_token", ""),
         "TARGET_USER_ID": str(cfg["discord"].get("target_user_id", "")),
         "BRAIN_BASE_URL": cfg["discord"].get("brain_base_url", "http://127.0.0.1:8000"),
@@ -233,6 +282,32 @@ def get_cooldown_minutes(fallback: int = 10) -> int:
         return max(0, int(cfg.get("probe", {}).get("cooldown_minutes", fallback)))
     except (TypeError, ValueError):
         return fallback
+
+
+def get_llm_timeout(fallback: float = 45.0) -> float:
+    try:
+        timeout = float(load_config()["llm"].get("timeout_sec", fallback))
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        timeout = fallback
+    if not math.isfinite(timeout):
+        timeout = fallback
+    return min(300.0, max(10.0, timeout))
+
+
+def get_llm_pricing() -> dict[str, Any]:
+    pricing = load_config()["llm"].get("pricing")
+    return _deep_merge(LLM_PRICING_DEFAULTS, pricing) if isinstance(pricing, dict) else dict(LLM_PRICING_DEFAULTS)
+
+
+def get_tts_config() -> dict[str, Any]:
+    tts = load_config().get("tts")
+    return _deep_merge(TTS_DEFAULTS, tts) if isinstance(tts, dict) else dict(TTS_DEFAULTS)
+
+
+def get_screen_watch_config() -> dict[str, Any]:
+    probe = load_config().get("probe")
+    watch = probe.get("screen_watch") if isinstance(probe, dict) else None
+    return _deep_merge(SCREEN_WATCH_DEFAULTS, watch) if isinstance(watch, dict) else dict(SCREEN_WATCH_DEFAULTS)
 
 
 def get_life_config() -> dict[str, Any]:

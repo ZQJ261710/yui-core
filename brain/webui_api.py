@@ -3,7 +3,7 @@ import atexit
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 import edge_tts
 import httpx
@@ -11,18 +11,22 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools
-from brain import chat_store, db, life_engine
+from brain import chat_store, db, life_engine, llm, memory_engine, pc_agent, pc_tools, token_tracker
 from brain.live2d import register_live2d
 from brain.process_manager import process_manager
+from brain.screen_watcher import get_foreground_window, screen_watcher
+from brain.tts import synthesize_gemini_audio
 from brain.webui_store import (
     PROJECT_ROOT,
+    _deep_merge,
     activate_persona,
     delete_persona,
     get_active_persona,
     get_agent_config,
     get_life_config,
+    get_llm_pricing,
     get_memory_config,
+    get_tts_config,
     load_config,
     save_config,
     upsert_persona,
@@ -42,7 +46,26 @@ class PersonaPayload(BaseModel):
 
 class TTSPreviewPayload(BaseModel):
     text: str
-    voice: str = "zh-CN-XiaoyiNeural"
+    voice: str = ""
+    provider: str = ""
+    gemini_voice: str = ""
+    gemini_model: str = ""
+    gemini_api_key: str = ""
+
+
+class LLMProbePayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    timeout_sec: float = 15.0
+
+
+class ProbeSleepPayload(BaseModel):
+    sleep: bool
+
+
+class ScreenWatchTriggerPayload(BaseModel):
+    process_name: str = ""
+    window_title: str = ""
 
 
 class GreetTestPayload(BaseModel):
@@ -117,7 +140,48 @@ async def api_status():
             "config": get_agent_config(),
             "pending_count": len(pc_agent.list_actions(limit=20, status="pending")),
         },
+        "tokens_today": token_tracker.get_stats(pricing=get_llm_pricing()),
+        "llm_health": llm.get_llm_runtime_health(),
+        "screen_watch": screen_watcher.get_status(),
     }
+
+
+@router.post("/llm/models")
+def api_llm_models(payload: LLMProbePayload | None = None):
+    return llm.fetch_available_models(**(payload or LLMProbePayload()).model_dump())
+
+
+@router.post("/llm/balance")
+def api_llm_balance(payload: LLMProbePayload | None = None):
+    return llm.fetch_api_balance(**(payload or LLMProbePayload()).model_dump())
+
+
+@router.get("/tokens/stats")
+def api_token_stats(scope: Literal["day", "month", "all"] = "day"):
+    return token_tracker.get_stats(scope, pricing=get_llm_pricing())
+
+
+@router.post("/probe/sleep")
+async def api_probe_sleep(payload: ProbeSleepPayload):
+    cfg = _deep_merge(load_config(), {"probe": {"screen_watch": {"sleep_mode": payload.sleep}}})
+    save_config(cfg, sync_env=False)
+    return {"ok": True, "sleep_mode": payload.sleep}
+
+
+@router.post("/screen_watch/trigger")
+async def api_screen_watch_trigger(payload: ScreenWatchTriggerPayload | None = None):
+    payload = payload or ScreenWatchTriggerPayload()
+    process_name, window_title = payload.process_name.strip(), payload.window_title.strip()
+    if not process_name or not window_title:
+        foreground_process, foreground_title = await asyncio.to_thread(get_foreground_window)
+        process_name = process_name or foreground_process
+        window_title = window_title or foreground_title
+    return await asyncio.to_thread(screen_watcher.observe_now, process_name, window_title, force=True)
+
+
+@router.get("/screen_watch/status")
+def api_screen_watch_status():
+    return screen_watcher.get_status()
 
 
 @router.get("/life")
@@ -386,26 +450,9 @@ async def api_get_config():
 
 @router.put("/config")
 async def api_update_config(payload: ConfigUpdatePayload):
-    cfg = load_config()
-    if payload.llm is not None:
-        cfg["llm"].update(payload.llm)
-    if payload.tts is not None:
-        cfg["tts"].update(payload.tts)
-    if payload.discord is not None:
-        cfg["discord"].update(payload.discord)
-    if payload.probe is not None:
-        cfg["probe"].update(payload.probe)
-    if payload.life is not None:
-        cfg.setdefault("life", {}).update(payload.life)
-    if payload.memory is not None:
-        cfg.setdefault("memory", {}).update(payload.memory)
-    if payload.agent is not None:
-        ag = cfg.setdefault("agent", {})
-        for k, v in payload.agent.items():
-            if k == "groups" and isinstance(v, dict):
-                ag.setdefault("groups", {}).update(v)
-            else:
-                ag[k] = v
+    cfg = _deep_merge(
+        load_config(), payload.model_dump(exclude_none=True, exclude={"restart_services"})
+    )
 
     save_config(cfg, sync_env=True)
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")
@@ -489,20 +536,44 @@ def _clean_text_for_tts(text: str) -> str:
     return text.lstrip(" ，。").strip()
 
 
+async def synthesize_tts_bytes(
+    text: str,
+    voice: str = "",
+    provider: str = "",
+    gemini_voice: str = "",
+    gemini_model: str = "",
+    gemini_api_key: str = "",
+) -> tuple[bytes, str]:
+    cfg = get_tts_config()
+    edge_voice = voice.strip() or cfg["voice"]
+    if (provider.strip() or cfg["provider"]).lower() == "gemini":
+        try:
+            return await synthesize_gemini_audio(
+                text, gemini_voice.strip() or cfg["gemini_voice"],
+                gemini_model.strip() or cfg["gemini_model"],
+                gemini_api_key.strip() or cfg["gemini_api_key"],
+            )
+        except Exception as exc:
+            process_manager.add_log("brain", f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
+
+    communicate = edge_tts.Communicate(text=text, voice=edge_voice)
+    chunks = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            chunks.extend(chunk["data"])
+    if not chunks:
+        raise RuntimeError("TTS 未返回音频数据")
+    return bytes(chunks), "audio/mpeg"
+
+
 @router.post("/tts/preview")
 async def api_tts_preview(payload: TTSPreviewPayload):
     text = _clean_text_for_tts(payload.text)
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        communicate = edge_tts.Communicate(text=text, voice=payload.voice.strip())
-        chunks = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                chunks.extend(chunk["data"])
-        if not chunks:
-            raise RuntimeError("TTS 未返回音频数据")
-        return Response(content=bytes(chunks), media_type="audio/mpeg")
+        audio, media_type = await synthesize_tts_bytes(**{**payload.model_dump(), "text": text})
+        return Response(content=audio, media_type=media_type)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
 
