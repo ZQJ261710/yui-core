@@ -9,8 +9,9 @@ import shutil
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from http.client import IncompleteRead
 from pathlib import Path, PureWindowsPath
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -50,20 +51,27 @@ RUNTIME = {
 }
 
 
-def install_runtime():
+def ensure_runtime_script(name: str) -> Path:
+    url, digest = RUNTIME[name]
     folder = DATA / "runtime"
     folder.mkdir(parents=True, exist_ok=True)
-    for name, (url, digest) in RUNTIME.items():
-        target = folder / name
-        if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
-            continue
-        with urlopen(url, timeout=30) as response:
-            content = response.read()
-        if hashlib.sha256(content).hexdigest() != digest:
-            raise ValueError(f"运行库校验失败，请核对上游版本：{name}")
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temp:
-            temp.write(content)
-        Path(temp.name).replace(target)
+    target = folder / name
+    if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == digest:
+        return target
+    request = Request(url, headers={"User-Agent": "Yui-Core/1.0"})
+    with urlopen(request, timeout=30) as response:
+        content = response.read()
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError(f"运行库校验失败，请核对上游版本：{name}")
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as temp:
+        temp.write(content)
+    Path(temp.name).replace(target)
+    return target
+
+
+def install_runtime():
+    for name in RUNTIME:
+        ensure_runtime_script(name)
 
 
 def model_files(manifest):
@@ -182,9 +190,14 @@ def register_live2d(app: FastAPI):
 
     @app.get("/live2d/runtime/{name}", include_in_schema=False)
     def runtime(name: str):
-        if name not in RUNTIME or not (DATA / "runtime" / name).is_file():
-            raise HTTPException(404, "本地运行库缺失")
-        return FileResponse(DATA / "runtime" / name, media_type="text/javascript")
+        if name not in RUNTIME:
+            raise HTTPException(404, "未知运行库")
+        try:
+            script = ensure_runtime_script(name)
+        except (OSError, ValueError, IncompleteRead) as exc:
+            logging.getLogger(__name__).warning("Live2D 运行库准备失败 %s: %s", name, exc)
+            raise HTTPException(503, f"无法准备运行库：{name}") from exc
+        return FileResponse(script, media_type="text/javascript")
 
     @app.get("/api/live2d/models")
     def list_models():
@@ -236,6 +249,6 @@ if __name__ == "__main__":
             else:
                 raise ValueError("请指定要导入的 ZIP 或 RAR 文件")
         import_model(archive, model_id=args.id)
-    except (OSError, BadZipFile, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    except (OSError, IncompleteRead, BadZipFile, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"准备失败：{error}\n")
     print("模型准备完成，请打开 http://127.0.0.1:8000/live2d-test")

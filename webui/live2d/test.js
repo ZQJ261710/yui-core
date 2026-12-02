@@ -43,7 +43,10 @@ function loadScript(name) {
     const script = document.createElement("script");
     script.src = "/live2d/runtime/" + name;
     script.onload = resolve;
-    script.onerror = () => reject(new Error("运行库缺失：" + name));
+    script.onerror = () => {
+      byId("runtime-help").hidden = false;
+      reject(new Error("无法加载运行库：" + name));
+    };
     document.head.append(script);
   });
 }
@@ -73,7 +76,10 @@ async function loadAvatar() {
   const catalog = await getModelInfo("/api/live2d/models");
   const picker = document.querySelector("#character");
   for (const info of catalog.models) picker.add(new Option(info.name, info.id));
-  if (!picker.length) throw new Error("尚未导入模型");
+  if (!picker.length) {
+    byId("import-help").hidden = false;
+    throw new Error("尚未导入模型");
+  }
   for (const name of ["live2dcubismcore.min.js", "pixi.min.js", "cubism4.min.js"]) {
     await loadScript(name);
   }
@@ -162,7 +168,6 @@ async function loadAvatar() {
 
 loadAvatar().catch(error => {
   modelStatus.textContent = "模型加载失败 · " + error.message;
-  document.querySelector("#import-help").hidden = false;
 });
 
 async function apiJson(url, options = {}) {

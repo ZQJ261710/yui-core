@@ -1,3 +1,5 @@
+import hashlib
+import io
 import json
 import tempfile
 import unittest
@@ -32,6 +34,26 @@ class ModelImportTests(unittest.TestCase):
             archive.writestr("demo/demo.moc3", b"fixture")
             archive.writestr("demo/textures/顔.png", b"fixture")
             archive.writestr("demo/private.txt", b"unrelated")
+
+    def test_runtime_first_load_and_offline_reload(self):
+        body = b"/* runtime fixture */"
+        url = "https://example.test/script.js"
+        scripts = {"script.js": (url, hashlib.sha256(body).hexdigest())}
+        with patch.object(live2d, "RUNTIME", scripts), patch.object(live2d, "urlopen") as download:
+            download.side_effect = [io.BytesIO(b"bad digest"), io.BytesIO(body)]
+            self.assertEqual(self.client.get("/live2d/runtime/unknown.js").status_code, 404)
+            download.assert_not_called()
+            path = "/live2d/runtime/script.js"
+            self.assertEqual(self.client.get(path).status_code, 503)
+            self.assertFalse((self.data / "runtime" / "script.js").exists())
+            for _ in range(2):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.content, body)
+            self.assertEqual(download.call_count, 2)
+            request = download.call_args.args[0]
+            self.assertEqual(request.full_url, url)
+            self.assertIn("Yui-Core", request.get_header("User-agent"))
 
     def test_only_referenced_files_are_published(self):
         self.assertEqual(self.client.get("/api/live2d/model").status_code, 404)

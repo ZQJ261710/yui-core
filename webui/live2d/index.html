@@ -32,6 +32,10 @@
     <div class="portrait" id="portrait">
       <div id="diagnostics">
         <p id="model-status" role="status">正在加载 Yui…</p>
+        <div id="runtime-help" hidden>
+          <p>请检查后端能否连接下载源，在项目根目录运行以下命令查看具体错误。准备完成后刷新页面。</p>
+          <code>.\.venv\Scripts\python.exe -m brain.live2d --runtime-only</code>
+        </div>
         <div id="import-help" hidden>
           <p>从模型作者页面下载 <code>Same_Sister.zip</code>，放入 <code>data/live2d/</code>。在项目根目录运行以下命令，然后刷新页面。</p>
           <code>.\.venv\Scripts\python.exe -m brain.live2d</code>

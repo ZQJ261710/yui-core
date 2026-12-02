@@ -51,6 +51,21 @@ class TTSPreviewPayload(BaseModel):
     voice: str | None = None
 
 
+class LLMProbePayload(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    timeout_sec: float = 15.0
+
+
+class ProbeSleepPayload(BaseModel):
+    sleep: bool
+
+
+class ScreenWatchTriggerPayload(BaseModel):
+    process_name: str = ""
+    window_title: str = ""
+
+
 class GreetTestPayload(BaseModel):
     channel_name: str = "大厅"
 
