@@ -377,7 +377,7 @@ def is_loopback_host(host: str | None) -> bool:
     return ip.is_loopback
 
 
-def _enqueue_event(queue: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+def _enqueue_event(queue: asyncio.Queue[dict[str, Any] | None], event: dict[str, Any] | None) -> None:
     if queue.full():
         queue.get_nowait()
     queue.put_nowait(event)
@@ -396,15 +396,30 @@ def publish_event(event_type: str, payload: dict[str, Any]) -> None:
                 _subscribers.discard((loop, queue))
 
 
+def close_all_event_subscribers() -> None:
+    """Signal all open SSE subscribers to exit cleanly on server shutdown."""
+    with _subscriber_lock:
+        subscribers = tuple(_subscribers)
+    for loop, queue in subscribers:
+        try:
+            loop.call_soon_threadsafe(_enqueue_event, queue, None)
+        except RuntimeError:
+            with _subscriber_lock:
+                _subscribers.discard((loop, queue))
+
+
 async def subscribe_events() -> AsyncIterator[dict[str, Any]]:
     """Subscribe to live events until the consumer closes the stream."""
-    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+    queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=100)
     subscriber = (asyncio.get_running_loop(), queue)
     with _subscriber_lock:
         _subscribers.add(subscriber)
     try:
         while True:
-            yield await queue.get()
+            item = await queue.get()
+            if item is None:
+                break
+            yield item
     finally:
         with _subscriber_lock:
             _subscribers.discard(subscriber)

@@ -47,6 +47,7 @@ def _query_python_processes() -> list[dict[str, Any]]:
     if os.name != "nt":
         return []
     ps_cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
         "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
     )

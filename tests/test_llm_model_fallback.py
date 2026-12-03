@@ -41,7 +41,15 @@ class LLMModelFallbackTests(unittest.TestCase):
         newer_pro = llm.get_fallback_candidates(
             "gemini-4-pro-exp", {"auto_fallback": True, "fallback_models": []}
         )
-        self.assertEqual(newer_pro[:3], ["gemini-4-pro-exp", "gemini-2.5-flash", "gemini-2.5-flash-lite"])
+        self.assertEqual(newer_pro[:3], ["gemini-4-pro-exp", "gemini-2.5-pro", "gemini-2.5-flash"])
+
+        prefixed_hydrogen = llm.get_fallback_candidates(
+            "models/gemini-4-hydrogen", {"auto_fallback": True, "fallback_models": []}
+        )
+        self.assertEqual(
+            prefixed_hydrogen[:4],
+            ["models/gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite"],
+        )
 
         custom = llm.get_fallback_candidates(
             "gemini-2.5-pro",
@@ -105,6 +113,26 @@ class LLMModelFallbackTests(unittest.TestCase):
         with self.assertRaises(FakeQuotaError):
             llm._tracked_completion(client, "gemini-2.5-pro", "chat", messages=[])
         create.assert_called_once()
+
+    def test_models_prefix_downgrades_on_503_error(self):
+        webui_store.save_config(
+            {"llm": {"model": "models/gemini-4-hydrogen", "auto_fallback": True}},
+            sync_env=False,
+        )
+        calls: list[str] = []
+
+        def fake_create(**kwargs):
+            model = kwargs["model"]
+            calls.append(model)
+            if model == "models/gemini-4-hydrogen":
+                raise RuntimeError("Error code: 503 - model overloaded")
+            return fake_completion("ok")
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)))
+        with patch.object(llm.process_manager, "add_log"), patch.object(llm.token_tracker, "record_usage"):
+            llm._tracked_completion(client, "models/gemini-4-hydrogen", "chat", messages=[])
+
+        self.assertEqual(calls, ["models/gemini-4-hydrogen", "gemini-2.5-pro"])
 
     def test_config_normalization_and_reset_fallback_route(self):
         cfg = webui_store.save_config(

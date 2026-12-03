@@ -293,30 +293,38 @@ def get_fallback_candidates(
 
     explicit = [str(m).strip() for m in (fallback_cfg.get("fallback_models") or []) if str(m).strip()]
     candidates = [primary]
-    seen = {primary}
+    bare = primary.lower().removeprefix("models/")
+    seen_bare = {bare}
     if explicit:
         for item in explicit:
-            if item not in seen:
-                seen.add(item)
+            item_bare = item.lower().removeprefix("models/")
+            if item_bare not in seen_bare:
+                seen_bare.add(item_bare)
                 candidates.append(item)
         return candidates
 
-    lower = primary.lower()
-    if lower.startswith("gemini-"):
+    if bare.startswith("gemini-"):
         ladder_lower = [m.lower() for m in DEFAULT_GEMINI_FALLBACK_LADDER]
-        if lower in ladder_lower:
-            idx = ladder_lower.index(lower)
+        if bare in ladder_lower:
+            idx = ladder_lower.index(bare)
             tail = DEFAULT_GEMINI_FALLBACK_LADDER[idx + 1 :]
-        elif "lite" in lower:
+        elif "lite" in bare:
             tail = ("gemini-2.5-flash-lite", "gemini-2.0-flash-lite")
-        elif "flash" in lower:
-            tail = ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
-        else:
-            # Custom or newer Gemini Pro/Experimental tier falls back cleanly to Flash -> Lite tiers.
+        elif "flash" in bare:
             tail = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+        else:
+            # Newer/experimental Gemini tiers (e.g. models/gemini-4-hydrogen) fall back cleanly across stable tiers.
+            tail = (
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.0-flash",
+                "gemini-2.0-flash-lite",
+            )
         for item in tail:
-            if item.lower() != lower and item not in seen:
-                seen.add(item)
+            item_bare = item.lower()
+            if item_bare not in seen_bare:
+                seen_bare.add(item_bare)
                 candidates.append(item)
     return candidates
 
@@ -335,6 +343,7 @@ def _is_fallback_trigger_error(exc: Exception) -> tuple[bool, bool, str, int]:
 
     is_quota = (
         status_code == 429
+        or "error code: 429" in msg
         or "resource_exhausted" in msg
         or "quota" in msg
         or "rate limit" in msg
@@ -345,7 +354,13 @@ def _is_fallback_trigger_error(exc: Exception) -> tuple[bool, bool, str, int]:
         min_cd = 900 if ("daily" in msg or "per_day" in msg or "day" in msg) else 0
         return True, True, "quota_429", min_cd
 
-    if status_code in (503, 529) or "overloaded" in msg or "service unavailable" in msg:
+    if (
+        status_code in (503, 529)
+        or "error code: 503" in msg
+        or "error code: 529" in msg
+        or "overloaded" in msg
+        or "service unavailable" in msg
+    ):
         return True, True, f"overloaded_{status_code or 503}", 0
 
     if status_code == 404 or "not found" in msg or "does not exist" in msg:

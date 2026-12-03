@@ -130,6 +130,8 @@ async def lifespan(_: FastAPI):
         with suppress(asyncio.CancelledError):
             await reminder_task
         with suppress(Exception):
+            device_hub.close_all_event_subscribers()
+        with suppress(Exception):
             process_manager.stop_all()
         with suppress(Exception):
             from brain.tunnel_manager import tunnel_manager

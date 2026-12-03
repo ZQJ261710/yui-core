@@ -86,3 +86,14 @@ class ProcessManagerCleanupTests(unittest.TestCase):
 
         self.assertEqual(killed, 2)
         self.assertEqual([call.args[0] for call in tree_kill.call_args_list], [600, 601])
+
+    def test_query_python_processes_sets_utf8_console_encoding(self):
+        fake_res = SimpleNamespace(returncode=0, stdout="[]")
+        with (
+            patch.object(process_manager.os, "name", "nt"),
+            patch.object(process_manager.subprocess, "run", return_value=fake_res) as run_mock,
+        ):
+            process_manager._query_python_processes()
+
+        ps_cmd = run_mock.call_args.args[0][-1]
+        self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", ps_cmd)
