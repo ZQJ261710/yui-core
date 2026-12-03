@@ -230,6 +230,7 @@
       background: transparent; color: var(--text-secondary); font-size: 11px; cursor: pointer;
     }
     .msg-play-btn:hover { border-color: var(--border-strong); color: var(--text); }
+    .msg-replay-chip { white-space: nowrap; }
     .chat-input-panel { border-top: 1px solid var(--border); background: var(--surface); }
     .chat-composer { display: flex; align-items: flex-end; gap: 8px; padding: 10px 12px; }
     .chat-composer textarea { flex: 1; resize: none; min-height: 42px; max-height: 140px; line-height: 1.5; }
@@ -625,8 +626,8 @@
         <h2>在线聊天</h2>
         <div class="btn-row">
           <label class="checkbox-row" style="margin:0;">
-            <input type="checkbox" id="chatAutoTTS" />
-            自动朗读回复
+            <input type="checkbox" id="chatAutoTTS" checked onchange="if (!this.checked) document.getElementById('chatAudioPlayer').pause()" />
+            自动播报智能语音
           </label>
           <button type="button" class="btn sm" onclick="loadChatHistory()">刷新记录</button>
           <button type="button" class="btn sm danger" onclick="clearChatHistory()">清空记忆</button>
@@ -819,6 +820,7 @@
             <select id="ttsProvider" onchange="updateTTSProviderFields()">
               <option value="edge">Edge TTS</option>
               <option value="gemini">Gemini TTS</option>
+              <option value="qwen">阿里云百炼 Qwen-TTS / CosyVoice</option>
             </select>
           </div>
           <div class="field">
@@ -868,6 +870,42 @@
             </div>
           </div>
         </div>
+        <div id="ttsQwenFields" hidden>
+          <div class="grid-2">
+            <div class="field">
+              <label for="ttsQwenModel">TTS 模型</label>
+              <input id="ttsQwenModel" list="ttsQwenModels" value="qwen-audio-3.1-tts-flash" />
+              <datalist id="ttsQwenModels">
+                <option value="qwen-audio-3.1-tts-flash"></option>
+                <option value="cosyvoice-v2"></option>
+                <option value="cosyvoice-v1"></option>
+                <option value="qwen3-tts-flash"></option>
+              </datalist>
+            </div>
+            <div class="field">
+              <label for="ttsQwenVoice">音色 ID</label>
+              <input id="ttsQwenVoice" list="ttsQwenVoices" value="anxiaolan_v3.1" placeholder="支持填写自定义克隆音色 ID" />
+              <datalist id="ttsQwenVoices">
+                <option value="anxiaolan_v3.1"></option>
+                <option value="longxiaochun_v2"></option>
+                <option value="longwan_v2"></option>
+                <option value="Cherry"></option>
+                <option value="Serena"></option>
+              </datalist>
+            </div>
+            <div class="field">
+              <label for="ttsQwenApiKey">百炼 API Key</label>
+              <div class="input-group">
+                <input id="ttsQwenApiKey" type="password" placeholder="留空则复用 LLM 的阿里云百炼 Key" />
+                <button type="button" class="btn" onclick="toggleSecret('ttsQwenApiKey')">显示</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="ttsQwenSpeechRate">语速倍率 · <output id="ttsQwenSpeechRateValue" for="ttsQwenSpeechRate">1.10×</output></label>
+              <input id="ttsQwenSpeechRate" type="range" min="0.5" max="2.0" step="0.05" value="1.1" oninput="updateQwenSpeechRate()" />
+            </div>
+          </div>
+        </div>
         <div class="field">
           <label>在线试听文本</label>
           <div class="input-group">
@@ -876,6 +914,38 @@
           </div>
         </div>
         <audio id="ttsAudioPlayer" controls style="width:100%; display:none;"></audio>
+      </div>
+      <div id="smartVoiceSettings" class="card">
+        <h3>双模式智能语音</h3>
+        <div class="grid-2">
+          <div>
+            <label class="checkbox-row"><input type="checkbox" name="enabled" checked /> 启用智能语音</label>
+            <label class="checkbox-row"><input type="checkbox" name="mirror_voice_input" checked /> 你用语音时，Yui 用语音回复</label>
+            <label class="checkbox-row"><input type="checkbox" name="explicit_trigger" checked /> 听到「发语音 / 念给我听」时用语音回复</label>
+          </div>
+          <div>
+            <label class="checkbox-row"><input type="checkbox" name="emotion_trigger" checked /> 撒娇、晚安等时刻提高语音回复概率</label>
+            <label class="checkbox-row"><input type="checkbox" name="dual_output" checked /> 发语音时同时保留文字气泡</label>
+          </div>
+        </div>
+        <div class="voice-ptt-row">
+          <div class="field">
+            <label for="smartVoiceProbability">随机语音概率（0–1）</label>
+            <input id="smartVoiceProbability" name="random_probability" type="number" min="0" max="1" step="any" value="0.16" />
+          </div>
+          <div class="field">
+            <label for="smartVoiceCooldown">冷却（秒）</label>
+            <input id="smartVoiceCooldown" name="cooldown_seconds" type="number" min="0" value="240" />
+          </div>
+          <div class="field">
+            <label for="smartVoiceMinChars">最少字数</label>
+            <input id="smartVoiceMinChars" name="min_chars" type="number" min="0" value="4" />
+          </div>
+          <div class="field">
+            <label for="smartVoiceMaxChars">最多字数</label>
+            <input id="smartVoiceMaxChars" name="max_chars" type="number" min="0" value="68" />
+          </div>
+        </div>
       </div>
       <div class="card">
         <h3>语音输入（STT）与全局按住说话（PTT）</h3>
@@ -2065,6 +2135,12 @@
         const toolTrace = m.meta?.tool_trace || [];
         const attachments = m.meta?.attachments || [];
         const pendingActions = (m.meta?.pending_actions || []).filter(p => state.pendingActionIds.has(p.id));
+        const voice = m.meta?.voice;
+        const hasVoice = !isUser && voice?.should_speak && voice.spoken_text;
+        const bubbleText = hasVoice && voice.dual_output === false ? "" : escapeHtml(m.content);
+        const replayChip = hasVoice
+          ? `<button type="button" class="msg-play-btn msg-replay-chip" aria-label="重播智能语音" title="重播智能语音" onclick="playChatMsg(${idx})">🔊</button>`
+          : "";
 
         const traceHtml = toolTrace.length
           ? `<div class="tool-trace-row">${toolTrace.map(t => `<span class="tool-badge">🛠️ ${escapeHtml(t.summary || t.tool)} (${escapeHtml(t.status || "")})</span>`).join("")}</div>`
@@ -2090,8 +2166,8 @@
               <span>· ${escapeHtml(srcLabel)}</span>
               ${timeStr ? `<span>· ${escapeHtml(timeStr)}</span>` : ""}
             </div>
-            <div class="msg-bubble">${escapeHtml(m.content)}${attHtml}${traceHtml}${pendingHtml}</div>
-            ${!isUser ? `<div class="msg-actions"><button class="msg-play-btn" onclick="playChatMsg(${idx})">🔊 朗读</button></div>` : ""}
+            <div class="msg-bubble">${bubbleText}${bubbleText && replayChip ? " " : ""}${replayChip}${attHtml}${traceHtml}${pendingHtml}</div>
+            ${!isUser && !hasVoice ? `<div class="msg-actions"><button class="msg-play-btn" onclick="playChatMsg(${idx})">🔊 朗读</button></div>` : ""}
           </div>
         `);
       });
@@ -2243,8 +2319,9 @@
           body: JSON.stringify({ message: text, source: "webui" }),
         });
         await loadChatHistory();
-        if (document.getElementById("chatAutoTTS").checked && data.reply) {
-          playAudioFromTTS(data.reply, "chatAudioPlayer", false).catch(() => {});
+        const voice = data.voice;
+        if (voice?.should_speak && voice.spoken_text && document.getElementById("chatAutoTTS").checked) {
+          playAudioFromTTS(voice.spoken_text, "chatAudioPlayer", false, { stream: true, autoplay: true }).catch(() => {});
         }
       } catch (e) {
         state.chatMessages.pop();
@@ -2262,10 +2339,13 @@
 
     async function playChatMsg(idx) {
       const msg = state.chatMessages[idx];
-      if (!msg || !msg.content) return;
+      const voice = msg?.meta?.voice;
+      const spokenText = voice?.should_speak ? voice.spoken_text : "";
+      const text = spokenText || msg?.content;
+      if (!text) return;
       toast("正在生成语音...");
       try {
-        await playAudioFromTTS(msg.content, "chatAudioPlayer", false);
+        await playAudioFromTTS(text, "chatAudioPlayer", false, { stream: Boolean(spokenText) });
       } catch (e) {
         toast(e.message);
       }
@@ -2303,7 +2383,8 @@
       document.getElementById("ttsVoice").value = ttsVoice;
       const sel = document.getElementById("ttsVoiceSelect");
       if ([...sel.options].some(o => o.value === ttsVoice)) sel.value = ttsVoice;
-      document.getElementById("ttsProvider").value = cfg.tts?.provider === "gemini" ? "gemini" : "edge";
+      const ttsProvider = cfg.tts?.provider;
+      document.getElementById("ttsProvider").value = ["gemini", "qwen"].includes(ttsProvider) ? ttsProvider : "edge";
       const geminiVoice = document.getElementById("ttsGeminiVoice");
       const savedGeminiVoice = cfg.tts?.gemini_voice || "Aoede";
       if (![...geminiVoice.options].some(option => option.value === savedGeminiVoice)) {
@@ -2313,9 +2394,23 @@
       const geminiModel = document.getElementById("ttsGeminiModel");
       geminiModel.value = cfg.tts?.gemini_model || geminiModel.defaultValue;
       document.getElementById("ttsGeminiApiKey").value = cfg.tts?.gemini_api_key || "";
+      document.getElementById("ttsQwenApiKey").value = cfg.tts?.qwen_api_key || "";
+      const qwenModel = document.getElementById("ttsQwenModel");
+      qwenModel.value = cfg.tts?.qwen_model || qwenModel.defaultValue;
+      const qwenVoice = document.getElementById("ttsQwenVoice");
+      qwenVoice.value = cfg.tts?.qwen_voice || qwenVoice.defaultValue;
+      const qwenRate = document.getElementById("ttsQwenSpeechRate");
+      qwenRate.value = cfg.tts?.qwen_speech_rate ?? qwenRate.defaultValue;
+      updateQwenSpeechRate();
       document.getElementById("ttsVolume").value = cfg.tts?.volume ?? 100;
       updateTTSVolume();
       updateTTSProviderFields();
+
+      for (const field of document.querySelectorAll("#smartVoiceSettings [name]")) {
+        const value = cfg.smart_voice?.[field.name];
+        if (field.type === "checkbox") field.checked = value ?? field.defaultChecked;
+        else field.value = value ?? field.defaultValue;
+      }
 
       const voice = cfg.voice || {};
       document.getElementById("pttHotkeyHint").textContent = `热键：${formatPttHotkey(voice.ptt_hotkey)}`;
@@ -2666,9 +2761,10 @@
     }
 
     function updateTTSProviderFields() {
-      const gemini = document.getElementById("ttsProvider").value === "gemini";
-      document.getElementById("ttsEdgeFields").hidden = gemini;
-      document.getElementById("ttsGeminiFields").hidden = !gemini;
+      const provider = document.getElementById("ttsProvider").value;
+      document.getElementById("ttsEdgeFields").hidden = provider !== "edge";
+      document.getElementById("ttsGeminiFields").hidden = provider !== "gemini";
+      document.getElementById("ttsQwenFields").hidden = provider !== "qwen";
     }
 
     const sttOpenAIPresets = {
@@ -2803,12 +2899,18 @@
 
     function readTTSSettings() {
       const model = document.getElementById("ttsGeminiModel");
+      const qwenModel = document.getElementById("ttsQwenModel");
+      const qwenVoice = document.getElementById("ttsQwenVoice");
       return {
         voice: document.getElementById("ttsVoice").value.trim(),
         provider: document.getElementById("ttsProvider").value,
         gemini_voice: document.getElementById("ttsGeminiVoice").value,
         gemini_model: model.value.trim() || model.defaultValue,
         gemini_api_key: document.getElementById("ttsGeminiApiKey").value.trim(),
+        qwen_api_key: document.getElementById("ttsQwenApiKey").value.trim(),
+        qwen_model: qwenModel.value.trim() || qwenModel.defaultValue,
+        qwen_voice: qwenVoice.value.trim() || qwenVoice.defaultValue,
+        qwen_speech_rate: document.getElementById("ttsQwenSpeechRate").valueAsNumber,
         volume: document.getElementById("ttsVolume").valueAsNumber,
       };
     }
@@ -2840,6 +2942,11 @@
       document.getElementById("ttsAudioPlayer").volume = volume / 100;
     }
 
+    function updateQwenSpeechRate() {
+      const rate = document.getElementById("ttsQwenSpeechRate").valueAsNumber;
+      document.getElementById("ttsQwenSpeechRateValue").value = `${rate.toFixed(2)}×`;
+    }
+
     async function saveModelAndTTS(restart) {
       const connection = readLLMConnection();
       if (!connection) return;
@@ -2847,6 +2954,13 @@
       for (const field of document.querySelectorAll("#llmPricing [name]")) {
         if (!field.reportValidity()) return;
         pricing[field.name] = field.type === "number" ? field.valueAsNumber : field.value;
+      }
+      const smartVoice = {};
+      for (const field of document.querySelectorAll("#smartVoiceSettings [name]")) {
+        if (!field.reportValidity()) return;
+        smartVoice[field.name] = field.type === "checkbox"
+          ? field.checked
+          : (field.value === "" ? Number(field.defaultValue) : field.valueAsNumber);
       }
       try {
         const saved = await api("/api/config", {
@@ -2858,6 +2972,7 @@
               pricing,
             },
             tts: readTTSSettings(),
+            smart_voice: smartVoice,
             voice: readVoiceSettings(),
             restart_services: restart,
           }),
@@ -2963,12 +3078,12 @@
     }
 
     async function playAudioFromTTS(text, playerId, showControls = true, settings = {}) {
-      const { volume = state.config?.tts?.volume ?? 100, ...overrides } = settings;
+      const { volume = state.config?.tts?.volume ?? 100, stream = false, autoplay = false, ...overrides } = settings;
       const payload = { text, ...overrides };
       if (overrides.provider === undefined && state.config?.tts?.provider === "gemini") {
         payload.gemini_api_key = state.config.tts.gemini_api_key || state.config.llm?.api_key || "";
       }
-      const resp = await fetch("/api/tts/preview", {
+      const resp = await fetch(stream ? "/api/tts/stream" : "/api/tts/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -2978,6 +3093,7 @@
         throw new Error(d.detail || "TTS 失败");
       }
       const blob = await resp.blob();
+      if (autoplay && !document.getElementById("chatAutoTTS").checked) return;
       if (state.audioUrl) URL.revokeObjectURL(state.audioUrl);
       state.audioUrl = URL.createObjectURL(blob);
       const player = document.getElementById(playerId);

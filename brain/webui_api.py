@@ -30,6 +30,7 @@ from brain import (
     memory_engine,
     pc_agent,
     pc_tools,
+    qwen_tts,
     reminder_engine,
     stt,
     token_tracker,
@@ -44,6 +45,7 @@ from brain.webui_store import (
     DEFAULT_TTS_VOICE,
     PROJECT_ROOT,
     _deep_merge,
+    _normalize_qwen_speech_rate,
     activate_persona,
     build_dsh_pet_env,
     delete_persona,
@@ -82,6 +84,10 @@ class TTSPreviewPayload(BaseModel):
     gemini_voice: str | None = None
     gemini_model: str | None = None
     gemini_api_key: str | None = None
+    qwen_api_key: str | None = None
+    qwen_model: str | None = None
+    qwen_voice: str | None = None
+    qwen_speech_rate: float | None = None
 
 
 class LLMProbePayload(BaseModel):
@@ -106,6 +112,7 @@ class GreetTestPayload(BaseModel):
 class ConfigUpdatePayload(BaseModel):
     llm: dict[str, Any] | None = None
     tts: dict[str, Any] | None = None
+    smart_voice: dict[str, Any] | None = None
     voice: dict[str, Any] | None = None
     discord: dict[str, Any] | None = None
     probe: dict[str, Any] | None = None
@@ -1120,8 +1127,15 @@ def clear_tts_cache() -> None:
 
 
 def _tts_cache_enabled(provider_name: str) -> bool:
+    if provider_name == "qwen":
+        return False
     engine = synthesize_gemini_audio if provider_name == "gemini" else edge_tts.Communicate
     return not hasattr(engine, "assert_called")
+
+
+def _tts_provider(cfg: dict[str, Any], provider: str | None) -> str:
+    selected = ((provider or "").strip() or cfg["provider"] or "").strip().lower()
+    return selected if selected in {"gemini", "qwen"} else "edge"
 
 
 def _tts_cache_key(
@@ -1132,9 +1146,8 @@ def _tts_cache_key(
     gemini_voice: str | None,
     gemini_model: str | None,
 ) -> tuple[str, str, str, str, str]:
-    selected_provider = ((provider or "").strip() or cfg["provider"] or "").strip().lower()
     return (
-        "gemini" if selected_provider == "gemini" else "edge",
+        _tts_provider(cfg, provider),
         (voice or "").strip() or (cfg.get("voice") or "").strip() or DEFAULT_TTS_VOICE,
         (gemini_voice or "").strip() or cfg.get("gemini_voice", ""),
         (gemini_model or "").strip() or cfg.get("gemini_model", ""),
@@ -1178,6 +1191,27 @@ async def _synthesize_edge_chunk(chunk_text: str, voice_name: str) -> bytes:
     return bytes(audio)
 
 
+async def _synthesize_qwen_audio(
+    text: str,
+    cfg: dict[str, Any],
+    qwen_api_key: str | None,
+    qwen_model: str | None,
+    qwen_voice: str | None,
+    qwen_speech_rate: float | None,
+) -> tuple[bytes, str]:
+    tts_cfg = cfg
+    if qwen_api_key and qwen_api_key.strip():
+        tts_cfg = {**cfg, "qwen_api_key": qwen_api_key.strip()}
+    rate = qwen_speech_rate if qwen_speech_rate is not None else cfg.get("qwen_speech_rate")
+    return await qwen_tts.synthesize_qwen_tts(
+        text,
+        api_key=qwen_tts.resolve_qwen_tts_api_key(tts_cfg, load_config()["llm"]),
+        model=(qwen_model or "").strip() or cfg.get("qwen_model") or qwen_tts.DEFAULT_QWEN_TTS_MODEL,
+        voice=(qwen_voice or "").strip() or cfg.get("qwen_voice") or qwen_tts.DEFAULT_QWEN_TTS_VOICE,
+        speech_rate=_normalize_qwen_speech_rate(rate),
+    )
+
+
 async def synthesize_tts_bytes(
     text: str,
     voice: str | None = None,
@@ -1185,6 +1219,10 @@ async def synthesize_tts_bytes(
     gemini_voice: str | None = None,
     gemini_model: str | None = None,
     gemini_api_key: str | None = None,
+    qwen_api_key: str | None = None,
+    qwen_model: str | None = None,
+    qwen_voice: str | None = None,
+    qwen_speech_rate: float | None = None,
 ) -> tuple[bytes, str]:
     cfg = get_tts_config()
     key = _tts_cache_key(text, cfg, voice, provider, gemini_voice, gemini_model)
@@ -1205,6 +1243,13 @@ async def synthesize_tts_bytes(
             return audio, media_type
         except Exception as exc:
             process_manager.add_log("brain", f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
+    elif resolved_provider == "qwen":
+        try:
+            return await _synthesize_qwen_audio(
+                text, cfg, qwen_api_key, qwen_model, qwen_voice, qwen_speech_rate,
+            )
+        except Exception as exc:
+            process_manager.add_log("brain", f"[TTS WARN] Qwen -> Edge ({type(exc).__name__})")
 
     sentences = split_tts_sentences(text) if len(text) > 36 else []
     if len(sentences) >= 2:
@@ -1230,14 +1275,20 @@ async def api_tts_preview(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
     try:
-        audio, media_type = await synthesize_tts_bytes(
-            text=text,
-            voice=payload.voice,
-            provider=payload.provider,
-            gemini_voice=payload.gemini_voice,
-            gemini_model=payload.gemini_model,
-            gemini_api_key=payload.gemini_api_key,
-        )
+        cfg = get_tts_config()
+        if _tts_provider(cfg, payload.provider) == "qwen":
+            audio, media_type = await _synthesize_qwen_audio(
+                text, cfg, payload.qwen_api_key, payload.qwen_model, payload.qwen_voice, payload.qwen_speech_rate,
+            )
+        else:
+            audio, media_type = await synthesize_tts_bytes(
+                text=text,
+                voice=payload.voice,
+                provider=payload.provider,
+                gemini_voice=payload.gemini_voice,
+                gemini_model=payload.gemini_model,
+                gemini_api_key=payload.gemini_api_key,
+            )
         return Response(content=audio, media_type=media_type)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
@@ -1249,11 +1300,18 @@ async def api_tts_stream(payload: TTSPreviewPayload):
     if not text:
         raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
 
-    key = _tts_cache_key(
-        text, get_tts_config(), payload.voice, payload.provider, payload.gemini_voice, payload.gemini_model
-    )
+    cfg = get_tts_config()
+    key = _tts_cache_key(text, cfg, payload.voice, payload.provider, payload.gemini_voice, payload.gemini_model)
     if key[0] == "gemini":
         return await api_tts_preview(payload)
+    if key[0] == "qwen":
+        try:
+            audio, media_type = await _synthesize_qwen_audio(
+                text, cfg, payload.qwen_api_key, payload.qwen_model, payload.qwen_voice, payload.qwen_speech_rate,
+            )
+            return Response(content=audio, media_type=media_type)
+        except Exception as exc:
+            process_manager.add_log("brain", f"[TTS WARN] Qwen -> Edge ({type(exc).__name__})")
 
     cached = _get_cached_tts(key)
     if cached is not None:
@@ -1261,7 +1319,7 @@ async def api_tts_stream(payload: TTSPreviewPayload):
         return Response(content=audio, media_type=media_type)
 
     async def stream_audio() -> AsyncIterator[bytes]:
-        audio = bytearray() if _tts_cache_enabled("edge") else None
+        audio = bytearray() if _tts_cache_enabled(key[0]) else None
         async for data in _stream_edge_audio(text, key[1]):
             if audio is not None:
                 if len(audio) + len(data) <= _TTS_CACHE_MAX_AUDIO_BYTES:
@@ -1322,9 +1380,13 @@ async def api_voice_chat(
 
     from brain.main import ChatPayload, chat_endpoint
 
-    chat_result = await asyncio.to_thread(
-        chat_endpoint, ChatPayload(message=text, source=source or "voice_web")
+    selected_source = source or "voice_web"
+    chat_payload = (
+        ChatPayload(message=text, source=selected_source)
+        if selected_source in {"ptt", "voice", "mobile_voice", "live2d_voice"}
+        else ChatPayload(message=text, source=selected_source, input_is_voice=True)
     )
+    chat_result = await asyncio.to_thread(chat_endpoint, chat_payload)
     out = {
         "ok": True,
         "empty": False,

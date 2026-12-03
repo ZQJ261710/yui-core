@@ -27,6 +27,7 @@ from brain import (
     pc_tools,
     reminder_engine,
     time_utils,
+    voice_policy,
     weather_engine,
 )
 from brain.proactive_engine import proactive_engine
@@ -47,6 +48,7 @@ from brain.webui_store import (
     get_memory_config,
     get_proactive_config,
     get_screen_watch_config,
+    get_smart_voice_config,
     get_sync_config,
     get_weather_config,
 )
@@ -203,6 +205,7 @@ class UserImageAttachment(BaseModel):
 class ChatPayload(BaseModel):
     message: str = ""
     source: str = "webui"
+    input_is_voice: bool = False
     channel_name: str = ""
     images: list[UserImageAttachment] = []
     device_id: Optional[str] = None
@@ -442,6 +445,18 @@ def chat_endpoint(payload: ChatPayload):
     active_persona = get_active_persona()
     emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
 
+    def decide_voice(reply: str, action: str = "") -> dict[str, Any]:
+        return voice_policy.decide_voice_reply(
+            user_text=payload.message,
+            reply_text=reply,
+            source=payload.source,
+            input_is_voice=payload.input_is_voice,
+            emotion_label=str(emotion_state.get("emotion_label", "")),
+            action=action,
+            config=get_smart_voice_config(),
+            session_key=payload.device_id or payload.channel_name or payload.source,
+        )
+
     # Check if user is replying to approve or reject a pending high-risk PC action
     confirm_intent = pc_agent.parse_confirmation_intent(user_text) if allow_pc_tools else None
     if confirm_intent:
@@ -481,6 +496,7 @@ def chat_endpoint(payload: ChatPayload):
                 else:
                     reply = f"「{action['summary']}」执行时出了点问题：{exec_res.get('error', '未知错误')}"
 
+            voice_meta = decide_voice(reply)
             bot_meta = {**device_meta, "tool_trace": tool_trace}
             if attachments:
                 bot_meta["attachments"] = attachments
@@ -489,12 +505,13 @@ def chat_endpoint(payload: ChatPayload):
             )
             publish_saved_chat(user_msg)
             bot_msg = chat_store.add_message("assistant", reply, source=payload.source, meta=bot_meta)
-            publish_saved_chat(bot_msg)
+            publish_saved_chat({**bot_msg, "voice": voice_meta})
             process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
             process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
             return {
                 "ok": True,
                 "reply": reply,
+                "voice": voice_meta,
                 "action": "",
                 "attachments": attachments,
                 "pending_actions": [],
@@ -596,6 +613,7 @@ def chat_endpoint(payload: ChatPayload):
     pending_actions = gen_res.get("pending_actions") or []
     tool_trace = gen_res.get("tool_trace") or []
 
+    voice_meta = decide_voice(reply, action)
     bot_meta = dict(device_meta)
     if action:
         bot_meta["action"] = action
@@ -613,7 +631,7 @@ def chat_endpoint(payload: ChatPayload):
     bot_msg = chat_store.add_message(
         "assistant", reply, source=payload.source, meta=bot_meta or None
     )
-    publish_saved_chat(bot_msg)
+    publish_saved_chat({**bot_msg, "voice": voice_meta})
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
     memory_engine.maybe_schedule_extraction(user_text=user_text)
@@ -621,6 +639,7 @@ def chat_endpoint(payload: ChatPayload):
     return {
         "ok": True,
         "reply": reply,
+        "voice": voice_meta,
         "attachments": attachments,
         "pending_actions": pending_actions,
         "tool_trace": tool_trace,

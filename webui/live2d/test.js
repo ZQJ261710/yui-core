@@ -961,7 +961,7 @@ function startBrowserRecognition(session) {
       finishVoiceSession(session);
       voiceTranscript.textContent = "你说：" + finalText;
       audioStatus.textContent = "⏳ 等待 Yui 回复…";
-      void sendChatMessage(finalText, { source: "live2d_voice", transcript: finalText });
+      void sendChatMessage(finalText, { source: "live2d_voice", transcript: finalText, inputIsVoice: true });
     };
     playMicCue("start");
     recognition.start();
@@ -1108,19 +1108,22 @@ window.addEventListener("pagehide", () => {
   if (voiceSession) finishVoiceSession(voiceSession);
 });
 
-async function sendChatMessage(text, { source = "live2d", transcript, onSent } = {}) {
+async function sendChatMessage(text, { source = "live2d", transcript, inputIsVoice = false, onSent } = {}) {
   speak.disabled = modeToggle.disabled = true;
   updateMic();
   action.textContent = "思考中…";
   await withHistory(async () => {
-    const data = await apiJson("/chat", postJson({ message: text, source }));
+    const data = await apiJson("/chat", postJson({ message: text, source, input_is_voice: inputIsVoice }));
     onSent?.();
     appendLocalMessage(data.user_message);
     appendLocalMessage(data.assistant_message);
     renderReply({ text: data.reply, source, transcript, toolTrace: data.tool_trace, attachments: data.attachments });
     void triggerSubtleExpression(currentModel, data.reply, data.action || "");
-    if (autoTTS) void speakText(data.reply, { userInitiated: true });
-    else if (transcript) audioStatus.textContent = "已识别语音，Yui 已回复。";
+    if (autoTTS && (data.voice?.should_speak ?? inputIsVoice)) {
+      void speakText(data.voice?.spoken_text || data.reply, { userInitiated: true });
+    } else if (transcript) {
+      audioStatus.textContent = "已识别语音，Yui 已回复。";
+    }
     await refreshPending();
   });
   speak.disabled = modeToggle.disabled = false;

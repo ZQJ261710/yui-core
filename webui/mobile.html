@@ -118,6 +118,10 @@
     .bubble p { white-space: pre-wrap; }
     .bubble img { display: block; max-width: 100%; max-height: 240px; border-radius: 4px; object-fit: contain; }
     .bubble p + img, .bubble img + img { margin-top: 8px; }
+    .voice-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    .bubble p:not([hidden]) + .voice-controls, .voice-controls + p:not([hidden]) { margin-top: 7px; }
+    .voice-controls .button { min-height: 36px; font-size: 12px; }
+    .voice-replay { color: var(--accent); background: #112021; border-color: rgba(110,231,183,.2); }
     .composer { padding: 9px var(--gutter) 11px; border-top: 1px solid var(--border); background: var(--surface); }
     .composer-row { display: flex; align-items: end; gap: 6px; }
     .composer textarea { flex: 1; min-height: 44px; max-height: min(124px, 23dvh); resize: none; line-height: 1.4; }
@@ -253,7 +257,7 @@
       </form>
       <button class="button primary field-action" id="report-now" type="button">立即上报</button>
       <p class="notice" id="probe-notice" role="status"></p>
-      <label class="switch-row">自动播放语音对话回复 <input class="switch" id="auto-tts" type="checkbox" role="switch"></label>
+      <label class="switch-row">自动播放语音回复 <input class="switch" id="auto-tts" type="checkbox" role="switch"></label>
     </div>
   </dialog>
 
@@ -347,7 +351,6 @@
 
     $('code-tab').addEventListener('click', () => selectAuthMode('code'));
     $('master-tab').addEventListener('click', () => selectAuthMode('master'));
-    $('.unused');
     $('code-tab').parentElement.addEventListener('keydown', event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
@@ -381,7 +384,8 @@
       $('gate').hidden = true;
       $('app').hidden = false;
       $('logout').disabled = false;
-      messages = [];
+      messages.clear();
+      handledVoice.clear();
       sendContext = null;
       $('message-input').value = '';
       resizeInput();
@@ -468,7 +472,7 @@
       sessionStorage.setItem('yui_mobile_logged_out', '1');
       canKeepSession = false;
       forgetPairLink();
-      messages = [];
+      messages.clear();
       renderMessages(true);
       clearAttachment();
       $('message-input').value = '';
@@ -493,6 +497,564 @@
         else showGate(networkMessage(error), true);
       }
     }
+
+    const messages = new Map();
+    const handledVoice = new Set();
+    const thread = $('thread');
+    let sendContext = null;
+    let attachment = null;
+    let recording = null;
+    let events = null;
+    let heartbeatTimer = null;
+
+    function renderMessages(scrollToBottom) {
+      const empty = $('empty-thread');
+      const existing = new Map(Array.from(thread.children, node => [node.dataset.messageId, node]));
+      let previous = empty;
+      for (const [id, message] of [...messages].sort(([a], [b]) => Number(a) - Number(b))) {
+        let row = existing.get(id);
+        if (row?.message !== message) {
+          const replacement = renderMessage(message);
+          replacement.dataset.messageId = id;
+          replacement.message = message;
+          row?.replaceWith(replacement);
+          row = replacement;
+        }
+        if (previous.nextElementSibling !== row) previous.after(row);
+        previous = row;
+        existing.delete(id);
+      }
+      existing.delete(undefined);
+      for (const row of existing.values()) row.remove();
+      empty.hidden = messages.size > 0;
+      if (scrollToBottom) thread.scrollTop = thread.scrollHeight;
+    }
+
+    function renderMessage(message) {
+      const row = document.createElement('article');
+      const isUser = message.role === 'user';
+      row.className = isUser ? 'message user' : 'message';
+      const header = document.createElement('div');
+      header.className = 'message-meta';
+      const name = isUser ? (message.meta?.device_name || '你') : $('persona-name').textContent;
+      header.textContent = [name, message.created_at?.slice(5, 16)].filter(Boolean).join(' · ');
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      const text = document.createElement('p');
+      text.textContent = message.content;
+      const voice = message.voice || message.meta?.voice;
+      if (!isUser && voice?.should_speak && voice.spoken_text) {
+        const controls = document.createElement('div');
+        controls.className = 'voice-controls';
+        const replay = document.createElement('button');
+        replay.type = 'button';
+        replay.className = 'button voice-replay';
+        replay.textContent = '🔊 重听语音';
+        replay.addEventListener('click', () => void playAudio(voice.spoken_text));
+        controls.append(replay);
+        if (voice.dual_output === false) {
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'button quiet';
+          text.id = `voice-text-${message.id}`;
+          toggle.setAttribute('aria-controls', text.id);
+          const setExpanded = expanded => {
+            text.hidden = !expanded;
+            toggle.setAttribute('aria-expanded', String(expanded));
+            toggle.textContent = expanded ? '收起文字' : '展开文字';
+          };
+          setExpanded(false);
+          toggle.addEventListener('click', () => setExpanded(text.hidden));
+          controls.append(toggle);
+          bubble.append(controls, text);
+        } else {
+          bubble.append(text, controls);
+        }
+      } else {
+        bubble.append(text);
+      }
+      for (const attachment of message.meta?.attachments || []) {
+        if (attachment.type !== 'image' || !attachment.url) continue;
+        const image = document.createElement('img');
+        image.src = attachment.url;
+        image.alt = attachment.filename || '聊天图片';
+        image.loading = 'lazy';
+        bubble.append(image);
+      }
+      row.append(header, bubble);
+      return row;
+    }
+
+    function storeMessage(message, replace = false) {
+      if (!message?.id) return;
+      const id = String(message.id);
+      if (replace || !messages.has(id)) messages.set(id, message);
+    }
+
+    async function fetchHistory() {
+      const current = session;
+      try {
+        const data = await request('/chat/history?limit=100');
+        if (current !== session) return;
+        for (const message of data.messages) storeMessage(message);
+        $('empty-thread').textContent = '还没有聊天消息';
+        renderMessages(true);
+      } catch (error) {
+        if (current !== session) return;
+        if (error.status === 401) expireSession();
+        else $('empty-thread').textContent = networkMessage(error);
+      }
+    }
+
+    function handleChatEvent(event) {
+      const payload = JSON.parse(event.data).payload;
+      if (!payload?.message) {
+        if (payload?.imported) void fetchHistory();
+        return;
+      }
+      const message = payload.voice ? { ...payload.message, voice: payload.voice } : payload.message;
+      storeMessage(message);
+      renderMessages(thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64);
+      const voice = message.voice || message.meta?.voice;
+      if (message.role !== 'assistant' || !message.id || !voice?.should_speak || !voice.spoken_text) return;
+      const id = String(message.id);
+      if (handledVoice.has(id)) return;
+      // The server can publish the reply before returning its ID to this tab.
+      if (sendContext) sendContext.eventVoices.set(id, voice.spoken_text);
+      else autoPlayReply(id, voice.spoken_text);
+    }
+
+    function connectEvents() {
+      const stream = new EventSource('/api/sync/events');
+      events = stream;
+      stream.onopen = () => {
+        $('connection').dataset.state = 'online';
+        $('connection-text').textContent = '已连接';
+        void fetchHistory();
+      };
+      stream.onerror = () => {
+        $('connection').dataset.state = 'waiting';
+        $('connection-text').textContent = '正在重连';
+      };
+      stream.addEventListener('chat_message', handleChatEvent);
+      stream.addEventListener('emotion_update', fetchStatus);
+    }
+
+    function stopSync() {
+      events?.close();
+      events = null;
+      clearInterval(heartbeatTimer);
+    }
+
+    const audio = $('reply-audio');
+    const speaker = $('auto-tts');
+    speaker.checked = localStorage.getItem('yui_mobile_auto_tts') !== 'false';
+    let audioRequest = null;
+    let audioUrl = '';
+    let audioText = '';
+
+    function stopAudio() {
+      audioRequest?.abort();
+      audioRequest = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      audioUrl = '';
+      audioText = '';
+      audio.hidden = true;
+    }
+
+    speaker.addEventListener('change', () => {
+      localStorage.setItem('yui_mobile_auto_tts', String(speaker.checked));
+      if (!speaker.checked) stopAudio();
+    });
+
+    const silentAudio = 'data:audio/wav;base64,UklGRiUAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQEAAACA';
+
+    function unlockAudio() {
+      if (!speaker.checked || audioUrl || audioRequest) return;
+      // Start the same player from the send or microphone gesture on mobile browsers.
+      if (audio.getAttribute('src') !== silentAudio) audio.src = silentAudio;
+      void audio.play().catch(() => {});
+    }
+
+    async function playAudio(text) {
+      audioRequest?.abort();
+      if (audioUrl && audioText === text) {
+        audio.currentTime = 0;
+        audio.hidden = false;
+        await audio.play().catch(() => {});
+        return;
+      }
+      audio.pause();
+      const controller = new AbortController();
+      audioRequest = controller;
+      try {
+        const response = await request('/api/tts/stream', {
+          method: 'POST', json: { text }, raw: true, signal: controller.signal
+        });
+        const blob = await response.blob();
+        if (controller.signal.aborted) return;
+        if (audioUrl) URL.revokeObjectURL(audioUrl);
+        audioUrl = URL.createObjectURL(blob);
+        audioText = text;
+        audio.src = audioUrl;
+        audio.hidden = false;
+        await audio.play().catch(() => {});
+      } catch (error) {
+        if (!controller.signal.aborted) notice('chat-notice', `无法播放语音。${networkMessage(error)}`, true);
+      } finally {
+        if (audioRequest === controller) audioRequest = null;
+      }
+    }
+
+    function autoPlayReply(id, text) {
+      if (id && handledVoice.has(id)) return;
+      if (id) handledVoice.add(id);
+      if (speaker.checked && text) void playAudio(text);
+    }
+
+    const input = $('message-input');
+    function resizeInput() {
+      input.style.height = 'auto';
+      input.style.height = `${input.scrollHeight + 2}px`;
+    }
+
+    function updateComposer() {
+      $('send').disabled = Boolean(sendContext || recording || (!input.value.trim() && !attachment));
+      $('voice').disabled = Boolean(sendContext);
+      $('voice').setAttribute('aria-pressed', String(Boolean(recording)));
+      $('attach-image').disabled = Boolean(sendContext);
+    }
+
+    function clearAttachment() {
+      attachment = null;
+      $('image-file').value = '';
+      $('image-preview').removeAttribute('src');
+      $('attachment').hidden = true;
+      updateComposer();
+    }
+
+    input.addEventListener('input', () => {
+      resizeInput();
+      updateComposer();
+    });
+    $('attach-image').addEventListener('click', () => $('image-file').click());
+    $('remove-image').addEventListener('click', clearAttachment);
+    $('image-file').addEventListener('change', event => {
+      const file = event.target.files[0];
+      if (!file) return;
+      const current = session;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (current !== session || $('image-file').files[0] !== file) return;
+        attachment = { data_b64: reader.result.split(',')[1], mime_type: file.type || 'image/png', filename: file.name };
+        $('image-preview').src = reader.result;
+        $('image-name').textContent = file.name;
+        $('attachment').hidden = false;
+        updateComposer();
+      };
+      reader.readAsDataURL(file);
+    });
+
+    async function sendChat({ message = '', inputIsVoice = false, file, image }) {
+      if (!active || sendContext) return;
+      const current = session;
+      const context = { eventVoices: new Map() };
+      sendContext = context;
+      updateComposer();
+      notice('chat-notice', file ? '正在识别语音…' : 'Yui 正在回复…');
+      const source = inputIsVoice ? 'mobile_voice' : 'mobile_web';
+      let localReply = null;
+      try {
+        let data;
+        if (file) {
+          const form = new FormData();
+          form.append('file', file.blob, file.name);
+          form.append('source', source);
+          form.append('language', 'zh');
+          data = await request('/api/voice/chat', { method: 'POST', body: form });
+        } else {
+          data = await request('/chat', { method: 'POST', json: {
+            message, source, input_is_voice: inputIsVoice, images: image ? [image] : [],
+            device_id: client.id || null, device_name: client.name || null
+          } });
+        }
+        if (current !== session) return;
+        if (data.empty) {
+          notice('chat-notice', '没有听清，请再说一次。');
+          return;
+        }
+        storeMessage(data.user_message);
+        const assistant = data.assistant_message;
+        const voice = data.voice || assistant?.meta?.voice;
+        const spokenText = inputIsVoice
+          ? (voice?.spoken_text || data.reply || assistant?.content)
+          : (voice?.should_speak ? voice.spoken_text : '');
+        if (assistant) {
+          storeMessage(spokenText
+            ? { ...assistant, voice: { ...voice, should_speak: true, spoken_text: spokenText } }
+            : assistant, true);
+        }
+        if (spokenText) localReply = { id: assistant?.id ? String(assistant.id) : '', text: spokenText };
+        if (!inputIsVoice) {
+          if (input.value.trim() === message) input.value = '';
+          if (image && image === attachment) clearAttachment();
+          resizeInput();
+        }
+        notice('chat-notice');
+        renderMessages(true);
+      } catch (error) {
+        if (current !== session) return;
+        if (error.status === 401) expireSession();
+        else notice('chat-notice', networkMessage(error), true);
+      } finally {
+        if (current === session) {
+          sendContext = null;
+          for (const [id, text] of context.eventVoices) {
+            if (id !== localReply?.id) autoPlayReply(id, text);
+          }
+          if (localReply) autoPlayReply(localReply.id, localReply.text);
+          updateComposer();
+        }
+      }
+    }
+
+    $('composer').addEventListener('submit', event => {
+      event.preventDefault();
+      const message = input.value.trim();
+      if (recording || sendContext || (!message && !attachment)) return;
+      unlockAudio();
+      void sendChat({ message, image: attachment });
+    });
+
+    function releaseMicrophone(state) {
+      state.stream?.getTracks().forEach(track => track.stop());
+      if (recording !== state) return false;
+      recording = null;
+      updateComposer();
+      return true;
+    }
+
+    function cancelVoice() {
+      if (!recording) return;
+      const state = recording;
+      releaseMicrophone(state);
+      state.recognition?.abort();
+      if (state.recorder?.state === 'recording') state.recorder.stop();
+    }
+
+    function finishVoice() {
+      if (!recording || recording.finishing) return;
+      recording.finishing = true;
+      recording.recognition?.stop();
+      if (recording.recorder?.state === 'recording') recording.recorder.stop();
+    }
+
+    async function recordAudio(state) {
+      try {
+        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+          throw new Error('Microphone recording unavailable');
+        }
+        state.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (recording !== state || state.finishing) {
+          if (releaseMicrophone(state)) notice('chat-notice');
+          return;
+        }
+        const recorder = new MediaRecorder(state.stream);
+        state.recorder = recorder;
+        const chunks = [];
+        recorder.ondataavailable = event => {
+          if (event.data.size) chunks.push(event.data);
+        };
+        recorder.onerror = () => {
+          if (releaseMicrophone(state)) notice('chat-notice', '录音失败，请重试。', true);
+        };
+        recorder.onstop = () => {
+          if (!releaseMicrophone(state)) return;
+          if (!chunks.length) {
+            notice('chat-notice', '没有录到声音，请再试一次。');
+            return;
+          }
+          const type = recorder.mimeType || chunks[0].type;
+          const extension = type.includes('mp4') ? 'm4a' : (type.match(/webm|ogg|wav|mpeg/)?.[0] || 'webm');
+          const file = { blob: new Blob(chunks, { type }), name: `recording.${extension}` };
+          void sendChat({ inputIsVoice: true, file });
+        };
+        recorder.start();
+        notice('chat-notice', '正在录音，完成后轻点麦克风。');
+      } catch {
+        if (releaseMicrophone(state)) notice('chat-notice', '无法使用麦克风，请检查录音权限和连接。', true);
+      }
+    }
+
+    function startVoice() {
+      if (!active || recording || sendContext) return;
+      unlockAudio();
+      const state = {};
+      recording = state;
+      updateComposer();
+      notice('chat-notice', '正在打开麦克风…');
+      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRecognition) {
+        void recordAudio(state);
+        return;
+      }
+      const recognition = new SpeechRecognition();
+      state.recognition = recognition;
+      let transcript = '';
+      recognition.lang = 'zh-CN';
+      recognition.onstart = () => {
+        if (recording === state && !state.finishing) notice('chat-notice', '正在听…');
+      };
+      recognition.onresult = event => {
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) transcript += event.results[i][0].transcript;
+        }
+      };
+      recognition.onerror = event => {
+        if (recording === state) state.error = event.error;
+      };
+      recognition.onend = () => {
+        if (recording !== state) return;
+        if (!state.finishing && !transcript.trim() && ['network', 'service-not-allowed'].includes(state.error)) {
+          state.recognition = null;
+          void recordAudio(state);
+          return;
+        }
+        releaseMicrophone(state);
+        if (transcript.trim()) void sendChat({ message: transcript.trim(), inputIsVoice: true });
+        else if (state.error === 'not-allowed') notice('chat-notice', '请允许使用麦克风后重试。', true);
+        else notice('chat-notice', '没有听清，请再说一次。');
+      };
+      try {
+        recognition.start();
+      } catch {
+        state.recognition = null;
+        void recordAudio(state);
+      }
+    }
+
+    const voiceButton = $('voice');
+    let press = null;
+    voiceButton.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0) return;
+      voiceButton.setPointerCapture(event.pointerId);
+      if (recording) finishVoice();
+      else {
+        startVoice();
+        press = { state: recording, time: performance.now() };
+      }
+    });
+    voiceButton.addEventListener('pointerup', () => {
+      unlockAudio();
+      if (press?.state === recording && performance.now() - press.time >= 350) finishVoice();
+      press = null;
+    });
+    voiceButton.addEventListener('pointercancel', () => {
+      if (press?.state === recording) cancelVoice();
+      press = null;
+    });
+    voiceButton.addEventListener('click', event => {
+      if (event.detail !== 0) return;
+      if (recording) finishVoice();
+      else startVoice();
+    });
+
+    async function fetchStatus() {
+      const current = session;
+      try {
+        const data = await request('/api/status');
+        if (current !== session) return;
+        const name = data.active_persona?.name || 'Yui';
+        $('persona-name').textContent = name;
+        $('persona-avatar').textContent = name.charAt(0);
+        $('emotion').textContent = data.emotion?.emotion_label || '心情待同步';
+        const weather = data.weather;
+        $('weather').textContent = [weather?.condition, weather?.temperature_c != null ? `${weather.temperature_c}°C` : '']
+          .filter(Boolean).join(' · ') || '天气待同步';
+      } catch (error) {
+        if (current === session && error.status === 401) expireSession();
+      }
+    }
+
+    const probe = $('probe-enabled');
+    probe.checked = localStorage.getItem('yui_mobile_probe_enabled') !== 'false';
+    const network = navigator.connection;
+    let battery = null;
+    let locationHint = '';
+
+    function updateProbe() {
+      const state = navigator.onLine ? (document.hidden ? 'idle' : 'active') : 'offline';
+      $('battery').textContent = battery ? `${Math.round(battery.level * 100)}%` : '未知';
+      $('network').textContent = navigator.onLine ? (network?.type || network?.effectiveType || '在线') : '离线';
+      $('visibility').textContent = document.hidden ? '后台' : '前台';
+      $('platform').textContent = platform || model;
+      $('probe-indicator').dataset.state = probe.checked ? state : 'offline';
+      $('probe-indicator-text').textContent = probe.checked ? '探针已启用' : '探针已停用';
+    }
+
+    async function heartbeat(force = false) {
+      if (!active || !client.id || (!force && !probe.checked)) return;
+      const current = session;
+      try {
+        await request('/api/devices/heartbeat', { method: 'POST', json: {
+          device_id: client.id, name: client.name, device_type: 'mobile_web', platform, capabilities,
+          status: document.hidden ? 'idle' : 'active', current_app: 'Yui 随身小屋',
+          battery_pct: battery ? Math.round(battery.level * 100) : null,
+          charging: battery?.charging, network: network?.type || network?.effectiveType || '',
+          location_hint: locationHint
+        } });
+        if (current === session && force) notice('probe-notice', '设备状态已上报。');
+      } catch (error) {
+        if (current !== session) return;
+        if (error.status === 401) expireSession();
+        else if (force) notice('probe-notice', networkMessage(error), true);
+      }
+    }
+
+    $('open-probe').addEventListener('click', () => $('probe-drawer').showModal());
+    $('report-now').addEventListener('click', () => void heartbeat(true));
+    probe.addEventListener('change', () => {
+      localStorage.setItem('yui_mobile_probe_enabled', String(probe.checked));
+      updateProbe();
+      void heartbeat();
+    });
+    $('probe-tags').addEventListener('click', event => {
+      const tag = event.target.closest('[data-tag]');
+      if (!tag) return;
+      $('custom-context').hidden = tag.dataset.tag !== 'custom';
+      if (tag.dataset.tag === 'custom') {
+        $('context-input').focus();
+        return;
+      }
+      locationHint = locationHint === tag.dataset.tag ? '' : tag.dataset.tag;
+      for (const button of $('probe-tags').children) {
+        button.setAttribute('aria-pressed', String(button.dataset.tag === locationHint));
+      }
+      void heartbeat();
+    });
+    $('custom-context').addEventListener('submit', event => {
+      event.preventDefault();
+      locationHint = $('context-input').value.trim();
+      for (const button of $('probe-tags').children) {
+        button.setAttribute('aria-pressed', String(button.dataset.tag === 'custom' && Boolean(locationHint)));
+      }
+      void heartbeat();
+    });
+    window.addEventListener('online', updateProbe);
+    window.addEventListener('offline', updateProbe);
+    document.addEventListener('visibilitychange', updateProbe);
+    network?.addEventListener?.('change', updateProbe);
+    navigator.getBattery?.().then(manager => {
+      battery = manager;
+      battery.addEventListener('levelchange', updateProbe);
+      battery.addEventListener('chargingchange', updateProbe);
+      updateProbe();
+    }).catch(() => {});
+
+    void initialize();
   </script>
 </body>
 </html>

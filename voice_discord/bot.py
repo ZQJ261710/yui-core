@@ -12,9 +12,10 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Callable, Optional
 
 import discord
@@ -30,7 +31,9 @@ if not __package__:
     # The service manager also starts this file directly.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from brain import qwen_tts
 from brain.tts import synthesize_gemini_audio
+from brain.webui_store import _normalize_qwen_speech_rate
 
 load_dotenv()
 
@@ -58,13 +61,22 @@ _IMAGE_EXT_TO_MIME = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
+_AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a"}
+_VOICE_MESSAGE_FLAG = 1 << 13
 TTS_VOICE = os.getenv("TTS_VOICE", "").strip() or "zh-CN-XiaoyiNeural"
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge").strip().lower()
-if TTS_PROVIDER not in {"edge", "gemini"}:
+if TTS_PROVIDER not in {"edge", "gemini", "qwen"}:
     TTS_PROVIDER = "edge"
 TTS_GEMINI_VOICE = os.getenv("TTS_GEMINI_VOICE", "").strip() or "Aoede"
 TTS_GEMINI_MODEL = os.getenv("TTS_GEMINI_MODEL", "").strip() or "gemini-2.5-flash-preview-tts"
 TTS_GEMINI_API_KEY = os.getenv("TTS_GEMINI_API_KEY", "").strip() or os.getenv("LLM_API_KEY", "").strip()
+TTS_QWEN_API_KEY = qwen_tts.resolve_qwen_tts_api_key({}, {
+    "api_key": os.getenv("LLM_API_KEY", ""),
+    "base_url": os.getenv("LLM_BASE_URL", ""),
+})
+TTS_QWEN_MODEL = os.getenv("TTS_QWEN_MODEL", "").strip() or qwen_tts.DEFAULT_QWEN_TTS_MODEL
+TTS_QWEN_VOICE = os.getenv("TTS_QWEN_VOICE", "").strip() or qwen_tts.DEFAULT_QWEN_TTS_VOICE
+TTS_QWEN_SPEECH_RATE = _normalize_qwen_speech_rate(os.getenv("TTS_QWEN_SPEECH_RATE"))
 
 try:
     TTS_VOLUME = min(100, max(0, int(os.getenv("TTS_VOLUME", "100"))))
@@ -170,6 +182,22 @@ async def synthesize_tts_to_file(clean_text: str, out_base: Path) -> Path:
             return path
         except Exception as exc:
             print(f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
+    elif TTS_PROVIDER == "qwen":
+        try:
+            audio, media_type = await qwen_tts.synthesize_qwen_tts(
+                clean_text,
+                api_key=TTS_QWEN_API_KEY,
+                model=TTS_QWEN_MODEL,
+                voice=TTS_QWEN_VOICE,
+                speech_rate=TTS_QWEN_SPEECH_RATE,
+            )
+            if not audio:
+                raise ValueError("Qwen returned empty audio")
+            path = out_base.with_suffix(".wav" if media_type == "audio/wav" else ".mp3")
+            path.write_bytes(audio)
+            return path
+        except Exception as exc:
+            print(f"[TTS WARN] Qwen -> Edge ({type(exc).__name__})")
 
     path = out_base.with_suffix(".mp3")
     communicate = edge_tts.Communicate(text=clean_text, voice=TTS_VOICE)
@@ -443,6 +471,25 @@ async def fetch_greeting(channel_name: str, force: bool = False) -> dict:
         return resp.json()
 
 
+def is_voice_message_attachment(attachment: discord.Attachment) -> bool:
+    filename = getattr(attachment, "filename", "") or ""
+    content_type = getattr(attachment, "content_type", "") or ""
+    return content_type.strip().lower().startswith("audio/") or Path(filename).suffix.lower() in _AUDIO_EXTENSIONS
+
+
+def is_voice_message(message: discord.Message) -> bool:
+    flags = getattr(getattr(message, "flags", None), "value", 0)
+    return (isinstance(flags, int) and bool(flags & _VOICE_MESSAGE_FLAG)) or any(
+        is_voice_message_attachment(attachment) for attachment in message.attachments or ()
+    )
+
+
+def get_smart_voice_reply(data: dict) -> tuple[str, bool]:
+    voice_info = data.get("voice") or {}
+    spoken_text = (voice_info.get("spoken_text") or "").strip() if voice_info.get("should_speak") else ""
+    return spoken_text, voice_info.get("dual_output", True)
+
+
 async def extract_image_attachments(attachments) -> list[dict[str, str]]:
     images: list[dict[str, str]] = []
     for att in attachments or ():
@@ -478,6 +525,8 @@ async def fetch_chat_reply(
     message_text: str,
     channel_name: str = "",
     images: list[dict[str, str]] | None = None,
+    *,
+    input_is_voice: bool = False,
 ) -> dict:
     payload = {
         "message": message_text,
@@ -486,6 +535,8 @@ async def fetch_chat_reply(
     }
     if images:
         payload["images"] = images
+    if input_is_voice:
+        payload["input_is_voice"] = True
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(f"{BRAIN_BASE_URL}/chat", json=payload)
         resp.raise_for_status()
@@ -712,10 +763,11 @@ async def _proactive_poller() -> None:
 @bot.event
 async def on_ready():
     global _proactive_task
+    tts_voice = {"gemini": TTS_GEMINI_VOICE, "qwen": TTS_QWEN_VOICE}.get(TTS_PROVIDER, TTS_VOICE)
     print(
         f"[DISCORD] 已登录为 {bot.user} | discord.py={discord.__version__} "
         f"| 目标用户 ID={TARGET_USER_ID} | TTS={TTS_PROVIDER} "
-        f"| 音色={TTS_GEMINI_VOICE if TTS_PROVIDER == 'gemini' else TTS_VOICE} "
+        f"| 音色={tts_voice} "
         f"| 免@频道={sorted(CHAT_CHANNEL_IDS) or '无'}"
     )
     if _proactive_task is None or _proactive_task.done():
@@ -745,12 +797,15 @@ async def on_message(message: discord.Message):
         return
 
     clean_text = re.sub(rf"<@!?{bot.user.id}>", "", raw_content).strip()
+    input_is_voice = is_voice_message(message)
     images = await extract_image_attachments(message.attachments)
     if not images and isinstance(ref, discord.Message):
         images = await extract_image_attachments(ref.attachments)
 
     if not clean_text:
-        if images:
+        if input_is_voice:
+            clean_text = "（发来一条语音）"
+        elif images:
             clean_text = "（发来一张图片）" if len(images) == 1 else f"（发来 {len(images)} 张图片）"
         elif is_mentioned:
             clean_text = "（轻轻戳了你一下）"
@@ -763,7 +818,10 @@ async def on_message(message: discord.Message):
 
     try:
         async with message.channel.typing():
-            data = await fetch_chat_reply(clean_text, channel_name=channel_name, images=images or None)
+            chat_options = {"input_is_voice": True} if input_is_voice else {}
+            data = await fetch_chat_reply(
+                clean_text, channel_name=channel_name, images=images or None, **chat_options,
+            )
     except Exception as exc:
         err_detail = str(exc).strip() or type(exc).__name__
         print(f"[CHAT ERROR] {err_detail!r}")
@@ -773,17 +831,15 @@ async def on_message(message: discord.Message):
     reply = (data.get("reply") or "").strip()
     attachments = data.get("attachments") or []
     pending_actions = data.get("pending_actions") or []
+    spoken_text, dual_output = get_smart_voice_reply(data)
 
-    if not reply and not attachments:
+    if not reply and not attachments and not spoken_text:
         return
 
-    display_text = reply
-    if pending_actions:
-        hints = "\n".join(
-            f"> 🔐 待确认操作：`{p.get('summary', '')}`（直接回复 `确认` 执行，或回复 `取消` 拒绝）"
-            for p in pending_actions
-        )
-        display_text = f"{display_text}\n{hints}".strip()
+    hints = "\n".join(
+        f"> 🔐 待确认操作：`{p.get('summary', '')}`（直接回复 `确认` 执行，或回复 `取消` 拒绝）"
+        for p in pending_actions
+    )
 
     files: list[discord.File] = []
     for att in attachments:
@@ -791,14 +847,32 @@ async def on_message(message: discord.Message):
         if p_str and Path(p_str).exists():
             files.append(discord.File(p_str))
 
-    send_kwargs: dict = {}
-    if files:
-        send_kwargs["files"] = files
+    with ExitStack() as stack:
+        display_text = reply
+        if spoken_text:
+            try:
+                TEMP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+                folder = stack.enter_context(TemporaryDirectory(dir=TEMP_AUDIO_DIR))
+                audio_path = await asyncio.wait_for(
+                    synthesize_tts_to_file(spoken_text, Path(folder) / "reply"), timeout=90.0,
+                )
+                voice_file = discord.File(audio_path)
+                stack.callback(voice_file.close)
+                files.append(voice_file)
+                if not dual_output:
+                    display_text = ""
+            except Exception as exc:
+                print(f"[TTS WARN] Discord reply audio failed ({type(exc).__name__})")
 
-    if is_dm or is_dedicated_channel:
-        await message.channel.send(display_text or None, **send_kwargs)
-    else:
-        await message.reply(display_text or None, mention_author=False, **send_kwargs)
+        if hints:
+            display_text = f"{display_text}\n{hints}".strip()
+        if not display_text and not files and spoken_text:
+            return
+        send_kwargs = {"files": files} if files else {}
+        if is_dm or is_dedicated_channel:
+            await message.channel.send(display_text or None, **send_kwargs)
+        else:
+            await message.reply(display_text or None, mention_author=False, **send_kwargs)
     print(f"[CHAT OUT] {reply}")
 
     if reply:

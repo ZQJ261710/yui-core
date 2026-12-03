@@ -9,6 +9,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from brain import voice_policy
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -37,6 +39,10 @@ TTS_DEFAULTS = {
     "gemini_api_key": "",
     "gemini_voice": "Aoede",
     "gemini_model": "gemini-2.5-flash-preview-tts",
+    "qwen_api_key": "",
+    "qwen_model": "qwen-audio-3.1-tts-flash",
+    "qwen_voice": "anxiaolan_v3.1",
+    "qwen_speech_rate": 1.1,
     "volume": 100,
     "max_seconds": 25,
 }
@@ -130,15 +136,37 @@ def _normalize_tts_voice(voice: Any) -> str:
     return (voice.strip() if isinstance(voice, str) else "") or DEFAULT_TTS_VOICE
 
 
+def _normalize_qwen_speech_rate(value: Any) -> float:
+    try:
+        rate = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return TTS_DEFAULTS["qwen_speech_rate"]
+    if math.isnan(rate):
+        return TTS_DEFAULTS["qwen_speech_rate"]
+    return min(2.0, max(0.5, rate))
+
+
+def _normalize_tts_config(saved: Any) -> dict[str, Any]:
+    tts = _deep_merge(TTS_DEFAULTS, saved) if isinstance(saved, dict) else dict(TTS_DEFAULTS)
+    for key in ("qwen_api_key", "qwen_model", "qwen_voice"):
+        value = tts[key]
+        tts[key] = (value.strip() if isinstance(value, str) else "") or TTS_DEFAULTS[key]
+    tts["qwen_speech_rate"] = _normalize_qwen_speech_rate(tts["qwen_speech_rate"])
+    return tts
+
+
 def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
-    tts = cfg.get("tts")
-    if not isinstance(tts, dict):
-        tts = {}
-    env = {
-        _tts_env_name(key): str(tts.get(key, default))
-        for key, default in TTS_DEFAULTS.items()
-    }
+    tts = _normalize_tts_config(cfg.get("tts"))
+    env = {_tts_env_name(key): str(tts[key]) for key in TTS_DEFAULTS}
     env["TTS_VOICE"] = _normalize_tts_voice(tts.get("voice"))
+    llm = cfg.get("llm")
+    if not tts["qwen_api_key"] and isinstance(llm, dict):
+        base_url = str(llm.get("base_url") or "").casefold()
+        if "dashscope.aliyuncs.com" in base_url:
+            env["TTS_QWEN_API_KEY"] = str(llm.get("api_key") or "").strip()
+    smart_voice = _normalize_smart_voice_config(cfg.get("smart_voice"))
+    env["SMART_VOICE_ENABLED"] = "1" if smart_voice["enabled"] else "0"
+    env["SMART_VOICE_DUAL_OUTPUT"] = "1" if smart_voice["dual_output"] else "0"
     return env
 
 
@@ -249,7 +277,11 @@ def _default_config() -> dict[str, Any]:
                 "model": model_name,
             },
         },
-        "tts": tts,
+        "tts": _normalize_tts_config(tts),
+        "smart_voice": _normalize_smart_voice_config({
+            "enabled": pick("SMART_VOICE_ENABLED"),
+            "dual_output": pick("SMART_VOICE_DUAL_OUTPUT"),
+        }),
         "voice": dict(VOICE_DEFAULTS),
         "discord": {
             "bot_token": pick("DISCORD_BOT_TOKEN", ""),
@@ -323,6 +355,25 @@ def _normalize_dsh_pet_config(saved: Any) -> dict[str, Any]:
     dsh_pet = _normalize_config_section(DSH_PET_DEFAULTS, saved)
     dsh_pet["base_url"] = dsh_pet["base_url"].rstrip("/") or DSH_PET_DEFAULTS["base_url"]
     return dsh_pet
+
+
+def _normalize_smart_voice_config(saved: Any) -> dict[str, Any]:
+    defaults = voice_policy.SMART_VOICE_DEFAULTS
+    smart_voice = _normalize_config_section(defaults, saved)
+    for key in ("random_probability", "emotion_probability"):
+        try:
+            value = float(smart_voice[key])
+        except (TypeError, ValueError, OverflowError):
+            value = defaults[key]
+        smart_voice[key] = defaults[key] if math.isnan(value) else min(1.0, max(0.0, value))
+    for key in ("cooldown_seconds", "min_chars", "max_chars"):
+        try:
+            value = int(smart_voice[key])
+        except (TypeError, ValueError, OverflowError):
+            value = defaults[key]
+        smart_voice[key] = max(0, value)
+    smart_voice["max_chars"] = max(smart_voice["min_chars"], smart_voice["max_chars"])
+    return smart_voice
 
 
 def _normalize_sync_config(saved: Any) -> dict[str, Any]:
@@ -434,6 +485,8 @@ def _load_config() -> dict[str, Any]:
             # An omitted cooldown uses the frequency preset, even after merging defaults.
             proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
+        cfg["tts"] = _normalize_tts_config(cfg.get("tts"))
+        cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
         cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
         cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
         cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
@@ -450,6 +503,9 @@ def _load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
+    if "tts" in cfg:
+        cfg["tts"] = _normalize_tts_config(cfg["tts"])
+    cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
     cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
     cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
     cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
@@ -523,10 +579,13 @@ def get_llm_pricing() -> dict[str, Any]:
 
 
 def get_tts_config() -> dict[str, Any]:
-    saved = load_config().get("tts")
-    tts = _deep_merge(TTS_DEFAULTS, saved) if isinstance(saved, dict) else dict(TTS_DEFAULTS)
+    tts = _normalize_tts_config(load_config().get("tts"))
     tts["voice"] = _normalize_tts_voice(tts["voice"])
     return tts
+
+
+def get_smart_voice_config() -> dict[str, Any]:
+    return load_config()["smart_voice"]
 
 
 def get_voice_config() -> dict[str, Any]:
