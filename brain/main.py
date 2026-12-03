@@ -2,12 +2,14 @@ import asyncio
 import base64
 import uuid
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 load_dotenv()
@@ -16,6 +18,7 @@ from brain import (
     chat_store,
     companion_fx,
     db,
+    device_hub,
     emotion_engine,
     life_engine,
     llm,
@@ -29,7 +32,14 @@ from brain import (
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import screen_watcher
-from brain.webui_api import register_webui
+from brain.webui_api import (
+    authenticate_sync_token,
+    publish_chat_by_id,
+    publish_saved_chat,
+    register_webui,
+    run_proactive_chime,
+    sync_request_token,
+)
 from brain.webui_store import (
     get_active_persona,
     get_companion_fx_config,
@@ -37,10 +47,17 @@ from brain.webui_store import (
     get_memory_config,
     get_proactive_config,
     get_screen_watch_config,
+    get_sync_config,
     get_weather_config,
 )
 
 COOLDOWN_MINUTES = 10
+_IS_REMOTE_REQUEST = ContextVar("yui_remote_request", default=False)
+_SYNC_DEVICE: ContextVar[dict[str, Any] | None] = ContextVar("yui_sync_device", default=None)
+_SYNC_PUBLIC_PATHS = {
+    "/health", "/", "/m", "/mobile", "/live2d", "/manifest.json", "/sw.js",
+    "/api/sync/pair", "/api/sync/auth/status", "/api/sync/auth/login", "/api/sync/auth/logout",
+}
 
 
 async def _life_scheduler_loop() -> None:
@@ -68,7 +85,7 @@ async def _proactive_scheduler_loop() -> None:
     while True:
         await asyncio.sleep(20)
         try:
-            await asyncio.to_thread(proactive_engine.evaluate_and_chime, False)
+            await asyncio.to_thread(run_proactive_chime, False)
         except Exception as exc:
             process_manager.add_log("brain", f"[PROACTIVE WARN] Scheduler: {type(exc).__name__}")
 
@@ -77,7 +94,9 @@ async def _reminder_scheduler_loop() -> None:
     while True:
         await asyncio.sleep(10)
         try:
-            await asyncio.to_thread(reminder_engine.fire_due_reminders)
+            fired = await asyncio.to_thread(reminder_engine.fire_due_reminders)
+            for item in fired:
+                await asyncio.to_thread(publish_chat_by_id, item["message_id"])
         except Exception as exc:
             process_manager.add_log("brain", f"[REMINDER WARN] Scheduler: {exc}")
 
@@ -91,6 +110,7 @@ async def lifespan(_: FastAPI):
     memory_engine.init_memory_db()
     pc_agent.init_agent_db()
     reminder_engine.init_reminder_db()
+    device_hub.init_devices_db()
     life_task = asyncio.create_task(_life_scheduler_loop())
     proactive_task = asyncio.create_task(_proactive_scheduler_loop())
     reminder_task = asyncio.create_task(_reminder_scheduler_loop())
@@ -113,6 +133,33 @@ register_webui(app)
 
 
 @app.middleware("http")
+async def enforce_cross_device_auth(request: Request, call_next):
+    remote = not device_hub.is_loopback_host(request.client.host if request.client else None)
+    device = None
+    if remote:
+        path = request.url.path
+        if path not in _SYNC_PUBLIC_PATHS and not path.startswith(("/static/", "/live2d/")):
+            sync = get_sync_config()
+            if not sync["enabled"]:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "跨设备共享未开启，请先在本机控制台开启"},
+                )
+            authenticated, device = authenticate_sync_token(sync_request_token(request), sync)
+            if not authenticated:
+                return JSONResponse(status_code=401, content={"detail": "需要跨设备配对或访问令牌"})
+            request.state.sync_device = device
+
+    remote_context = _IS_REMOTE_REQUEST.set(remote)
+    device_context = _SYNC_DEVICE.set(device)
+    try:
+        return await call_next(request)
+    finally:
+        _SYNC_DEVICE.reset(device_context)
+        _IS_REMOTE_REQUEST.reset(remote_context)
+
+
+@app.middleware("http")
 async def add_utf8_charset(request: Request, call_next):
     response = await call_next(request)
     if response.headers.get("content-type", "").lower() == "application/json":
@@ -124,6 +171,15 @@ class HeartbeatPayload(BaseModel):
     process_name: str
     window_title: str
     timestamp: Optional[str] = None
+    device_id: Optional[str] = None
+    device_name: Optional[str] = None
+    device_type: Optional[str] = None
+    platform: Optional[str] = None
+    battery_pct: Optional[int] = None
+    charging: Optional[bool] = None
+    network: Optional[str] = None
+    location_hint: Optional[str] = None
+    capabilities: Optional[list[str]] = None
 
 
 class EventPayload(BaseModel):
@@ -149,6 +205,8 @@ class ChatPayload(BaseModel):
     source: str = "webui"
     channel_name: str = ""
     images: list[UserImageAttachment] = []
+    device_id: Optional[str] = None
+    device_name: Optional[str] = None
 
 
 @app.get("/health")
@@ -160,6 +218,21 @@ def health():
 def pc_heartbeat(payload: HeartbeatPayload):
     ts = payload.timestamp or db.to_iso_utc()
     db.log_activity(payload.process_name, payload.window_title, ts)
+    device = _SYNC_DEVICE.get()
+    device_hub.init_devices_db()
+    device_hub.upsert_device_heartbeat(
+        device["device_id"] if device else (payload.device_id or "local_pc"),
+        name=payload.device_name or (device["name"] if device else get_sync_config()["local_device_name"]),
+        device_type=device["device_type"] if device else (payload.device_type or "windows_pc"),
+        platform=payload.platform,
+        current_app=payload.process_name,
+        window_title=payload.window_title,
+        battery_pct=payload.battery_pct,
+        charging=payload.charging,
+        network=payload.network or "",
+        location_hint=payload.location_hint or "",
+        capabilities=payload.capabilities,
+    )
     try:
         proactive_engine.on_heartbeat(payload.process_name, payload.window_title)
     except Exception as exc:
@@ -268,12 +341,13 @@ def voice_greet(payload: GreetPayload):
     db.update_last_greeted(ts)
 
     if greeting:
-        chat_store.add_message(
+        message = chat_store.add_message(
             "assistant",
             greeting,
             source="voice_greet",
             meta={"channel_name": payload.channel_name},
         )
+        publish_saved_chat(message)
         process_manager.add_log("brain", f"[GREET:{payload.channel_name}] {greeting}")
         return {"should_speak": True, "reason": "ok", "text": greeting}
 
@@ -348,6 +422,19 @@ def chat_endpoint(payload: ChatPayload):
     if not user_text:
         user_text = "（发送了图片）"
     user_meta = {"attachments": saved_attachments} if saved_attachments else {}
+    device = _SYNC_DEVICE.get()
+    device_meta = {
+        key: value
+        for key, value in {
+            "device_id": device["device_id"] if device else payload.device_id,
+            "device_name": device["name"] if device else payload.device_name,
+        }.items()
+        if value
+    }
+    user_meta.update(device_meta)
+    allow_pc_tools = (
+        not _IS_REMOTE_REQUEST.get() or get_sync_config()["allow_remote_pc_tools"]
+    )
 
     proactive_engine.on_user_message()
     history = chat_store.get_recent_messages(limit=20)
@@ -356,7 +443,7 @@ def chat_endpoint(payload: ChatPayload):
     emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
 
     # Check if user is replying to approve or reject a pending high-risk PC action
-    confirm_intent = pc_agent.parse_confirmation_intent(user_text)
+    confirm_intent = pc_agent.parse_confirmation_intent(user_text) if allow_pc_tools else None
     if confirm_intent:
         pending = pc_agent.get_latest_pending_action()
         if pending is not None:
@@ -394,13 +481,15 @@ def chat_endpoint(payload: ChatPayload):
                 else:
                     reply = f"「{action['summary']}」执行时出了点问题：{exec_res.get('error', '未知错误')}"
 
-            bot_meta: dict = {"tool_trace": tool_trace}
+            bot_meta = {**device_meta, "tool_trace": tool_trace}
             if attachments:
                 bot_meta["attachments"] = attachments
             user_msg = chat_store.add_message(
                 "user", user_text, source=payload.source, meta=user_meta or None
             )
+            publish_saved_chat(user_msg)
             bot_msg = chat_store.add_message("assistant", reply, source=payload.source, meta=bot_meta)
+            publish_saved_chat(bot_msg)
             process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
             process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
             return {
@@ -464,7 +553,7 @@ def chat_endpoint(payload: ChatPayload):
         )
         memory_context = memory_engine.format_memory_context_block(recalled, now_loc)
 
-    active_tools = pc_agent.get_active_tools()
+    active_tools = pc_agent.get_active_tools() if allow_pc_tools else None
 
     try:
         gen_res = llm.generate_chat_reply_with_tools(
@@ -483,6 +572,7 @@ def chat_endpoint(payload: ChatPayload):
                 name, args, source=payload.source
             ),
             user_images=llm_images,
+            allow_pc_tools=allow_pc_tools,
         )
     except Exception as exc:
         process_manager.add_log("brain", f"[CHAT ERROR] {exc}")
@@ -506,7 +596,7 @@ def chat_endpoint(payload: ChatPayload):
     pending_actions = gen_res.get("pending_actions") or []
     tool_trace = gen_res.get("tool_trace") or []
 
-    bot_meta = {}
+    bot_meta = dict(device_meta)
     if action:
         bot_meta["action"] = action
     if attachments:
@@ -519,9 +609,11 @@ def chat_endpoint(payload: ChatPayload):
     user_msg = chat_store.add_message(
         "user", user_text, source=payload.source, meta=user_meta or None
     )
+    publish_saved_chat(user_msg)
     bot_msg = chat_store.add_message(
         "assistant", reply, source=payload.source, meta=bot_meta or None
     )
+    publish_saved_chat(bot_msg)
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
     memory_engine.maybe_schedule_extraction(user_text=user_text)

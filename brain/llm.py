@@ -3,10 +3,12 @@ import json
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from openai import OpenAI
 
-from brain import time_utils, token_tracker, webui_store
+from brain import device_hub, time_utils, token_tracker, webui_store
 from brain.process_manager import process_manager
 from brain.prompts import (
     COMPANION_BASE_RULES,
@@ -846,6 +848,8 @@ def generate_chat_reply_with_tools(
     emotion_context: str = "",
     user_images: Optional[list[dict[str, str]]] = None,
     weather_context: str = "",
+    *,
+    allow_pc_tools: bool = True,
 ) -> dict[str, Any]:
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _build_static_system_prompt()}
@@ -872,6 +876,12 @@ def generate_chat_reply_with_tools(
 
     if emotion_context:
         ctx_bits.append(emotion_context)
+
+    # Standalone callers can generate replies before the server creates the device table.
+    with suppress(sqlite3.OperationalError):
+        device_context = device_hub.get_active_device_summary()
+        if device_context:
+            ctx_bits.append(device_context)
 
     if recent_logs:
         win_str = _format_logs_natural(recent_logs, limit=3)
@@ -901,7 +911,7 @@ def generate_chat_reply_with_tools(
     pending_actions: list[dict[str, Any]] = []
     attachments: list[dict[str, Any]] = []
 
-    use_tools = bool(tools and tool_executor)
+    use_tools = bool(allow_pc_tools and tools and tool_executor)
     text = ""
     client = _get_client()
     model = _get_model()

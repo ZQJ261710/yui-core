@@ -1,18 +1,21 @@
 import argparse
 import ctypes
 import os
+import socket
 import time
 from datetime import datetime, timezone
 
 import psutil
 import requests
-import win32gui
-import win32process
 from dotenv import load_dotenv
 
 load_dotenv()
 
 BRAIN_BASE_URL = os.getenv("BRAIN_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+HOSTNAME = socket.gethostname()
+DEVICE_ID = os.getenv("YUI_DEVICE_ID") or f"pc_{HOSTNAME.lower()}"
+DEVICE_NAME = os.getenv("YUI_DEVICE_NAME") or HOSTNAME
+DEVICE_TOKEN = os.getenv("YUI_DEVICE_TOKEN", "").strip()
 
 PRIVACY_BLOCKLIST = [
     "incognito",
@@ -26,6 +29,32 @@ PRIVACY_BLOCKLIST = [
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+
+class SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_uint32),
+        ("BatteryFullLifeTime", ctypes.c_uint32),
+    ]
+
+
+def get_windows_battery_info() -> tuple[int | None, bool | None]:
+    """Return the battery percentage and whether AC power is connected."""
+    status = SYSTEM_POWER_STATUS()
+    try:
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            return None, None
+    except (AttributeError, OSError):
+        return None, None
+
+    battery_pct = status.BatteryLifePercent
+    ac_status = status.ACLineStatus
+    charging = bool(ac_status) if ac_status in (0, 1) else None
+    return (None if battery_pct == 255 else battery_pct), charging
 
 
 def now_iso_utc() -> str:
@@ -43,6 +72,9 @@ def get_idle_seconds() -> float:
 
 
 def get_active_window() -> tuple[str, str]:
+    import win32gui
+    import win32process
+
     hwnd = win32gui.GetForegroundWindow()
     if not hwnd:
         return "", ""
@@ -65,8 +97,9 @@ def is_private_window(title: str) -> bool:
 
 
 def post_json(path: str, payload: dict) -> dict | None:
+    headers = {"Authorization": f"Bearer {DEVICE_TOKEN}"} if DEVICE_TOKEN else None
     try:
-        resp = requests.post(f"{BRAIN_BASE_URL}{path}", json=payload, timeout=15)
+        resp = requests.post(f"{BRAIN_BASE_URL}{path}", json=payload, headers=headers, timeout=15)
         resp.raise_for_status()
         return resp.json()
     except requests.RequestException as exc:
@@ -125,6 +158,7 @@ def main() -> None:
                             last_window = ("__PRIVATE__", "__PRIVATE__")
                     elif (proc_name, title) != last_window:
                         last_window = (proc_name, title)
+                        battery_pct, charging = get_windows_battery_info()
                         print(f"[HEARTBEAT] {proc_name} | {title}")
                         post_json(
                             "/pc/heartbeat",
@@ -132,6 +166,12 @@ def main() -> None:
                                 "process_name": proc_name,
                                 "window_title": title,
                                 "timestamp": now_iso_utc(),
+                                "device_id": DEVICE_ID,
+                                "device_name": DEVICE_NAME,
+                                "device_type": "windows_pc",
+                                "platform": "Windows",
+                                "battery_pct": battery_pct,
+                                "charging": charging,
                             },
                         )
         except Exception as exc:

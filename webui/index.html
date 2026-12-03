@@ -381,6 +381,25 @@
     }
     .vital-reason:empty { display: none; }
     .vital-strip .vital-reset { margin-inline-start: auto; min-height: 22px; font-size: 11px; }
+    /* Cross-device sharing */
+    #navSyncBadge { background: var(--selection); color: #c7d2fe; }
+    .sync-switches { display: grid; gap: 8px; margin-bottom: 12px; }
+    .sync-switches label { display: flex; align-items: center; gap: 9px; color: var(--text-secondary); cursor: pointer; }
+    .sync-note { margin: 0 0 12px; border-radius: 7px; }
+    .sync-pair-body { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 14px; margin-top: 12px; }
+    .sync-pair-body[hidden] { display: none; }
+    .sync-pair-body > div { flex: 1 1 200px; min-width: 0; }
+    #syncQr { width: 156px; max-width: 100%; height: auto; border-radius: 5px; image-rendering: pixelated; }
+    #syncPairCode { display: block; color: #c7d2fe; font: 700 24px/1.3 var(--mono); letter-spacing: .12em; }
+    #syncMobileLink:not([href]) { opacity: .5; pointer-events: none; }
+    .sync-device { align-items: flex-start; flex-wrap: wrap; padding: 10px 0; }
+    .sync-device > div:first-child { flex: 1 1 220px; overflow-wrap: anywhere; }
+    .sync-device p { margin-top: 3px; }
+    .sync-device .btn-row { margin-top: 0; }
+    .sync-guide-tabs { margin-bottom: 10px; }
+    .sync-guide-tabs [aria-pressed="true"] { border-color: var(--selection-border); background: var(--selection); color: #c7d2fe; }
+    #syncGuideText { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-inset); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    #syncSnapshotFile { max-width: 100%; }
   </style>
 </head>
 <body>
@@ -427,6 +446,12 @@
     <button type="button" class="nav-btn" data-tab="platform" onclick="switchTab('platform', this)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-5 5v5" /></svg>
       平台与感知
+    </button>
+
+    <button type="button" class="nav-btn" data-tab="sync" data-view="sync" onclick="switchTab('sync', this)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="13" height="11" rx="2" /><rect x="15" y="10" width="6" height="10" rx="1.5" /><path d="M9 15v4m-3 0h6m5.5-2h1" /></svg>
+      跨设备共享
+      <span id="navSyncBadge" class="nav-badge"></span>
     </button>
 
     <div class="sidebar-foot">
@@ -1330,6 +1355,99 @@
         <div id="agentActionList"></div>
       </div>
     </section>
+    <section id="view-sync" class="page" aria-labelledby="syncHeading">
+      <div class="page-head"><h2 id="syncHeading">跨设备共享</h2></div>
+      <div class="bento-row-top">
+        <div class="card">
+          <h3>跨设备共享与访问控制</h3>
+          <p class="chip sync-note">修改共享开关后，请重启 start.bat 以更新监听地址。开启后将绑定 0.0.0.0。</p>
+          <form id="syncSettings">
+            <fieldset id="syncSettingsFields" style="border:0;min-width:0" disabled>
+              <div class="sync-switches">
+                <label for="syncEnabled"><input id="syncEnabled" class="switch" type="checkbox" role="switch" />开启跨设备共享（允许局域网 / Tailscale / 手机接入）</label>
+                <label for="syncRemoteTools"><input id="syncRemoteTools" class="switch" type="checkbox" role="switch" />允许远程设备触发本机 PC 操作</label>
+              </div>
+              <div class="field">
+                <label for="syncLocalName">本机设备名</label>
+                <input id="syncLocalName" />
+              </div>
+              <div class="field">
+                <label for="syncPublicUrl">公网/组网地址（可选）</label>
+                <input id="syncPublicUrl" type="url" placeholder="https://yui.example.ts.net" />
+              </div>
+              <button type="submit" class="btn primary">保存跨设备设置</button>
+            </fieldset>
+          </form>
+          <div class="field" style="margin:12px 0 0">
+            <label for="syncMasterToken">Master 访问令牌</label>
+            <div class="input-group">
+              <input id="syncMasterToken" type="password" readonly autocomplete="off" />
+              <button id="syncRevealToken" type="button" class="btn sm" onclick="revealSyncToken()" disabled>显示</button>
+              <button id="syncCopyToken" type="button" class="btn sm" onclick="copySyncText('syncMasterToken')" disabled>复制</button>
+            </div>
+          </div>
+          <p id="syncSettingsStatus" class="inline-result" role="status"></p>
+        </div>
+
+        <div class="card">
+          <h3>手机扫码快速配对 <span class="chip">PWA / 移动控制台</span></h3>
+          <div class="field">
+            <label for="syncAddress">接入地址</label>
+            <select id="syncAddress" onchange="renderSyncPairing()"></select>
+          </div>
+          <button type="button" class="btn primary" onclick="generateSyncCode(this)">生成 5 分钟配对码</button>
+          <p id="syncPairHint" class="inline-result"></p>
+          <div id="syncPairBody" class="sync-pair-body" hidden>
+            <canvas id="syncQr" role="img" aria-label="手机配对二维码" hidden></canvas>
+            <div>
+              <strong id="syncPairCode"></strong>
+              <p id="syncPairCountdown" class="service-meta"></p>
+              <div class="field" style="margin-top:8px">
+                <label for="syncPairLink">配对链接</label>
+                <div class="input-group">
+                  <input id="syncPairLink" readonly />
+                  <button id="syncCopyPairLink" type="button" class="btn sm" onclick="copySyncText('syncPairLink')">复制</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:10px">
+            <a id="syncMobileLink" class="btn sm" href="/m">在当前窗口打开手机端</a>
+          </div>
+          <p id="syncPairStatus" class="inline-result" role="status"></p>
+          <p id="syncQrStatus" class="inline-result"></p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>在线设备与多端探针墙 <button type="button" class="btn sm" onclick="refreshSyncDevices(true)">刷新</button></h3>
+        <div id="syncDevices" class="service-list"></div>
+        <p id="syncDevicesStatus" class="inline-result" role="status"></p>
+      </div>
+
+      <div class="card">
+        <h3>全平台探针一键接入指南</h3>
+        <div id="syncGuideTabs" class="btn-row sync-guide-tabs" role="group" aria-label="接入平台">
+          <button type="button" class="btn sm" data-guide="desktop" aria-pressed="true">Windows / macOS / Linux</button>
+          <button type="button" class="btn sm" data-guide="android" aria-pressed="false">Android (Termux)</button>
+          <button type="button" class="btn sm" data-guide="ios" aria-pressed="false">iOS 快捷指令</button>
+          <button type="button" class="btn sm" data-guide="mobile" aria-pressed="false">手机免装浏览器</button>
+        </div>
+        <p id="syncGuideHint" class="service-meta"></p>
+        <pre id="syncGuideText"></pre>
+        <button type="button" class="btn sm" onclick="copySyncText('syncGuideText')">复制接入内容</button>
+      </div>
+
+      <div class="card">
+        <h3>跨机记忆快照</h3>
+        <div class="btn-row">
+          <button type="button" class="btn sm" onclick="exportSyncSnapshot(this)">导出记忆与对话快照 (JSON)</button>
+          <input id="syncSnapshotFile" aria-label="选择 JSON 快照" type="file" accept=".json,application/json" />
+          <button type="button" class="btn sm primary" onclick="importSyncSnapshot(this)">导入快照</button>
+        </div>
+        <p id="syncSnapshotStatus" class="inline-result" role="status"></p>
+      </div>
+    </section>
   </main>
 
   <div id="toast" class="toast"></div>
@@ -1343,6 +1461,9 @@
       lastGreetText: "",
       audioUrl: null,
       chatMessages: [],
+      chatLoaded: false,
+      chatRequest: 0,
+      chatSyncPending: false,
       sendingChat: false,
       memories: [],
       editingMemoryId: null,
@@ -1381,7 +1502,7 @@
         b.classList.remove("active");
         b.removeAttribute("aria-current");
       });
-      document.getElementById("tab-" + id).classList.add("active");
+      document.getElementById(id === "sync" ? "view-sync" : "tab-" + id).classList.add("active");
       btn ??= document.querySelector('.sidebar .nav-btn[data-tab="' + id + '"]');
       if (btn) {
         btn.classList.add("active");
@@ -1391,6 +1512,10 @@
       if (id === "model") loadTokenStats();
       if (id === "memory") loadMemories();
       if (id === "agent") loadAgentActions();
+      if (id === "sync") {
+        if (!syncState.info) void loadSyncInfo();
+        void refreshSyncDevices(true);
+      }
     }
 
     function goToChatTab() {
@@ -1974,15 +2099,22 @@
       if (scrollToBottom) box.scrollTop = box.scrollHeight;
     }
 
-    async function loadChatHistory() {
+    async function loadChatHistory(keepScroll = false) {
+      const request = ++state.chatRequest;
       try {
         const [data, pendingData] = await Promise.all([
           api("/chat/history?limit=60"),
           api("/api/agent/actions?limit=20&status=pending").catch(() => ({ actions: [] })),
         ]);
+        if (request !== state.chatRequest) return;
+        const box = document.getElementById("chatMessages");
+        const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+        const scrollTop = box.scrollTop;
         state.pendingActionIds = new Set((pendingData.actions || []).map(a => a.id));
         state.chatMessages = data.messages || [];
-        renderChatMessages(true);
+        state.chatLoaded = true;
+        renderChatMessages(!keepScroll || follow);
+        if (keepScroll && !follow) box.scrollTop = scrollTop;
       } catch (e) {}
     }
 
@@ -1990,6 +2122,7 @@
       if (!confirm("确定清空所有多轮聊天记忆吗？（不会影响人设与 PC 活动日志）")) return;
       try {
         await api("/chat/clear", { method: "POST" });
+        state.chatRequest++;
         state.chatMessages = [];
         renderChatMessages(true);
         toast("已清空对话记忆");
@@ -2096,6 +2229,7 @@
       if (!text) return;
 
       state.sendingChat = true;
+      state.chatRequest++;
       btn.disabled = true;
       btn.textContent = "思考中...";
       input.value = "";
@@ -2119,6 +2253,7 @@
         toast("发送失败：" + e.message);
       } finally {
         state.sendingChat = false;
+        if (state.chatSyncPending) scheduleSyncChat();
         btn.disabled = false;
         btn.textContent = "发送";
         input.focus();
@@ -3214,6 +3349,541 @@
         toast("拒绝失败：" + e.message);
       }
     }
+
+    const syncField = id => document.getElementById(id);
+    const syncViewActive = () => syncField("view-sync").classList.contains("active");
+    const syncState = { info: null, pairing: null, guide: "desktop", devicesReady: false };
+
+    function syncHttpUrl(value) {
+      try {
+        const url = new URL(value);
+        const validHost = /^(?:[a-z0-9._-]+|\[[a-f0-9:.]+\])$/i.test(url.hostname);
+        if (["http:", "https:"].includes(url.protocol) && validHost && !url.username && !url.password) return url;
+      } catch {}
+      return null;
+    }
+
+    function renderSyncAddresses() {
+      const { sync, lan_urls, primary_url } = syncState.info || {};
+      const select = syncField("syncAddress");
+      const previous = select.value;
+      const addresses = new Map();
+      const add = (value, label) => {
+        const url = syncHttpUrl(value);
+        if (url && !addresses.has(url.origin)) addresses.set(url.origin, label);
+      };
+      add(sync?.public_url, "公网 / 组网");
+      for (const address of lan_urls || []) add(address.url, address.label || address.kind || "局域网");
+      add(primary_url, "默认地址");
+      if (!addresses.size) add(location.origin, "当前地址");
+      select.replaceChildren(...Array.from(addresses, ([url, label]) => new Option(label + " · " + url, url)));
+      const preferred = syncHttpUrl(primary_url)?.origin;
+      if (addresses.has(previous)) select.value = previous;
+      else if (addresses.has(preferred)) select.value = preferred;
+      select.disabled = !addresses.size;
+      renderSyncPairing();
+    }
+
+    async function loadSyncInfo() {
+      const status = syncField("syncSettingsStatus");
+      try {
+        const info = await api("/api/sync/info");
+        syncState.info = info;
+        const { sync } = info;
+        syncField("syncEnabled").checked = Boolean(sync.enabled);
+        syncField("syncLocalName").value = sync.local_device_name || "";
+        syncField("syncPublicUrl").value = sync.public_url || "";
+        syncField("syncRemoteTools").checked = sync.allow_remote_pc_tools === true;
+        syncField("syncMasterToken").value = sync.master_token || "";
+        syncField("syncMasterToken").type = "password";
+        syncField("syncRevealToken").textContent = "显示";
+        syncField("syncRevealToken").disabled = syncField("syncCopyToken").disabled = !sync.master_token;
+        syncField("syncPairHint").textContent = info.pairing_hint || "";
+        syncField("syncSettingsFields").disabled = false;
+        status.textContent = "";
+        renderSyncAddresses();
+      } catch (error) {
+        status.textContent = "读取共享设置失败 · " + error.message;
+      }
+    }
+
+    syncField("syncSettings").addEventListener("submit", async event => {
+      event.preventDefault();
+      const fields = syncField("syncSettingsFields");
+      const status = syncField("syncSettingsStatus");
+      const sync = {
+        enabled: syncField("syncEnabled").checked,
+        local_device_name: syncField("syncLocalName").value.trim(),
+        public_url: syncField("syncPublicUrl").value.trim(),
+        allow_remote_pc_tools: syncField("syncRemoteTools").checked,
+      };
+      if (sync.public_url && !syncHttpUrl(sync.public_url)) {
+        status.textContent = "请输入 HTTP 或 HTTPS 地址。";
+        return;
+      }
+      const bindingChanged = sync.enabled !== syncState.info.sync.enabled;
+      fields.disabled = true;
+      try {
+        const result = await api("/api/config", { method: "PUT", body: JSON.stringify({ sync }) });
+        if (result.config) state.config = result.config;
+        syncState.info.sync = { ...syncState.info.sync, ...sync, ...result.config?.sync };
+        renderSyncAddresses();
+        status.textContent = bindingChanged ? "设置已保存。请重启 start.bat 以更新监听地址。" : "设置已保存。";
+      } catch (error) {
+        status.textContent = "保存失败 · " + error.message;
+      } finally {
+        fields.disabled = false;
+      }
+    });
+
+    function revealSyncToken() {
+      toggleSecret("syncMasterToken");
+      syncField("syncRevealToken").textContent = syncField("syncMasterToken").type === "password" ? "显示" : "隐藏";
+    }
+
+    async function copySyncText(id) {
+      const element = syncField(id);
+      const value = element.value ?? element.textContent;
+      if (!value) return;
+      try {
+        await navigator.clipboard.writeText(value);
+      } catch {
+        const previousFocus = document.activeElement;
+        const field = document.createElement("textarea");
+        field.value = value;
+        field.readOnly = true;
+        field.style.cssText = "position:fixed;left:-9999px";
+        document.body.append(field);
+        field.select();
+        let copied = false;
+        try { copied = document.execCommand("copy"); } catch {}
+        field.remove();
+        previousFocus?.focus();
+        if (!copied) {
+          toast("复制失败，请手动复制。");
+          return;
+        }
+      }
+      toast("已复制");
+    }
+
+    async function generateSyncCode(button) {
+      const status = syncField("syncPairStatus");
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        const data = await api("/api/sync/pairing-code", {
+          method: "POST",
+          body: JSON.stringify({ ttl_seconds: 300, label: "" }),
+        });
+        if (!data.ok || !data.code) throw new Error("未收到配对码");
+        const expiresAt = Date.parse(data.expires_at);
+        syncState.pairing = {
+          code: data.code,
+          expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + (data.ttl_seconds || 300) * 1000,
+        };
+        renderSyncPairing();
+      } catch (error) {
+        status.textContent = "生成配对码失败 · " + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function activeSyncCode() {
+      const pair = syncState.pairing;
+      return pair?.expiresAt > Date.now() ? pair.code : "";
+    }
+
+    function renderSyncPairing() {
+      const code = activeSyncCode();
+      const mobile = new URL("/m", syncField("syncAddress").value || location.origin);
+      if (code) mobile.searchParams.set("pair", code);
+      // The local launch uses the existing origin so it also works before changing the bind address.
+      syncField("syncMobileLink").href = code ? "/m?pair=" + encodeURIComponent(code) : "/m";
+      syncField("syncPairBody").hidden = !syncState.pairing;
+      syncField("syncPairCode").textContent = code;
+      syncField("syncPairLink").value = code ? mobile.href : "";
+      syncField("syncCopyPairLink").disabled = !code;
+      const canvas = syncField("syncQr");
+      canvas.hidden = true;
+      syncField("syncQrStatus").textContent = "";
+      if (code) {
+        const modules = encodeSyncQr(mobile.href);
+        if (modules) {
+          const scale = 5;
+          canvas.width = canvas.height = (modules.length + 8) * scale;
+          const context = canvas.getContext("2d");
+          if (context) {
+            context.fillStyle = "#fff";
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.fillStyle = "#000";
+            modules.forEach((row, y) => row.forEach((dark, x) => {
+              if (dark) context.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+            }));
+            canvas.hidden = false;
+          }
+        } else {
+          syncField("syncQrStatus").textContent = "地址过长，请复制配对链接或选择较短的地址。";
+        }
+      }
+      updateSyncCountdown();
+      renderSyncGuide();
+    }
+
+    function updateSyncCountdown() {
+      if (!syncState.pairing) return;
+      const seconds = Math.max(0, Math.ceil((syncState.pairing.expiresAt - Date.now()) / 1000));
+      const countdown = syncField("syncPairCountdown");
+      if (!seconds) {
+        countdown.textContent = "配对码已过期，请重新生成。";
+        if (syncField("syncPairLink").value) renderSyncPairing();
+        return;
+      }
+      countdown.textContent = "剩余 " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0") + " · 单次使用";
+    }
+
+    function renderSyncGuide() {
+      const server = syncField("syncAddress").value || location.origin;
+      const code = activeSyncCode() || "<配对码>";
+      const flags = `--server "${server}" --pair "${code}"`;
+      const heartbeat = JSON.stringify({
+        device_id: "<配对返回的 device_id>",
+        name: "我的 iPhone",
+        device_type: "ios_shortcut",
+        platform: "iOS",
+        status: "active",
+        battery_pct: 75,
+        charging: false,
+      }, null, 2);
+      const guides = {
+        desktop: ["在仓库根目录运行。首次使用请先安装 requests。", `python probe_pc/universal_probe.py ${flags}`],
+        android: ["安装 Termux:API 应用，将 universal_probe.py 放到 Termux 当前目录后运行。", `pkg install python termux-api && python -m pip install requests && python universal_probe.py ${flags}`],
+        ios: ["在快捷指令中使用「获取 URL 内容」。先配对一次，将返回的 device_token 和 device_id 用于后续的心跳请求。", [
+          `POST ${server}/api/sync/pair`,
+          "Content-Type: application/json",
+          JSON.stringify({ code, name: "我的 iPhone", device_type: "ios_shortcut", platform: "iOS" }, null, 2),
+          "",
+          `POST ${server}/api/devices/heartbeat`,
+          "Authorization: Bearer <配对返回的 device_token>",
+          "Content-Type: application/json",
+          heartbeat,
+        ].join("\n")],
+        mobile: ["在手机浏览器打开链接完成配对，可用浏览器菜单添加到主屏幕。", `${server}/m?pair=${code}`],
+      };
+      const [hint, content] = guides[syncState.guide];
+      syncField("syncGuideHint").textContent = hint;
+      syncField("syncGuideText").textContent = content;
+    }
+
+    syncField("syncGuideTabs").addEventListener("click", event => {
+      const button = event.target.closest("[data-guide]");
+      if (!button) return;
+      syncState.guide = button.dataset.guide;
+      for (const tab of syncField("syncGuideTabs").querySelectorAll("[data-guide]")) {
+        tab.setAttribute("aria-pressed", String(tab === button));
+      }
+      renderSyncGuide();
+    });
+
+    // QR Model 2, byte mode, error correction L and mask 0, versions 2–6.
+    function encodeSyncQr(text) {
+      const bytes = new TextEncoder().encode(text);
+      const configs = [
+        { version: 2, data: 34, ecc: 10, blocks: 1 },
+        { version: 3, data: 55, ecc: 15, blocks: 1 },
+        { version: 4, data: 80, ecc: 20, blocks: 1 },
+        { version: 5, data: 108, ecc: 26, blocks: 1 },
+        { version: 6, data: 136, ecc: 18, blocks: 2 },
+      ];
+      const config = configs.find(item => bytes.length <= item.data - 2);
+      if (!config) return null;
+
+      const bits = [];
+      const write = (value, length) => {
+        for (let bit = length - 1; bit >= 0; bit--) bits.push((value >>> bit) & 1);
+      };
+      write(4, 4);
+      write(bytes.length, 8);
+      for (const byte of bytes) write(byte, 8);
+      write(0, 4);
+      const data = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        data.push(bits.slice(i, i + 8).reduce((value, bit) => (value << 1) | bit, 0));
+      }
+      for (let pad = 0; data.length < config.data; pad++) data.push(pad % 2 ? 0x11 : 0xec);
+
+      const multiply = (left, right) => {
+        let value = 0;
+        while (right) {
+          if (right & 1) value ^= left;
+          left = (left << 1) ^ (left & 0x80 ? 0x11d : 0);
+          right >>>= 1;
+        }
+        return value;
+      };
+      // Build the monic Reed–Solomon generator with roots alpha^0 through alpha^(ecc-1).
+      let generator = [1];
+      for (let i = 0, root = 1; i < config.ecc; i++, root = multiply(root, 2)) {
+        const next = new Uint8Array(generator.length + 1);
+        generator.forEach((value, index) => {
+          next[index] ^= value;
+          next[index + 1] ^= multiply(value, root);
+        });
+        generator = next;
+      }
+      const blockSize = config.data / config.blocks;
+      const blocks = Array.from({ length: config.blocks }, (_, index) => data.slice(index * blockSize, (index + 1) * blockSize));
+      const parity = blocks.map(block => {
+        const remainder = new Uint8Array(blockSize + config.ecc);
+        remainder.set(block);
+        for (let i = 0; i < blockSize; i++) {
+          const factor = remainder[i];
+          generator.forEach((value, offset) => { remainder[i + offset] ^= multiply(factor, value); });
+        }
+        return remainder.slice(blockSize);
+      });
+      bits.length = 0;
+      for (const group of [blocks, parity]) {
+        for (let column = 0; column < group[0].length; column++) {
+          for (const block of group) write(block[column], 8);
+        }
+      }
+
+      const size = config.version * 4 + 17;
+      const modules = Array.from({ length: size }, () => Array(size).fill(null));
+      for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]]) {
+        for (let dy = -4; dy <= 4; dy++) {
+          for (let dx = -4; dx <= 4; dx++) {
+            const row = modules[cy + dy];
+            const x = cx + dx;
+            const distance = Math.max(Math.abs(dx), Math.abs(dy));
+            if (row && x >= 0 && x < size) row[x] = distance !== 2 && distance !== 4;
+          }
+        }
+      }
+      for (let i = 8; i < size - 8; i++) modules[6][i] = modules[i][6] = i % 2 === 0;
+      const center = size - 7;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          modules[center + dy][center + dx] = Math.max(Math.abs(dx), Math.abs(dy)) !== 1;
+        }
+      }
+
+      // 0x77c4 is the BCH-protected and masked format word for level L / mask 0.
+      const format = bit => Boolean((0x77c4 >>> bit) & 1);
+      for (let i = 0; i < 6; i++) modules[i][8] = format(i);
+      modules[7][8] = format(6);
+      modules[8][8] = format(7);
+      modules[8][7] = format(8);
+      for (let i = 9; i < 15; i++) modules[8][14 - i] = format(i);
+      for (let i = 0; i < 8; i++) modules[8][size - 1 - i] = format(i);
+      for (let i = 8; i < 15; i++) modules[size - 15 + i][8] = format(i);
+      modules[size - 8][8] = true;
+
+      let bit = 0;
+      let up = true;
+      for (let right = size - 1; right > 0; right -= 2) {
+        if (right === 6) right--;
+        for (let row = 0; row < size; row++) {
+          const y = up ? size - 1 - row : row;
+          for (const x of [right, right - 1]) {
+            if (modules[y][x] === null) modules[y][x] = Boolean(bits[bit++]) !== ((x + y) % 2 === 0);
+          }
+        }
+        up = !up;
+      }
+      return modules;
+    }
+
+    function renderSyncDevices(devices) {
+      const online = devices.filter(device => device.online && !device.revoked).length;
+      const badge = syncField("navSyncBadge");
+      badge.textContent = online;
+      badge.setAttribute("aria-label", online + " 台设备在线");
+      badge.style.display = "inline-flex";
+      if (!syncViewActive()) return;
+
+      const types = {
+        windows_pc: "Windows", mac_pc: "macOS", linux_pc: "Linux",
+        android_termux: "Android · Termux", mobile_web: "手机浏览器", ios_shortcut: "iOS 快捷指令",
+      };
+      syncField("syncDevices").innerHTML = devices.map(device => {
+        const name = device.name || device.device_id;
+        const type = Object.hasOwn(types, device.device_type) ? types[device.device_type] : device.device_type;
+        const active = device.online && !device.revoked;
+        const status = device.revoked ? "已吊销" : active ? "在线"
+          : device.seconds_ago == null ? "离线" : device.seconds_ago + "秒前";
+        const activity = [device.current_app, device.window_title].filter(Boolean).join(" · ") || device.location_hint;
+        const metadata = [
+          device.battery_pct == null ? "" : `电量 ${device.battery_pct}%`,
+          device.charging ? "⚡充电中" : "",
+          device.network || "",
+        ].filter(Boolean).join(" · ");
+        return `<div class="service-row sync-device" data-device="${escapeHtml(device.device_id)}">
+          <div>
+            <div class="service-info">
+              <span class="dot${active ? " on" : ""}"></span>
+              <strong>${escapeHtml(name)}</strong>
+              <span class="chip">${escapeHtml(type || device.platform || "设备")}</span>
+              <span class="service-meta">${escapeHtml(status)}</span>
+            </div>
+            ${activity ? `<p class="service-meta">${escapeHtml(activity)}</p>` : ""}
+            ${metadata ? `<p class="service-meta">${escapeHtml(metadata)}</p>` : ""}
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn sm" data-device-action="revoke" ${device.revoked ? "disabled" : ""}>吊销令牌</button>
+            <button type="button" class="btn sm danger" data-device-action="delete">删除</button>
+          </div>
+        </div>`;
+      }).join("") || '<p class="service-meta">暂无已登记设备。</p>';
+    }
+
+    let syncDevicesRequest = 0;
+    async function refreshSyncDevices(showError = false) {
+      const request = ++syncDevicesRequest;
+      const status = syncField("syncDevicesStatus");
+      try {
+        const { devices } = await api("/api/devices");
+        if (request !== syncDevicesRequest) return;
+        syncState.devicesReady = true;
+        renderSyncDevices(devices);
+        status.textContent = "";
+      } catch (error) {
+        if (showError && request === syncDevicesRequest) status.textContent = "读取设备失败 · " + error.message;
+      }
+    }
+
+    const syncDeviceActions = new Set();
+    syncField("syncDevices").addEventListener("click", async event => {
+      const button = event.target.closest("[data-device-action]");
+      if (!button) return;
+      const row = button.closest("[data-device]");
+      const id = row.dataset.device;
+      const revoke = button.dataset.deviceAction === "revoke";
+      const label = revoke ? "吊销令牌" : "删除设备";
+      if (syncDeviceActions.has(id) || !confirm(`确定${label}「${row.querySelector("strong").textContent}」？`)) return;
+      syncDeviceActions.add(id);
+      button.disabled = true;
+      try {
+        await api("/api/devices/" + encodeURIComponent(id) + (revoke ? "/revoke" : ""), {
+          method: revoke ? "POST" : "DELETE",
+        });
+        toast(revoke ? "令牌已吊销" : "设备已删除");
+        await refreshSyncDevices(true);
+      } catch (error) {
+        toast(label + "失败 · " + error.message);
+      } finally {
+        syncDeviceActions.delete(id);
+        button.disabled = false;
+      }
+    });
+
+    async function exportSyncSnapshot(button) {
+      const status = syncField("syncSnapshotStatus");
+      button.disabled = true;
+      status.textContent = "";
+      try {
+        const response = await fetch("/api/sync/snapshot", { cache: "no-store" });
+        if (!response.ok) {
+          const error = await response.json().catch(() => ({}));
+          throw new Error(error.detail || response.status);
+        }
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = `yui-snapshot-${new Date().toISOString().slice(0, 10)}.json`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      } catch (error) {
+        status.textContent = "导出失败 · " + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function importSyncSnapshot(button) {
+      const input = syncField("syncSnapshotFile");
+      const status = syncField("syncSnapshotStatus");
+      const file = input.files[0];
+      if (!file) {
+        status.textContent = "请选择 JSON 快照。";
+        return;
+      }
+      input.disabled = button.disabled = true;
+      status.textContent = "正在导入…";
+      try {
+        const snapshot = JSON.parse(await file.text());
+        if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("快照应为 JSON 对象");
+        const result = await api("/api/sync/snapshot/import", { method: "POST", body: JSON.stringify(snapshot) });
+        if (!result.ok) throw new Error("服务器未确认导入");
+        const counts = Object.entries(result.imported || {}).map(([type, count]) => `${type} ${count}`);
+        input.value = "";
+        status.textContent = counts.length ? "快照已导入 · " + counts.join(" · ") : "快照已导入。";
+        scheduleSyncChat();
+        if (syncField("tab-memory").classList.contains("active")) void loadMemories();
+      } catch (error) {
+        status.textContent = "导入失败 · " + error.message;
+      } finally {
+        input.disabled = button.disabled = false;
+      }
+    }
+
+    let syncChatTimer;
+    function scheduleSyncChat() {
+      if (!state.chatLoaded && !syncField("tab-chat").classList.contains("active")) return;
+      state.chatSyncPending = true;
+      if (state.sendingChat || syncChatTimer) return;
+      syncChatTimer = setTimeout(() => {
+        syncChatTimer = null;
+        if (state.sendingChat) return;
+        state.chatSyncPending = false;
+        void loadChatHistory(true);
+      }, 120);
+    }
+
+    let syncDevicesTimer;
+    function scheduleSyncDevices() {
+      if (syncDevicesTimer) return;
+      syncDevicesTimer = setTimeout(() => {
+        syncDevicesTimer = null;
+        void refreshSyncDevices();
+      }, 180);
+    }
+
+    function connectConsoleSyncEvents() {
+      if (typeof EventSource === "undefined") return;
+      let delay = 2000;
+      let connected = false;
+      function connect() {
+        const stream = new EventSource("/api/sync/events");
+        stream.onopen = () => {
+          if (connected) scheduleSyncChat();
+          connected = true;
+          delay = 2000;
+          scheduleSyncDevices();
+        };
+        stream.onerror = () => {
+          stream.close();
+          setTimeout(connect, delay);
+          delay = Math.min(delay * 2, 60000);
+        };
+        stream.addEventListener("chat_message", scheduleSyncChat);
+        stream.addEventListener("device_update", scheduleSyncDevices);
+        stream.addEventListener("emotion_update", () => {
+          if (syncField("tab-dashboard").classList.contains("active")) void refreshStatus();
+        });
+      }
+      connect();
+    }
+
+    renderSyncAddresses();
+    connectConsoleSyncEvents();
+    setInterval(updateSyncCountdown, 1000);
+    void refreshSyncDevices();
+    setInterval(() => {
+      if (syncState.devicesReady || syncViewActive()) scheduleSyncDevices();
+    }, 15000);
 
     (async function init() {
       await loadAllConfig();

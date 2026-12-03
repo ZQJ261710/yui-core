@@ -2,8 +2,11 @@ import json
 import math
 import os
 import re
+import secrets
+import socket
 import uuid
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -13,6 +16,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = DATA_DIR / "webui_config.json"
 ENV_PATH = PROJECT_ROOT / ".env"
 DEFAULT_TTS_VOICE = "zh-CN-XiaoyiNeural"
+_config_lock = RLock()
 
 LLM_KEY_CANDIDATES = {
     "api_key": ("LLM_API_KEY", "OPENAI_API_KEY", "API_KEY"),
@@ -96,6 +100,26 @@ DSH_PET_DEFAULTS = {
     "use_lock": True,
     "speak": False,
 }
+SYNC_DEFAULTS = {
+    "enabled": False,
+    "host": "0.0.0.0",
+    "port": 8000,
+    "public_url": "",
+    "master_token": "",
+    "local_device_name": "",
+    "allow_remote_pc_tools": False,
+}
+
+
+def build_probe_env(cfg: dict[str, Any]) -> dict[str, str]:
+    sync = _normalize_sync_config(cfg.get("sync"))
+    env = {
+        "YUI_DEVICE_ID": f"pc_{socket.gethostname().lower()}",
+        "YUI_DEVICE_NAME": sync["local_device_name"],
+    }
+    if sync["master_token"]:
+        env["YUI_DEVICE_TOKEN"] = sync["master_token"]
+    return env
 
 
 def _tts_env_name(key: str) -> str:
@@ -244,6 +268,7 @@ def _default_config() -> dict[str, Any]:
         "weather": dict(WEATHER_DEFAULTS),
         "companion_fx": dict(COMPANION_FX_DEFAULTS),
         "dsh_pet": dict(DSH_PET_DEFAULTS),
+        "sync": _normalize_sync_config(None),
         "memory": {
             "enabled": True,
             "share_across_personas": False,
@@ -298,6 +323,18 @@ def _normalize_dsh_pet_config(saved: Any) -> dict[str, Any]:
     dsh_pet = _normalize_config_section(DSH_PET_DEFAULTS, saved)
     dsh_pet["base_url"] = dsh_pet["base_url"].rstrip("/") or DSH_PET_DEFAULTS["base_url"]
     return dsh_pet
+
+
+def _normalize_sync_config(saved: Any) -> dict[str, Any]:
+    sync = _normalize_config_section(SYNC_DEFAULTS, saved)
+    sync["host"] = sync["host"] or ("0.0.0.0" if sync["enabled"] else "127.0.0.1")
+    sync["local_device_name"] = sync["local_device_name"] or socket.gethostname()
+    try:
+        port = int(sync["port"])
+    except (TypeError, ValueError, OverflowError):
+        port = SYNC_DEFAULTS["port"]
+    sync["port"] = min(65535, max(1, port))
+    return sync
 
 
 def _normalize_voice_config(saved: Any) -> dict[str, Any]:
@@ -381,6 +418,11 @@ def _sync_to_env_file(cfg: dict[str, Any]) -> None:
 
 
 def load_config() -> dict[str, Any]:
+    with _config_lock:
+        return _load_config()
+
+
+def _load_config() -> dict[str, Any]:
     defaults = _default_config()
     if not CONFIG_PATH.exists():
         save_config(defaults, sync_env=False)
@@ -396,12 +438,15 @@ def load_config() -> dict[str, Any]:
         cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
         cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
         cfg["dsh_pet"] = _normalize_dsh_pet_config(cfg.get("dsh_pet"))
-        if not cfg.get("personas"):
-            cfg["personas"] = defaults["personas"]
-            cfg["active_persona_id"] = defaults["active_persona_id"]
-        return cfg
+        cfg["sync"] = _normalize_sync_config(cfg.get("sync"))
     except Exception:
         return defaults
+    if not cfg.get("personas"):
+        cfg["personas"] = defaults["personas"]
+        cfg["active_persona_id"] = defaults["active_persona_id"]
+    if cfg["sync"]["enabled"] and not cfg["sync"]["master_token"]:
+        save_config(cfg, sync_env=False)
+    return cfg
 
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
@@ -409,13 +454,30 @@ def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
     cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
     cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
     cfg["dsh_pet"] = _normalize_dsh_pet_config(cfg.get("dsh_pet"))
-    CONFIG_PATH.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    if sync_env:
-        _sync_to_env_file(cfg)
+    cfg["sync"] = _normalize_sync_config(cfg.get("sync"))
+    with _config_lock:
+        if not cfg["sync"]["master_token"] and (cfg["sync"]["enabled"] or not CONFIG_PATH.exists()):
+            cfg["sync"]["master_token"] = f"yui_master_{secrets.token_hex(12)}"
+        CONFIG_PATH.write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if sync_env:
+            _sync_to_env_file(cfg)
     return cfg
+
+
+def ensure_sync_master_token() -> str:
+    with _config_lock:
+        cfg = load_config()
+        if not cfg["sync"]["master_token"]:
+            cfg["sync"]["master_token"] = f"yui_master_{secrets.token_hex(12)}"
+            save_config(cfg, sync_env=False)
+        return cfg["sync"]["master_token"]
+
+
+def get_sync_config() -> dict[str, Any]:
+    return load_config()["sync"]
 
 
 def get_active_persona() -> dict[str, Any]:

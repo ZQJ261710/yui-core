@@ -1,11 +1,15 @@
 import asyncio
 import atexit
 import base64
+import json
 import re
-from collections import OrderedDict
+import socket
+import sqlite3
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, closing, suppress
 from datetime import datetime, timezone
+from hmac import compare_digest
 from pathlib import PureWindowsPath
 from typing import Any, Literal
 
@@ -13,12 +17,13 @@ import edge_tts
 import httpx
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from brain import (
     chat_store,
     companion_fx,
     db,
+    device_hub,
     emotion_engine,
     life_engine,
     llm,
@@ -42,12 +47,14 @@ from brain.webui_store import (
     activate_persona,
     build_dsh_pet_env,
     delete_persona,
+    ensure_sync_master_token,
     get_active_persona,
     get_agent_config,
     get_companion_fx_config,
     get_life_config,
     get_llm_pricing,
     get_memory_config,
+    get_sync_config,
     get_tts_config,
     get_weather_config,
     load_config,
@@ -56,6 +63,7 @@ from brain.webui_store import (
 )
 
 WEBUI_INDEX = PROJECT_ROOT / "webui" / "index.html"
+SYNC_COOKIE = "yui_sync_token"
 
 
 class PersonaPayload(BaseModel):
@@ -108,7 +116,74 @@ class ConfigUpdatePayload(BaseModel):
     weather: dict[str, Any] | None = None
     companion_fx: dict[str, Any] | None = None
     dsh_pet: dict[str, Any] | None = None
+    sync: dict[str, Any] | None = None
     restart_services: bool = False
+
+
+class PairingCodePayload(BaseModel):
+    ttl_seconds: int = Field(default=300, ge=1, le=3600)
+    label: str = ""
+
+
+class PairDevicePayload(BaseModel):
+    code: str | None = None
+    master_token: str | None = None
+    name: str = ""
+    device_type: str = "mobile_web"
+    platform: str = ""
+    device_id: str | None = None
+    capabilities: list[str] | None = None
+
+
+class SyncLoginPayload(BaseModel):
+    token: str = ""
+    master_token: str = ""
+    device_token: str = ""
+
+
+class DeviceHeartbeatPayload(BaseModel):
+    device_id: str | None = None
+    name: str | None = None
+    device_type: str | None = None
+    platform: str | None = None
+    status: str = "active"
+    current_app: str = ""
+    window_title: str = ""
+    battery_pct: int | None = Field(default=None, ge=0, le=100)
+    charging: bool | None = None
+    network: str = ""
+    location_hint: str = ""
+    capabilities: list[str] | None = None
+    meta: dict[str, Any] | None = None
+
+
+class SnapshotMessage(BaseModel):
+    role: str
+    content: str
+    source: str
+    created_at: str
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class SnapshotMemory(BaseModel):
+    persona_id: str
+    category: str
+    content: str
+    source_excerpt: str
+    keywords: str
+    importance: float = Field(allow_inf_nan=False)
+    strength: float = Field(allow_inf_nan=False)
+    access_count: int = Field(ge=0, le=2**63 - 1)
+    status: str
+    created_at: str
+    updated_at: str
+    last_accessed_at: str
+
+
+class SyncSnapshot(BaseModel):
+    version: Literal[1]
+    messages: list[SnapshotMessage]
+    memories: list[SnapshotMemory]
 
 
 class MemoryCreatePayload(BaseModel):
@@ -143,6 +218,329 @@ class ReminderCreatePayload(BaseModel):
 
 
 router = APIRouter(prefix="/api", tags=["webui"])
+
+
+def _is_local_request(request: Request) -> bool:
+    return device_hub.is_loopback_host(request.client.host if request.client else None)
+
+
+def sync_request_token(request: Request) -> str:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() == "bearer" and token.strip():
+        return token.strip()
+    return request.cookies.get(SYNC_COOKIE, "").strip()
+
+
+def _is_master_token(token: str, sync: dict[str, Any]) -> bool:
+    master_token = sync["master_token"]
+    return bool(master_token and compare_digest(token.encode("utf-8"), master_token.encode("utf-8")))
+
+
+def authenticate_sync_token(
+    token: str, sync: dict[str, Any]
+) -> tuple[bool, dict[str, Any] | None]:
+    token = token.strip()
+    if _is_master_token(token, sync):
+        return True, None
+    device = device_hub.verify_device_token(token)
+    return device is not None, device
+
+
+def _is_sync_admin(request: Request, sync: dict[str, Any]) -> bool:
+    return _is_local_request(request) or (
+        sync["enabled"] and _is_master_token(sync_request_token(request), sync)
+    )
+
+
+def _require_sync_admin(request: Request = None) -> None:
+    if request is None:
+        return
+    if not _is_sync_admin(request, get_sync_config()):
+        raise HTTPException(status_code=403, detail="需要在本机操作或提供主访问令牌")
+
+
+def _require_sync_access(request: Request, sync: dict[str, Any]) -> None:
+    if not sync["enabled"] and not _is_local_request(request):
+        raise HTTPException(status_code=403, detail="跨设备共享未开启")
+
+
+def _set_sync_cookie(request: Request, response: Response, token: str) -> None:
+    response.set_cookie(SYNC_COOKIE, token, httponly=True, secure=request.url.scheme == "https")
+
+
+def publish_saved_chat(message: dict[str, Any]) -> None:
+    device_hub.publish_event("chat_message", {"message": message})
+
+
+def publish_chat_by_id(message_id: int) -> None:
+    messages = chat_store.get_messages_after(message_id - 1, limit=1)
+    if messages and messages[0]["id"] == message_id:
+        publish_saved_chat(messages[0])
+
+
+def run_proactive_chime(force: bool = False, trigger_override: str = "") -> dict[str, Any]:
+    result = proactive_engine.evaluate_and_chime(force, trigger_override)
+    if result.get("message_id") is not None:
+        publish_chat_by_id(result["message_id"])
+    return result
+
+
+@router.get("/sync/info")
+def api_sync_info(request: Request, response: Response):
+    sync = get_sync_config()
+    if not _is_sync_admin(request, sync):
+        sync = {**sync, "master_token": ""}
+    lan_urls = device_hub.discover_lan_urls(sync["port"])
+    primary_url = sync["public_url"] or (lan_urls[0]["url"] if lan_urls else str(request.base_url))
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "sync": sync,
+        "lan_urls": lan_urls,
+        "primary_url": primary_url,
+        "pairing_hint": (
+            "在其他设备上打开配对链接，或输入一次性配对码。" if sync["enabled"]
+            else "其他设备接入前，请开启跨设备共享并重启 start.bat。"
+        ),
+    }
+
+
+@router.post("/sync/pairing-code")
+def api_create_pairing_code(request: Request, payload: PairingCodePayload | None = None):
+    _require_sync_admin(request)
+    payload = payload or PairingCodePayload()
+    return {"ok": True, **device_hub.create_pairing_code(payload.ttl_seconds, payload.label)}
+
+
+@router.post("/sync/pair")
+def api_pair_device(payload: PairDevicePayload, request: Request, response: Response):
+    sync = get_sync_config()
+    _require_sync_access(request, sync)
+    code = (payload.code or "").strip()
+    master_token = (payload.master_token or "").strip()
+    registration = {
+        **payload.model_dump(exclude={"code", "master_token"}),
+        "name": payload.name.strip() or "新设备",
+        "device_type": payload.device_type.strip() or "mobile_web",
+    }
+    if master_token:
+        if not _is_master_token(master_token, sync):
+            raise HTTPException(status_code=401, detail="主访问令牌无效")
+        paired = device_hub.register_device_with_master_token(**registration)
+    elif code:
+        # A pairing code cannot replace the credentials of a different device.
+        device = device_hub.verify_device_token(sync_request_token(request))
+        registration["device_id"] = device["device_id"] if device else None
+        try:
+            paired = device_hub.redeem_pairing_code(code, **registration)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail="配对码无效或已过期") from exc
+    else:
+        raise HTTPException(status_code=400, detail="需要配对码或主访问令牌")
+
+    _set_sync_cookie(request, response, paired["device_token"])
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, **paired}
+
+
+@router.get("/sync/auth/status")
+def api_sync_auth_status(request: Request, response: Response):
+    sync = get_sync_config()
+    is_local = _is_local_request(request)
+    authenticated, device = (False, None)
+    if is_local or sync["enabled"]:
+        authenticated, device = authenticate_sync_token(sync_request_token(request), sync)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "authenticated": authenticated,
+        "sync_enabled": sync["enabled"],
+        "is_local": is_local,
+        "device": device,
+    }
+
+
+@router.post("/sync/auth/login")
+def api_sync_login(request: Request, response: Response, payload: SyncLoginPayload | None = None):
+    sync = get_sync_config()
+    _require_sync_access(request, sync)
+    payload = payload or SyncLoginPayload()
+    token = (
+        payload.token or payload.master_token or payload.device_token or sync_request_token(request)
+    ).strip()
+    authenticated, device = authenticate_sync_token(token, sync)
+    if not authenticated:
+        raise HTTPException(status_code=401, detail="访问令牌无效")
+    _set_sync_cookie(request, response, token)
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, "authenticated": True, "device": device}
+
+
+@router.post("/sync/auth/logout")
+def api_sync_logout(request: Request, response: Response):
+    response.delete_cookie(SYNC_COOKIE, httponly=True, secure=request.url.scheme == "https")
+    return {"ok": True}
+
+
+@router.get("/devices")
+def api_list_devices():
+    return {"devices": device_hub.list_devices()}
+
+
+@router.post("/devices/heartbeat")
+def api_device_heartbeat(payload: DeviceHeartbeatPayload, request: Request):
+    device = getattr(request.state, "sync_device", None)
+    if _is_local_request(request):
+        token = sync_request_token(request)
+        if token:
+            authenticated, device = authenticate_sync_token(token, get_sync_config())
+            if not authenticated:
+                raise HTTPException(status_code=401, detail="访问令牌无效")
+    device_id = (payload.device_id or "").strip()
+    if device:
+        if device_id and device_id != device["device_id"]:
+            raise HTTPException(status_code=403, detail="设备令牌与设备 ID 不匹配")
+        device_id = device["device_id"]
+    if not device_id:
+        raise HTTPException(status_code=400, detail="需要设备 ID")
+
+    updated = device_hub.upsert_device_heartbeat(
+        device_id, **payload.model_dump(exclude={"device_id"})
+    )
+    if (
+        device is None and not updated["revoked"] and updated["status"] == "active"
+        and device_id in {"local_pc", f"pc_{socket.gethostname().lower()}"}
+    ):
+        db.set_user_returned(updated["last_seen"])
+    return {"ok": True, "device": updated}
+
+
+@router.post("/devices/{device_id}/revoke")
+def api_revoke_device(device_id: str, request: Request):
+    _require_sync_admin(request)
+    if not device_hub.revoke_device(device_id):
+        raise HTTPException(status_code=404, detail="设备不存在")
+    device_hub.publish_event("device_update", {"device_id": device_id})
+    return {"ok": True}
+
+
+@router.delete("/devices/{device_id}")
+def api_delete_device(device_id: str, request: Request):
+    _require_sync_admin(request)
+    if not device_hub.delete_device(device_id):
+        raise HTTPException(status_code=404, detail="设备不存在")
+    device_hub.publish_event("device_update", {"device_id": device_id})
+    return {"ok": True}
+
+
+def _can_stream_sync_events(token: str) -> bool:
+    sync = get_sync_config()
+    return sync["enabled"] and authenticate_sync_token(token, sync)[0]
+
+
+@router.get("/sync/events")
+async def api_sync_events(request: Request):
+    local = _is_local_request(request)
+    token = sync_request_token(request)
+
+    async def stream() -> AsyncIterator[str]:
+        async with aclosing(device_hub.subscribe_events()) as events:
+            pending = asyncio.create_task(anext(events))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({pending}, timeout=20)
+                    if not local and not await asyncio.to_thread(_can_stream_sync_events, token):
+                        break
+                    if not done:
+                        yield ": keepalive\n\n"
+                        continue
+                    event = pending.result()
+                    pending = asyncio.create_task(anext(events))
+                    yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            finally:
+                pending.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pending
+
+    return StreamingResponse(
+        stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _snapshot_connection() -> sqlite3.Connection:
+    memory_engine.init_memory_db()
+    chat_store.init_chat_db()
+    conn = db.get_conn()
+    conn.execute("ATTACH DATABASE ? AS chat", (str(chat_store.CHAT_DB_PATH),))
+    return conn
+
+
+@router.get("/sync/snapshot")
+def api_export_sync_snapshot(request: Request, response: Response):
+    _require_sync_admin(request)
+    with closing(_snapshot_connection()) as conn, conn:
+        conn.execute("BEGIN")
+        messages = [
+            chat_store._row_to_dict(row)
+            for row in conn.execute("SELECT * FROM chat.chat_messages ORDER BY id")
+        ]
+        memories = [dict(row) for row in conn.execute("SELECT * FROM long_term_memories ORDER BY id")]
+    response.headers["Cache-Control"] = "no-store"
+    return {"version": 1, "exported_at": db.to_iso_utc(), "messages": messages, "memories": memories}
+
+
+def _snapshot_meta(meta: dict[str, Any]) -> str:
+    return json.dumps(meta, ensure_ascii=False, sort_keys=True) if meta else ""
+
+
+def _import_snapshot_rows(
+    conn: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    rows: list[tuple],
+) -> int:
+    column_list = ", ".join(columns)
+    existing = Counter(
+        tuple(row) for row in conn.execute(f"SELECT {column_list} FROM {table}")
+    )
+    if table == "chat.chat_messages":
+        normalized = Counter()
+        for row, count in existing.items():
+            normalized[(*row[:-1], _snapshot_meta(chat_store._parse_meta(row[-1])))] += count
+        existing = normalized
+
+    # Match each existing record once so repeated identical messages still round-trip.
+    missing = []
+    for row in rows:
+        if existing[row]:
+            existing[row] -= 1
+        else:
+            missing.append(row)
+    placeholders = ", ".join("?" for _ in columns)
+    conn.executemany(f"INSERT INTO {table} ({column_list}) VALUES ({placeholders})", missing)
+    return len(missing)
+
+
+@router.post("/sync/snapshot/import")
+def api_import_sync_snapshot(payload: SyncSnapshot, request: Request):
+    _require_sync_admin(request)
+    messages = [
+        (msg.role, msg.content, msg.source, msg.created_at, _snapshot_meta(msg.meta))
+        for msg in payload.messages
+    ]
+    memories = [tuple(memory.model_dump().values()) for memory in payload.memories]
+    with closing(_snapshot_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        imported = {
+            "messages": _import_snapshot_rows(
+                conn, "chat.chat_messages", tuple(SnapshotMessage.model_fields), messages
+            ),
+            "memories": _import_snapshot_rows(
+                conn, "long_term_memories", tuple(SnapshotMemory.model_fields), memories
+            ),
+        }
+    if imported["messages"]:
+        device_hub.publish_event("chat_message", {"imported": imported["messages"]})
+    return {"ok": True, "imported": imported}
 
 
 @router.get("/stickers/{asset_path:path}")
@@ -277,7 +675,7 @@ def api_proactive_status():
 
 @router.post("/proactive/trigger")
 async def api_proactive_trigger():
-    return await asyncio.to_thread(proactive_engine.evaluate_and_chime, True, "manual")
+    return await asyncio.to_thread(run_proactive_chime, True, "manual")
 
 
 @router.get("/reminders")
@@ -502,7 +900,7 @@ async def api_approve_agent_action(action_id: int):
     }
     if attachments:
         meta["attachments"] = attachments
-    chat_store.add_message("assistant", reply, source="webui", meta=meta)
+    publish_saved_chat(chat_store.add_message("assistant", reply, source="webui", meta=meta))
     return {"ok": outcome["ok"], "action": action, "reply": reply, "attachments": attachments}
 
 
@@ -517,7 +915,7 @@ async def api_reject_agent_action(action_id: int):
 
     action = outcome["action"]
     reply = f"好的，已取消执行「{action['summary']}」。"
-    chat_store.add_message(
+    message = chat_store.add_message(
         "assistant",
         reply,
         source="webui",
@@ -531,6 +929,7 @@ async def api_reject_agent_action(action_id: int):
             ]
         },
     )
+    publish_saved_chat(message)
     return {"ok": True, "action": action, "reply": reply}
 
 
@@ -578,15 +977,22 @@ async def api_clear_logs():
 
 
 @router.get("/config")
-async def api_get_config():
+async def api_get_config(request: Request = None, response: Response = None):
+    _require_sync_admin(request)
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return load_config()
 
 
 @router.put("/config")
-async def api_update_config(payload: ConfigUpdatePayload):
-    cfg = _deep_merge(
-        load_config(), payload.model_dump(exclude_none=True, exclude={"restart_services"})
-    )
+async def api_update_config(payload: ConfigUpdatePayload, request: Request = None, response: Response = None):
+    _require_sync_admin(request)
+    updates = payload.model_dump(exclude_none=True, exclude={"restart_services"})
+    if payload.sync is not None:
+        token = payload.sync.get("master_token")
+        if not isinstance(token, str) or not token.strip():
+            updates["sync"].pop("master_token", None)
+    cfg = _deep_merge(load_config(), updates)
 
     agent_sets_vision = isinstance(payload.agent, dict) and "vision_enabled" in payload.agent
     screen_watch = payload.probe.get("screen_watch") if isinstance(payload.probe, dict) else None
@@ -599,7 +1005,9 @@ async def api_update_config(payload: ConfigUpdatePayload):
     elif screen_watch_sets_vision and not agent_sets_vision:
         cfg.setdefault("agent", {})["vision_enabled"] = bool(cfg["probe"]["screen_watch"]["use_vision"])
 
-    save_config(cfg, sync_env=True)
+    cfg = save_config(cfg, sync_env=True)
+    if cfg["sync"]["enabled"]:
+        cfg["sync"]["master_token"] = ensure_sync_master_token()
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")
 
     restarted: list[str] = []
@@ -612,6 +1020,8 @@ async def api_update_config(payload: ConfigUpdatePayload):
                 except Exception as exc:
                     process_manager.add_log(svc_name, f"[WARN] 重启失败: {exc}")
 
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     return {"ok": True, "restarted": restarted, "config": cfg}
 
 
@@ -964,6 +1374,19 @@ def register_webui(app: FastAPI) -> None:
         if not WEBUI_INDEX.exists():
             return Response("webui/index.html 未找到", status_code=404)
         return FileResponse(WEBUI_INDEX)
+
+    @app.get("/m", include_in_schema=False)
+    @app.get("/mobile", include_in_schema=False)
+    async def webui_mobile():
+        return FileResponse(WEBUI_INDEX.with_name("mobile.html"))
+
+    @app.get("/manifest.json", include_in_schema=False)
+    async def webui_manifest():
+        return FileResponse(WEBUI_INDEX.with_name("manifest.json"), media_type="application/manifest+json")
+
+    @app.get("/sw.js", include_in_schema=False)
+    async def webui_service_worker():
+        return FileResponse(WEBUI_INDEX.with_name("sw.js"), media_type="application/javascript")
 
     old_lifespan = app.router.lifespan_context
 

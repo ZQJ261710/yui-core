@@ -33,6 +33,7 @@ let isSleeping = false;
 let lastMessageId = 0;
 let lastReplyText = "";
 let pollInFlight = false;
+let pendingSyncMessageId = 0;
 let voiceSession;
 let useBrowserStt = true;
 let sttLanguage = "zh-CN";
@@ -778,6 +779,7 @@ function showMessage(msg) {
 async function pollUpdates() {
   if (pollInFlight) return;
   pollInFlight = true;
+  pendingSyncMessageId = 0;
   try {
     await withHistory(async () => {
       const previousCursor = lastMessageId;
@@ -792,7 +794,34 @@ async function pollUpdates() {
       }
       await Promise.all([refreshPending(), refreshStatus()]);
     });
-  } finally { pollInFlight = false; }
+  } finally {
+    pollInFlight = false;
+    if (pendingSyncMessageId > lastMessageId) void pollUpdates();
+  }
+}
+
+function connectChatEvents() {
+  if (typeof EventSource !== "function") return;
+  let stream;
+  try { stream = new EventSource("/api/sync/events"); } catch { return; }
+
+  // EventSource reconnects interrupted streams and stops on HTTP 401 or 403.
+  let connected = false;
+  stream.onopen = () => {
+    if (connected) void pollUpdates();
+    connected = true;
+  };
+  stream.addEventListener("chat_message", event => {
+    let data;
+    try { data = JSON.parse(event.data); } catch { return; }
+    const payload = data?.payload ?? data;
+    const message = payload?.message ?? payload;
+    if ((payload?.role ?? message?.role) !== "assistant") return;
+    const id = Number(message?.id ?? message?.message_id ?? payload?.message_id);
+    if (!Number.isSafeInteger(id) || id <= lastMessageId) return;
+    pendingSyncMessageId = Math.max(pendingSyncMessageId, id);
+    void pollUpdates();
+  });
 }
 
 function renderPendingActions(actions) {
@@ -1185,6 +1214,7 @@ withHistory(async () => {
   ]);
 });
 setInterval(pollUpdates, 3000);
+connectChatEvents();
 setInterval(pollSleepMutter, 55000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void pollUpdates();

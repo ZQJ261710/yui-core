@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0e14">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Yui">
+  <meta name="referrer" content="no-referrer">
+  <link rel="manifest" href="/manifest.json">
+  <title>Yui 随身小屋</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --surface: #131822;
+      --surface-2: #191f2c;
+      --border: rgba(255,255,255,0.08);
+      --border-strong: rgba(255,255,255,0.16);
+      --text: #f1f5f9;
+      --text-secondary: #a4afbf;
+      --accent: #6ee7b7;
+      --cyan: #38bdf8;
+      --pink: #f472b6;
+      --danger: #fca5a5;
+      --radius: 8px;
+      --mono: "Cascadia Mono", Consolas, monospace;
+      --gutter: clamp(12px, 4vw, 24px);
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { background: var(--bg); scrollbar-color: #394352 transparent; }
+    body {
+      margin: 0; color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: radial-gradient(75% 65% at 50% 0%, #131c26 0%, transparent 76%) var(--bg);
+    }
+    button, input, textarea { font: inherit; }
+    button, a { -webkit-tap-highlight-color: transparent; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 19px; line-height: 1.25; }
+    h2 { font-size: 16px; }
+    :focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; padding: 7px 11px;
+      border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2);
+      color: var(--text); text-decoration: none; font-weight: 600; cursor: pointer;
+    }
+    .button:active { border-color: var(--border-strong); }
+    .button:disabled { opacity: .46; cursor: default; }
+    .primary { color: #0a2119; background: var(--accent); border-color: transparent; }
+    .quiet { background: transparent; color: var(--text-secondary); }
+    .icon { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .icon-button { min-width: 44px; padding: 7px; }
+    .frame {
+      height: 100vh; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+    }
+    .gate { display: grid; align-items: safe center; justify-items: center; overflow: auto; }
+    .loading { color: var(--text-secondary); text-align: center; }
+    .pair-card {
+      width: min(440px, calc(100% - 2 * var(--gutter))); margin: 24px 0; padding: clamp(16px, 5vw, 26px);
+      border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface);
+    }
+    .identity { display: flex; align-items: center; gap: 11px; min-width: 0; }
+    .avatar {
+      display: grid; place-items: center; flex: 0 0 42px; height: 42px; border: 1px solid rgba(110,231,183,.27);
+      border-radius: var(--radius); color: var(--accent); background: rgba(110,231,183,.08); font: 700 20px/1 var(--mono);
+    }
+    .hint { margin-top: 5px; color: var(--text-secondary); font-size: 13px; }
+    .tabs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin: 23px 0 16px; }
+    .tabs [aria-selected="true"], .tag[aria-pressed="true"] { color: var(--accent); background: rgba(110,231,183,.08); border-color: rgba(110,231,183,.38); }
+    .field { display: grid; gap: 5px; margin-bottom: 12px; color: var(--text-secondary); }
+    .input {
+      width: 100%; min-width: 0; min-height: 44px; padding: 9px 10px; border: 1px solid var(--border-strong);
+      border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: 16px;
+    }
+    .input:focus { border-color: var(--cyan); }
+    #pair-code { font-family: var(--mono); letter-spacing: .16em; }
+    .field-action { width: 100%; }
+    .notice { color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
+    .notice:empty { display: none; }
+    .notice[data-error="true"] { color: var(--danger); }
+    .pair-card .notice { margin-top: 10px; }
+    .app {
+      display: flex; flex-direction: column; width: min(100%, 760px); margin-inline: auto;
+      border-inline: 1px solid var(--border); background: var(--bg);
+    }
+    .top { padding: 11px var(--gutter) 8px; border-bottom: 1px solid var(--border); background: var(--surface); }
+    .top-line { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .identity-text { min-width: 0; }
+    #persona-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .app-name { color: var(--text-secondary); font-size: 11px; }
+    .companion { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 7px; margin: 9px 0 3px; }
+    .chip {
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 8px; border: 1px solid var(--border);
+      border-radius: 6px; background: var(--bg); color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere;
+    }
+    .emotion { color: var(--pink); }
+    .weather { color: #7dd3fc; }
+    .dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #64748b; }
+    [data-state="online"] .dot, [data-state="active"] .dot { background: var(--accent); }
+    [data-state="waiting"] .dot, [data-state="idle"] .dot { background: #fbbf24; }
+    .top-nav { display: flex; justify-content: space-between; gap: 3px; }
+    .top-nav .button { min-width: 0; padding-inline: clamp(4px, 2vw, 10px); font-size: 12px; white-space: nowrap; }
+    .thread {
+      display: flex; flex: 1; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto;
+      overscroll-behavior-y: contain; padding: 18px var(--gutter); background: linear-gradient(180deg, #0d1119, var(--bg) 110px);
+    }
+    .empty { margin: auto; color: var(--text-secondary); text-align: center; }
+    .message { align-self: flex-start; width: fit-content; max-width: 88%; min-width: 0; }
+    .message.user { align-self: flex-end; }
+    .message-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; color: var(--text-secondary); font-size: 11px; }
+    .message.user .message-meta { justify-content: flex-end; }
+    .message-meta time { font-family: var(--mono); }
+    .bubble { padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow-wrap: anywhere; }
+    .user .bubble { background: #112021; border-color: rgba(110,231,183,.16); }
+    .bubble p { white-space: pre-wrap; }
+    .bubble img { display: block; max-width: 100%; max-height: 240px; border-radius: 4px; object-fit: contain; }
+    .bubble p + img, .bubble img + img { margin-top: 8px; }
+    .composer { padding: 9px var(--gutter) 11px; border-top: 1px solid var(--border); background: var(--surface); }
+    .composer-row { display: flex; align-items: end; gap: 6px; }
+    .composer textarea { flex: 1; min-height: 44px; max-height: min(124px, 23dvh); resize: none; line-height: 1.4; }
+    .composer .notice { margin-bottom: 7px; }
+    .voice { touch-action: none; user-select: none; -webkit-user-select: none; }
+    .voice[aria-pressed="true"] { color: var(--pink); border-color: var(--pink); background: #291c2b; }
+    .attachment { display: flex; align-items: center; gap: 9px; margin-bottom: 8px; font-size: 12px; }
+    .attachment img { width: 40px; height: 40px; border-radius: 5px; object-fit: cover; }
+    .attachment span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    audio { display: block; width: 100%; height: 36px; margin-bottom: 8px; }
+    .drawer {
+      position: fixed; inset: auto 0 0; width: min(100%, 760px); max-width: 100%; max-height: 85vh; max-height: 85dvh;
+      margin: 0 auto; padding: 0; overflow: auto; border: 1px solid var(--border-strong); border-radius: 10px 10px 0 0;
+      background: var(--surface); color: var(--text);
+    }
+    .drawer::backdrop { background: rgba(4,7,12,.72); }
+    .drawer-content { padding: 12px max(var(--gutter), env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(var(--gutter), env(safe-area-inset-left)); }
+    .drawer-head, .switch-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .switch-row { min-height: 48px; margin-top: 8px; padding: 4px 0; border-top: 1px solid var(--border); cursor: pointer; }
+    .switch {
+      appearance: none; position: relative; flex: none; width: 40px; height: 23px; margin-inline: 3px; border: 1px solid var(--border-strong);
+      border-radius: 12px; background: var(--bg); cursor: pointer;
+    }
+    .switch::before { content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: var(--text-secondary); }
+    .switch:checked { background: rgba(110,231,183,.15); border-color: var(--accent); }
+    .switch:checked::before { left: 20px; background: var(--accent); }
+    .probe-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; margin: 10px 0 16px; background: var(--border); }
+    .probe-details div { padding: 8px 10px; background: var(--bg); }
+    .probe-details dt { font-size: 11px; color: var(--text-secondary); }
+    .probe-details dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+    #probe-notice { margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <main class="frame gate" id="gate">
+    <p class="loading" id="auth-loading" role="status">正在检查配对状态…</p>
+    <section class="pair-card" id="pair-card" aria-labelledby="pair-title" hidden>
+      <div class="identity">
+        <span class="avatar" aria-hidden="true">Y</span>
+        <div><h1 id="pair-title">Yui 随身小屋</h1><p class="hint" id="pair-hint">用桌面台生成的配对码连接此设备。</p></div>
+      </div>
+      <div class="tabs" role="tablist" aria-label="连接方式">
+        <button class="button quiet" id="code-tab" role="tab" type="button" aria-selected="true" aria-controls="code-field">6 位配对码</button>
+        <button class="button quiet" id="master-tab" role="tab" type="button" aria-selected="false" aria-controls="master-field" tabindex="-1">主访问令牌</button>
+      </div>
+      <form id="pair-form">
+        <div class="field" id="code-field" role="tabpanel" aria-labelledby="code-tab">
+          <label for="pair-code">配对码</label>
+          <input class="input" id="pair-code" maxlength="6" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required>
+        </div>
+        <div class="field" id="master-field" role="tabpanel" aria-labelledby="master-tab" hidden>
+          <label for="master-token">主访问令牌</label>
+          <input class="input" id="master-token" type="password" autocomplete="off" required disabled>
+        </div>
+        <label class="field">设备名称 <input class="input" id="pair-name" maxlength="64" autocomplete="off" required></label>
+        <button class="button primary field-action" id="pair-submit" type="submit">连接设备</button>
+        <button class="button quiet field-action" id="keep-session" type="button" hidden>继续使用当前配对</button>
+        <p class="notice" id="pair-notice" role="status"></p>
+      </form>
+    </section>
+  </main>
+
+  <main class="frame app" id="app" hidden>
+    <header class="top">
+      <div class="top-line">
+        <div class="identity">
+          <span class="avatar" id="persona-avatar" aria-hidden="true">Y</span>
+          <div class="identity-text"><p class="app-name">Yui 随身小屋</p><h1 id="persona-name">Yui</h1></div>
+        </div>
+        <span class="chip" id="connection" role="status"><span class="dot" aria-hidden="true"></span><span id="connection-text">连接中</span></span>
+      </div>
+      <div class="companion">
+        <span class="chip emotion" id="emotion">心情待同步</span>
+        <span class="chip weather" id="weather">天气待同步</span>
+        <span class="chip" id="probe-indicator"><span class="dot" aria-hidden="true"></span><span id="probe-indicator-text">探针待连接</span></span>
+      </div>
+      <nav class="top-nav" aria-label="快捷操作">
+        <a class="button quiet" href="/live2d">Live2D</a>
+        <a class="button quiet" href="/">桌面台</a>
+        <button class="button quiet" id="open-probe" type="button" aria-haspopup="dialog">探针面板</button>
+        <button class="button quiet" id="logout" type="button">退出配对</button>
+      </nav>
+    </header>
+
+    <section class="thread" id="thread" role="log" aria-label="聊天消息" tabindex="0">
+      <p class="empty" id="empty-thread">正在同步聊天记录…</p>
+    </section>
+
+    <form class="composer" id="composer">
+      <p class="notice" id="chat-notice" role="status"></p>
+      <audio id="reply-audio" controls aria-label="Yui 的语音回复" hidden></audio>
+      <div class="attachment" id="attachment" hidden>
+        <img id="image-preview" alt="待发送的图片"><span id="image-name"></span>
+        <button class="button quiet" id="remove-image" type="button">移除</button>
+      </div>
+      <input id="image-file" type="file" accept="image/*" capture hidden>
+      <div class="composer-row">
+        <button class="button icon-button" id="attach-image" type="button" aria-label="添加图片" title="添加图片">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 4-4 3 3 4-5 5 6"/></svg>
+        </button>
+        <textarea class="input" id="message-input" rows="1" placeholder="给 Yui 发消息…" aria-label="消息"></textarea>
+        <button class="button icon-button voice" id="voice" type="button" aria-label="语音，轻点开始或按住说话" aria-pressed="false" title="轻点开始或按住说话">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-3 0h6"/></svg>
+        </button>
+        <button class="button primary" id="send" type="submit">发送</button>
+      </div>
+    </form>
+  </main>
+
+  <dialog class="drawer" id="probe-drawer" aria-labelledby="probe-title">
+    <div class="drawer-content">
+      <div class="drawer-head"><h2 id="probe-title">手机探针</h2><form method="dialog"><button class="button quiet">关闭</button></form></div>
+      <label class="switch-row">自动上报设备状态 <input class="switch" id="probe-enabled" type="checkbox" role="switch"></label>
+      <dl class="probe-details">
+        <div><dt>电池</dt><dd id="battery">未知</dd></div>
+        <div><dt>网络</dt><dd id="network">未知</dd></div>
+        <div><dt>页面</dt><dd id="visibility">前台</dd></div>
+        <div><dt>平台</dt><dd id="platform">未知</dd></div>
+      </dl>
+      <h2>当前情境</h2>
+      <div class="tags" id="probe-tags" aria-label="情境标签">
+        <button class="button tag" type="button" aria-pressed="false" data-tag="通勤路上">通勤路上</button>
+        <button class="button tag" type="button" aria-pressed="false" data-tag="在外面">在外面</button>
+        <button class="button tag" type="button" aria-pressed="false" data-tag="工作中">工作中</button>
+        <button class="button tag" type="button" aria-pressed="false" data-tag="摸鱼中">摸鱼中</button>
+        <button class="button tag" type="button" aria-pressed="false" data-tag="准备睡觉">准备睡觉</button>
+        <button class="button tag" type="button" aria-pressed="false" data-tag="custom">自定义…</button>
+      </div>
+      <form class="field" id="custom-context" hidden>
+        <label for="context-input">自定义情境</label><input class="input" id="context-input" maxlength="80" placeholder="输入当前情境">
+        <button class="button" type="submit">应用</button>
+      </form>
+      <button class="button primary field-action" id="report-now" type="button">立即上报</button>
+      <p class="notice" id="probe-notice" role="status"></p>
+      <label class="switch-row">自动播放语音对话回复 <input class="switch" id="auto-tts" type="checkbox" role="switch"></label>
+    </div>
+  </dialog>
+
+  <script>
+    'use strict';
+
+    const $ = id => document.getElementById(id);
+    const capabilities = ['chat', 'voice', 'probe'];
+    const client = {
+      id: localStorage.getItem('yui_mobile_device_id') || '',
+      token: localStorage.getItem('yui_mobile_token') || '',
+      name: localStorage.getItem('yui_mobile_device_name') || ''
+    };
+    const platform = navigator.userAgentData?.platform || navigator.platform || '';
+    const userAgent = navigator.userAgent;
+    const model = /iPhone/i.test(userAgent) ? 'iPhone'
+      : /iPad/i.test(userAgent) || (platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad'
+      : /Android/i.test(userAgent) ? 'Android' : '手机';
+    const defaultName = `${model} · 浏览器`;
+    const url = new URL(location.href);
+    const linkCode = (url.searchParams.get('pair') || '').trim().toUpperCase();
+    let active = false;
+    let session = 0;
+    let canKeepSession = false;
+    let authMode = 'code';
+
+    function notice(id, text = '', error = false) {
+      const element = $(id);
+      element.textContent = text;
+      element.dataset.error = String(error);
+    }
+
+    function saveDevice(device, token) {
+      client.id = device.device_id || client.id;
+      client.name = device.name || client.name || defaultName;
+      client.token = token ?? client.token;
+      localStorage.setItem('yui_mobile_device_id', client.id);
+      localStorage.setItem('yui_mobile_device_name', client.name);
+      localStorage.setItem('yui_mobile_token', client.token);
+    }
+
+    async function request(path, { method = 'GET', json, body, raw, keepalive, signal } = {}) {
+      const headers = new Headers();
+      if (client.token) headers.set('Authorization', `Bearer ${client.token}`);
+      if (json !== undefined) {
+        headers.set('Content-Type', 'application/json');
+        body = JSON.stringify(json);
+      }
+      const response = await fetch(path, { method, headers, body, keepalive, signal, credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) {
+        if (response.status === 401) throw new HttpError(401, '身份验证失败，请检查配对码或重新配对。');
+        if (response.status === 403) throw new HttpError(403, '服务器拒绝了访问，请检查同步设置或权限。');
+        const detail = (await response.json().catch(() => null))?.detail;
+        const message = typeof detail === 'string' && /[\u3400-\u9fff]/u.test(detail) ? detail : `请求失败（${response.status}）。`;
+        throw new HttpError(response.status, message);
+      }
+      if (raw) return response;
+      return response.status === 204 ? {} : response.json();
+    }
+
+    class HttpError extends Error {
+      constructor(status, message) {
+        super(message);
+        this.status = status;
+      }
+    }
+
+    function networkMessage(error) {
+      return error instanceof HttpError ? error.message : '无法连接到 Yui，请检查网络后重试。';
+    }
+
+    function forgetPairLink(code) {
+      if (code) sessionStorage.setItem('yui_mobile_used_pair_code', code);
+      if (!url.searchParams.has('pair')) return;
+      url.searchParams.delete('pair');
+      history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+    }
+
+    function selectAuthMode(mode, focus = false) {
+      authMode = mode;
+      for (const [modeName, input] of [['code', 'pair-code'], ['master', 'master-token']]) {
+        const selected = modeName === mode;
+        $(`${modeName}-tab`).setAttribute('aria-selected', String(selected));
+        $(`${modeName}-tab`).tabIndex = selected ? 0 : -1;
+        $(`${modeName}-field`).hidden = !selected;
+        $(input).disabled = !selected;
+      }
+      notice('pair-notice');
+      if (focus) $(`${mode}-tab`).focus();
+    }
+
+    $('code-tab').addEventListener('click', () => selectAuthMode('code'));
+    $('master-tab').addEventListener('click', () => selectAuthMode('master'));
+    $('.unused');
+    $('code-tab').parentElement.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const mode = event.key === 'Home' ? 'code' : event.key === 'End' ? 'master' : authMode === 'code' ? 'master' : 'code';
+      selectAuthMode(mode, true);
+    });
+
+    function showGate(message = '', error = false) {
+      active = false;
+      session += 1;
+      stopSync();
+      cancelVoice();
+      stopAudio();
+      if ($('probe-drawer').open) $('probe-drawer').close();
+      $('app').hidden = true;
+      $('gate').hidden = false;
+      $('auth-loading').hidden = true;
+      $('pair-card').hidden = false;
+      $('keep-session').hidden = !canKeepSession;
+      $('pair-name').value = client.name || defaultName;
+      $('pair-code').value = url.searchParams.has('pair') && /^[A-Z0-9]{6}$/.test(linkCode) ? linkCode : '';
+      $('master-token').value = '';
+      selectAuthMode('code');
+      $('pair-hint').textContent = $('pair-code').value ? '配对码已填入，点击下方按钮连接。' : '用桌面台生成的配对码连接此设备。';
+      notice('pair-notice', message, error);
+    }
+
+    function openApp() {
+      active = true;
+      session += 1;
+      $('gate').hidden = true;
+      $('app').hidden = false;
+      $('logout').disabled = false;
+      messages = [];
+      sendContext = null;
+      $('message-input').value = '';
+      resizeInput();
+      clearAttachment();
+      notice('chat-notice');
+      notice('probe-notice');
+      $('persona-name').textContent = 'Yui';
+      $('persona-avatar').textContent = 'Y';
+      $('emotion').textContent = '心情待同步';
+      $('emotion').removeAttribute('title');
+      $('weather').textContent = '天气待同步';
+      $('empty-thread').textContent = '正在同步聊天记录…';
+      renderMessages(true);
+      updateComposer();
+      updateProbe();
+      fetchStatus();
+      fetchHistory();
+      connectEvents();
+      heartbeat();
+      heartbeatTimer = setInterval(heartbeat, 30000);
+    }
+
+    function expireSession() {
+      canKeepSession = false;
+      showGate('配对已失效，请重新连接设备。', true);
+    }
+
+    $('keep-session').addEventListener('click', () => {
+      forgetPairLink();
+      openApp();
+    });
+
+    $('pair-form').addEventListener('submit', async event => {
+      event.preventDefault();
+      const mode = authMode;
+      const code = mode === 'code' ? $('pair-code').value.trim().toUpperCase() : '';
+      const masterToken = mode === 'master' ? $('master-token').value.trim() : '';
+      const name = $('pair-name').value.trim() || defaultName;
+      if (mode === 'code' && !/^[A-Z0-9]{6}$/.test(code)) {
+        notice('pair-notice', '请输入 6 位字母或数字组成的配对码。', true);
+        return;
+      }
+      if (mode === 'master' && !masterToken) {
+        notice('pair-notice', '请输入主访问令牌。', true);
+        return;
+      }
+      for (const id of ['pair-submit', 'keep-session', 'code-tab', 'master-tab']) $(id).disabled = true;
+      notice('pair-notice', '正在连接设备…');
+      try {
+        const data = await request('/api/sync/pair', { method: 'POST', json: {
+          code, master_token: masterToken, name, device_type: 'mobile_web', platform,
+          device_id: client.id || null, capabilities
+        } });
+        if (!data.ok || !data.device_id || !data.device_token) throw new HttpError(400, '配对未完成，请检查桌面台的同步设置。');
+        saveDevice({ ...data.device, device_id: data.device_id, name: data.device?.name || name }, data.device_token);
+        sessionStorage.removeItem('yui_mobile_logged_out');
+        $('master-token').value = '';
+        forgetPairLink(code);
+        openApp();
+      } catch (error) {
+        const message = error.status === 401 || error.status === 403
+          ? (mode === 'code' ? '配对码无效、已过期或同步尚未启用。请在桌面台检查同步设置并生成新码。'
+                             : '主访问令牌无效或同步尚未启用。请在桌面台检查同步设置和令牌。')
+          : networkMessage(error);
+        notice('pair-notice', message, true);
+      } finally {
+        for (const id of ['pair-submit', 'keep-session', 'code-tab', 'master-tab']) $(id).disabled = false;
+      }
+    });
+
+    $('logout').addEventListener('click', async () => {
+      $('logout').disabled = true;
+      try {
+        await request('/api/sync/auth/logout', { method: 'POST' });
+      } catch (error) {
+        if (error.status !== 401) {
+          notice('chat-notice', `退出配对失败。${networkMessage(error)}`, true);
+          $('logout').disabled = false;
+          return;
+        }
+      }
+      client.token = '';
+      localStorage.removeItem('yui_mobile_token');
+      sessionStorage.setItem('yui_mobile_logged_out', '1');
+      canKeepSession = false;
+      forgetPairLink();
+      messages = [];
+      renderMessages(true);
+      clearAttachment();
+      $('message-input').value = '';
+      showGate('已退出配对。');
+    });
+
+    async function initialize() {
+      try {
+        const data = await request('/api/sync/auth/status', { signal: AbortSignal.timeout?.(8000) });
+        canKeepSession = Boolean(data.authenticated) && !sessionStorage.getItem('yui_mobile_logged_out');
+        if (canKeepSession && data.device?.device_id) saveDevice(data.device);
+        const newLink = linkCode && linkCode !== sessionStorage.getItem('yui_mobile_used_pair_code');
+        if (canKeepSession && !newLink) {
+          forgetPairLink();
+          openApp();
+        } else {
+          const warning = !data.sync_enabled && !data.is_local ? '桌面台尚未启用设备同步。' : '';
+          showGate(warning, Boolean(warning));
+        }
+      } catch (error) {
+        if (!error.status && client.token && !linkCode) openApp();
+        else showGate(networkMessage(error), true);
+      }
+    }
+  </script>
+</body>
+</html>
