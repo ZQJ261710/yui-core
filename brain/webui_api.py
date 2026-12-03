@@ -38,9 +38,11 @@ from brain import (
     weather_engine,
 )
 from brain.computer_use import computer_use_engine
+from brain.cyber import inner_mind
 from brain.live2d import register_live2d
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
+from brain.routes import cyber_routes
 from brain.screen_watcher import get_foreground_window, screen_watcher
 from brain.tts import synthesize_gemini_audio
 from brain.tunnel_manager import tunnel_manager
@@ -255,6 +257,7 @@ class ComputerUseConfirmPayload(BaseModel):
 
 
 router = APIRouter(prefix="/api", tags=["webui"])
+router.include_router(cyber_routes.router)
 
 
 def _is_local_request(request: Request) -> bool:
@@ -715,6 +718,9 @@ async def api_status():
     mem_stats = memory_engine.get_memory_stats(
         active["id"], share_across_personas=mem_cfg["share_across_personas"]
     )
+    snap = inner_mind.get_mind_snapshot(active["id"])
+    habitat = snap["habitat"]
+    mind_state = snap["mind_state"]
     return {
         "brain": {"running": True, "label": "Yui 大脑核心"},
         "services": process_manager.status_all(),
@@ -730,6 +736,16 @@ async def api_status():
             "config": get_life_config(),
         },
         "emotion": emotion_engine.get_emotion_state(active["id"]),
+        "cyber": {
+            "room_id": habitat["room_id"],
+            "room_name": habitat["room_name"],
+            "atmosphere": habitat["atmosphere"],
+            "sensation_line": habitat["sensation_line"],
+            "inner_feeling": mind_state["inner_feeling"],
+            "attention_focus": mind_state["attention_focus"],
+            "unshared_discoveries_count": snap["unshared_discoveries_count"],
+            "impressions_count": len(snap["impressions"]),
+        },
         "bond_summary": bond_engine.get_bond_summary(active["id"]),
         "memory": {
             "stats": mem_stats,

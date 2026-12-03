@@ -739,35 +739,82 @@ const bondClose = byId("bond-modal-close");
 const bondBackdrop = byId("bond-backdrop");
 const bondStatus = byId("bond-modal-status");
 const bondNotice = byId("bond-notice");
+const cottageNotice = byId("cottage-live-notice");
+const cottageDiscoveries = byId("cottage-discoveries");
+const cottageExplore = byId("cottage-explore-btn");
+const cottageExploreStatus = byId("cottage-explore-status");
 const bondReads = new Set();
 let bondReadQueue = Promise.resolve();
 let cottageLetters = [];
 let cottageBondSummary;
+let cottageCyber;
 let cottageBondRevision = 0;
 let cottageBondRequest = 0;
 let activeBondLetterId;
 let bondNoticeTimer;
 
-function renderCottageBondSummary(summary) {
-  if (!summary) return;
+function renderCottageBondSummary(summary, cyber = cottageCyber) {
   cottageBondSummary = summary;
-  const count = summary?.unread_letters ?? 0;
-  const days = "相伴 " + (summary.companion_days ?? 1) + " 天";
-  const subtitle = [days, summary.bond_title].filter(Boolean).join(" · ");
+  cottageCyber = cyber;
+  const count = (summary?.unread_letters || 0) + (cyber?.unshared_discoveries_count || 0);
+  const days = (cyber?.room_name || "海边小屋") + " · 第 " + (summary?.companion_days ?? 1) + " 天";
+  const subtitle = [days, summary?.bond_title].filter(Boolean).join(" · ");
   const badge = byId("bond-unread-badge");
   byId("bond-days-text").textContent = days;
   byId("bond-modal-subtitle").textContent = subtitle;
   badge.textContent = count;
   badge.hidden = count === 0;
   bondPill.classList.toggle("has-unread", count > 0);
-  bondPill.title = subtitle + " · 查看她写给你的心事小信";
-  bondPill.setAttribute("aria-label", [subtitle, "打开心事信箱", count && count + " 封未读小信"]
+  bondPill.title = subtitle + " · 看看她的新发现和心事小信";
+  bondPill.setAttribute("aria-label", [subtitle, "看看她的新发现和心事小信", count && count + " 条新动态"]
     .filter(Boolean).join("，"));
 }
 
 function clearBondNotice() {
   clearTimeout(bondNoticeTimer);
   bondNotice.textContent = "";
+  cottageNotice.textContent = "";
+}
+
+function showCottageNotice(message) {
+  clearBondNotice();
+  (bondDialog.hidden ? bondNotice : cottageNotice).textContent = message;
+  bondNoticeTimer = setTimeout(clearBondNotice, 4500);
+}
+
+function showCottageDiscoveryPlaceholder(message) {
+  const placeholder = element("p", message);
+  placeholder.className = "cottage-discovery-empty";
+  cottageDiscoveries.tabIndex = -1;
+  cottageDiscoveries.replaceChildren(placeholder);
+}
+
+function renderCottageDiscoveries(discoveries) {
+  if (!discoveries.length) {
+    showCottageDiscoveryPlaceholder("她还没有带回新的发现。");
+    return;
+  }
+  cottageDiscoveries.tabIndex = 0;
+  cottageDiscoveries.replaceChildren(...discoveries.map(discovery => {
+    const card = element("article", "");
+    card.className = "cottage-discovery";
+    card.append(element("h4", discovery.title), element("p", discovery.summary));
+    if (discovery.thought) {
+      const thought = element("p", discovery.thought);
+      thought.className = "cottage-discovery-thought";
+      card.append(thought);
+    }
+    let source;
+    try { source = new URL(discovery.source_url); } catch { /* The source is optional. */ }
+    if (source?.protocol === "https:" || source?.protocol === "http:") {
+      const link = element("a", "看看原文");
+      link.href = source.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      card.append(link);
+    }
+    return card;
+  }));
 }
 
 function showCottageLetter(letter) {
@@ -813,22 +860,31 @@ function renderCottageLetters(preferredId = activeBondLetterId) {
 async function loadCottageBond() {
   const request = ++cottageBondRequest;
   const revision = cottageBondRevision;
-  try {
-    const data = await apiJson("/api/bond");
-    if (request !== cottageBondRequest) return;
-    if (revision !== cottageBondRevision) {
-      if (!bondDialog.hidden) return loadCottageBond();
-      return;
-    }
-    ++cottageBondRevision;
-    renderCottageBondSummary(data.summary);
-    if (bondDialog.hidden) return;
-    cottageLetters = data.letters ?? [];
+  const [cyber, bond] = await Promise.all([
+    apiJson("/api/cyber/state").catch(error => ({ error })),
+    apiJson("/api/bond").catch(error => ({ error })),
+  ]);
+  if (request !== cottageBondRequest) return;
+  if (revision !== cottageBondRevision) {
+    if (!bondDialog.hidden) return loadCottageBond();
+    return refreshStatus().catch(() => undefined);
+  }
+  ++cottageBondRevision;
+  renderCottageBondSummary(bond.summary ?? cottageBondSummary, cyber.error ? cottageCyber : {
+    room_name: cyber.habitat?.room_name,
+    unshared_discoveries_count: cyber.unshared_discoveries_count,
+  });
+  if (bondDialog.hidden) return;
+  if (cyber.error) {
+    showCottageDiscoveryPlaceholder("暂时没能翻开她的发现：" + cyber.error.message);
+  } else {
+    renderCottageDiscoveries(cyber.discoveries ?? []);
+  }
+  if (!bond.error) {
+    cottageLetters = bond.letters ?? [];
     renderCottageLetters();
-  } catch (error) {
-    if (request === cottageBondRequest && !bondDialog.hidden && !bondGenerate.disabled) {
-      bondStatus.textContent = "暂时没能打开信箱：" + error.message;
-    }
+  } else if (!bondGenerate.disabled) {
+    bondStatus.textContent = "暂时没能打开信箱：" + bond.error.message;
   }
 }
 
@@ -856,6 +912,8 @@ bondPill.addEventListener("click", () => {
   cottageLetters = [];
   bondNav.hidden = true;
   bondReader.hidden = true;
+  showCottageDiscoveryPlaceholder("正在翻开她的发现…");
+  cottageExploreStatus.textContent = cottageExplore.disabled ? "她正在网海里闲逛…" : "";
   bondStatus.textContent = bondGenerate.disabled ? "她正在写小信…" : "正在打开信箱…";
   bondDialog.hidden = false;
   if (typeof bondDialog.showModal === "function") {
@@ -875,6 +933,7 @@ function closeCottageBond() {
     document.querySelector(".cottage").inert = false;
   }
   bondDialog.hidden = true;
+  clearBondNotice();
   bondPill.focus();
 }
 
@@ -892,6 +951,25 @@ bondDialog.addEventListener("click", event => {
   const { left, right, top, bottom } = bondDialog.getBoundingClientRect();
   if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) {
     closeCottageBond();
+  }
+});
+
+cottageExplore.addEventListener("click", async () => {
+  if (cottageExplore.disabled) return;
+  cottageExplore.disabled = true;
+  cottageExploreStatus.textContent = "她正在网海里闲逛…";
+  try {
+    const data = await apiJson("/api/cyber/explore", { method: "POST" });
+    if (data.ok) {
+      await loadCottageBond();
+      cottageExploreStatus.textContent = "她带回了一个新发现。";
+    } else {
+      cottageExploreStatus.textContent = "她逛了一圈，这回还没找到想带回来的东西。";
+    }
+  } catch (error) {
+    cottageExploreStatus.textContent = "她暂时没能出门：" + error.message;
+  } finally {
+    cottageExplore.disabled = false;
   }
 });
 
@@ -921,10 +999,12 @@ bondGenerate.addEventListener("click", async () => {
 async function refreshStatus() {
   const bondRevision = cottageBondRevision;
   const data = await apiJson("/api/status");
-  if (bondRevision === cottageBondRevision) renderCottageBondSummary(data.bond_summary);
+  const cyber = data.cyber ?? {};
+  if (bondRevision === cottageBondRevision) renderCottageBondSummary(data.bond_summary, cyber);
   byId("name").textContent = data.active_persona?.name || "Yui";
   const state = data.life?.state;
-  byId("persona-status").textContent = [state?.mood, state?.activity].filter(Boolean).join(" · ");
+  byId("persona-status").textContent = [cyber.inner_feeling || state?.mood, cyber.sensation_line || state?.activity]
+    .filter(Boolean).join(" · ");
   setSleeping(Boolean(data.screen_watch?.sleep_mode));
   return cottageBondSummary;
 }
@@ -1017,10 +1097,26 @@ function connectChatEvents() {
     const summary = await refreshStatus().catch(() => undefined);
     if (!bondDialog.hidden || !summary?.unread_letters) return;
     if (letter?.persona_id && letter.persona_id !== summary.persona_id) return;
-    clearBondNotice();
-    bondNotice.textContent = "有一封心事小信到了。";
-    bondNoticeTimer = setTimeout(clearBondNotice, 4500);
+    showCottageNotice("有一封心事小信到了。");
   });
+  async function onCyberEvent(event) {
+    let item;
+    try {
+      const data = JSON.parse(event.data);
+      const payload = data?.payload ?? data;
+      item = payload?.discovery ?? payload?.entry;
+    } catch { /* Refresh the cottage even without an event payload. */ }
+    const summary = await refreshStatus().catch(() => cottageBondSummary);
+    if (item?.persona_id && summary?.persona_id && item.persona_id !== summary.persona_id) return;
+    if (event.type === "cyber_discovery") {
+      if (bondDialog.hidden || !cottageExplore.disabled) showCottageNotice("她在网海发现了一个小东西…");
+      if (!bondDialog.hidden) void loadCottageBond();
+    } else {
+      showCottageNotice("她把今天的一点心情写进了日记。");
+    }
+  }
+  stream.addEventListener("cyber_discovery", onCyberEvent);
+  stream.addEventListener("cyber_reflection", onCyberEvent);
   stream.addEventListener("chat_message", event => {
     let data;
     try { data = JSON.parse(event.data); } catch { return; }

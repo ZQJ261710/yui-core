@@ -481,14 +481,20 @@
       overflow-wrap: anywhere;
     }
     .bond-card h3 { font: 700 20px/1.35 var(--bond-letter-font); }
-    .bond-overview { background: linear-gradient(135deg, var(--bond-paper), var(--bond-peach)); }
-    .bond-days { margin-block: 12px 4px; font: 700 clamp(25px, 5vw, 38px)/1.2 var(--bond-letter-font); }
-    .bond-heading, .bond-tags, .bond-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
+    .cyber-habitat-card { background: linear-gradient(135deg, var(--bond-paper), var(--bond-peach)); }
+    .cyber-room { margin-top: 12px; }
+    .cyber-sensation { margin-block: 12px; font: 18px/1.7 var(--bond-letter-font); }
+    .cyber-mind { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px 20px; }
+    .cyber-mind dt { color: var(--bond-soft-ink); font-size: 13px; }
+    .cyber-notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); gap: 18px; align-items: start; }
+    .cyber-note { padding: 12px 14px; }
+    .cyber-note > p { margin-top: 6px; white-space: pre-wrap; }
+    .cyber-note .bond-tags { margin-top: 6px; }
+    .cyber-thought { border-inline-start: 2px solid var(--bond-line); padding-inline-start: 10px; font: 16px/1.65 var(--bond-letter-font); }
+    .cyber-note a { color: var(--bond-accent); }
+    .bond-heading, .bond-tags, .cyber-room { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
     .bond-heading { justify-content: space-between; }
-    .bond-tags, .bond-stats, .bond-feedback, .bond-meta { color: var(--bond-soft-ink); font-size: 13px; }
-    #bondProgress { display: block; width: min(100%, 340px); height: 9px; margin-block: 8px 14px; accent-color: var(--bond-accent); }
-    .bond-stats { gap: 12px 30px; }
-    .bond-stats dd { color: var(--bond-ink); font-weight: 650; }
+    .bond-tags, .bond-feedback, .bond-meta { color: var(--bond-soft-ink); font-size: 13px; }
     .bond-card .btn { color: var(--bond-ink); background: var(--bond-peach); border-color: var(--bond-line); }
     .bond-card .btn:hover { background: #f3d9ca; }
     .bond-list { display: grid; gap: 10px; margin-top: 14px; list-style: none; }
@@ -529,7 +535,7 @@
       在线聊天
     </button>
     <button type="button" class="nav-btn" data-tab="bond" onclick="switchTab('bond', this)">
-      <span>陪伴心事</span><span id="navBondUnreadBadge" class="badge-pill" hidden>0</span>
+      <span>赛博小窝</span><span id="navBondUnreadBadge" class="badge-pill" hidden>0</span>
     </button>
     <a class="nav-btn" href="/live2d-test" style="text-decoration:none">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6M19 5l-9 9" /><path d="M10 5H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3" /></svg>
@@ -621,7 +627,7 @@
           <div id="lifeThoughtText" class="life-thought" style="display:none;"></div>
           <div id="lifeEventsList" class="life-events" style="display:none;"></div>
           <button type="button" id="heroUnreadLetterBanner" class="bond-banner" onclick="switchTab('bond')" hidden>
-            💌 她给你留了 <span id="heroUnreadLetterCount">0</span> 封心事小信，点开看看 →
+            <span id="heroCyberDiscoveryNotice"></span><span id="heroUnreadLetterNotice" hidden><span id="heroUnreadLetterPrefix"></span><span id="heroUnreadLetterCount">0</span> 封小信</span> →
           </button>
         </div>
 
@@ -766,31 +772,56 @@
     </section>
 
     <section id="tab-bond" class="page" aria-labelledby="bondPageTitle">
-      <div class="page-head"><h2 id="bondPageTitle">陪伴心事</h2></div>
+      <div class="page-head"><h2 id="bondPageTitle">赛博小窝 · 她的世界</h2></div>
       <div class="bond-stack">
-        <section class="bond-card bond-overview" aria-labelledby="bondOverviewTitle">
-          <h3 id="bondOverviewTitle">我们的羁绊</h3>
-          <p id="bondDays" class="bond-days">相伴第 — 天</p>
-          <label for="bondProgress"><strong id="bondTitle">—</strong> · <span id="bondScore">—</span></label>
-          <progress id="bondProgress" max="100" value="0" aria-label="羁绊进度"></progress>
-          <dl class="bond-stats">
-            <div><dt>暖心时刻</dt><dd id="bondWarmMoments">—</dd></div>
-            <div><dt>深夜同行</dt><dd id="bondLateNights">—</dd></div>
-            <div><dt>距离下一个重要时刻</dt><dd id="bondNextMilestone">—</dd></div>
+        <section class="bond-card cyber-habitat-card" aria-labelledby="cyberHabitatTitle">
+          <h3 id="cyberHabitatTitle">她此刻的赛博栖息地</h3>
+          <div class="cyber-room">
+            <span id="cyberRoomName" class="bond-pill" hidden></span>
+            <span id="bondDays" class="bond-meta"></span>
+          </div>
+          <p id="cyberSensation" class="cyber-sensation"></p>
+          <dl class="cyber-mind" id="cyberMind">
+            <div hidden><dt>此刻的心情</dt><dd data-mind-field="inner_feeling"></dd></div>
+            <div hidden><dt>她从你话里听到的</dt><dd data-mind-field="user_subtext"></dd></div>
+            <div hidden><dt>她在留意</dt><dd data-mind-field="attention_focus"></dd></div>
+            <div hidden><dt>她有点好奇</dt><dd data-mind-field="curiosity_seed"></dd></div>
           </dl>
           <p id="bondLoadStatus" class="bond-feedback" role="status"></p>
         </section>
+        <section class="bond-card cyber-discoveries-card" aria-labelledby="cyberDiscoveriesTitle">
+          <div class="bond-heading">
+            <h3 id="cyberDiscoveriesTitle">她在赛博世界的新发现</h3>
+            <button type="button" class="btn sm" id="cyberExploreBtn" onclick="exploreCyberWorld()">让她去网海逛逛</button>
+          </div>
+          <p id="cyberExploreStatus" class="bond-feedback" role="status"></p>
+          <ul id="cyberDiscoveries" class="bond-list"></ul>
+        </section>
+        <div class="cyber-notes">
+          <section class="bond-card cyber-impressions-card" aria-labelledby="cyberImpressionsTitle">
+            <h3 id="cyberImpressionsTitle">她眼里的你</h3>
+            <ul id="cyberImpressions" class="bond-list"></ul>
+          </section>
+          <section class="bond-card cyber-journal-card" aria-labelledby="cyberJournalTitle">
+            <div class="bond-heading">
+              <h3 id="cyberJournalTitle">成长手记</h3>
+              <button type="button" class="btn sm" id="cyberReflectBtn" onclick="runCyberReflection()">睡前整理今天的心事</button>
+            </div>
+            <p id="cyberReflectStatus" class="bond-feedback" role="status"></p>
+            <ul id="cyberJournal" class="bond-list"></ul>
+          </section>
+        </div>
         <section class="bond-card" aria-labelledby="bondMailboxTitle">
           <div class="bond-heading">
             <h3 id="bondMailboxTitle">心事信箱</h3>
             <button type="button" id="bondGenerateBtn" class="btn sm" onclick="generateBondLetter()">请她写一封今天的小信</button>
           </div>
           <p id="bondLetterStatus" class="bond-feedback" role="status"></p>
-          <div id="bondLetters" class="bond-list"></div>
+          <div id="bondLettersList" class="bond-list"></div>
         </section>
         <section class="bond-card" aria-labelledby="bondMilestoneTitle">
           <h3 id="bondMilestoneTitle">共同约定与重要日子</h3>
-          <ul id="bondMilestones" class="bond-list"></ul>
+          <ul id="bondMilestonesList" class="bond-list"></ul>
           <form id="bondMilestoneForm" class="bond-form">
             <label>标题<input name="title" required></label>
             <label>日期<input name="date_str" placeholder="YYYY-MM-DD 或 MM-DD" pattern="(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}" title="YYYY-MM-DD 或 MM-DD" required></label>
@@ -1855,6 +1886,8 @@
     }
 
     let bondSummary;
+    let cyberState;
+    let bondData;
     let bondRevision = 0;
     let bondLoadRequest = 0;
     const bondReads = new Set();
@@ -1873,28 +1906,92 @@
     function renderBondSummary(summary) {
       bondSummary = summary;
       const unread = summary?.unread_letters ?? 0;
+      const cyber = summary && cyberState?.persona_id === summary.persona_id ? cyberState : null;
+      const unshared = cyber?.unshared_discoveries_count ?? 0;
+      const room = cyber?.habitat?.room_name;
+      const days = cyber?.companion_days ?? summary?.companion_days;
       const pill = document.getElementById("heroBondPill");
-      pill.hidden = !summary;
-      pill.textContent = summary ? "✨ 相伴 " + summary.companion_days + " 天 · " + summary.bond_title : "";
+      pill.hidden = !room || days == null;
+      pill.textContent = pill.hidden ? "" : `✨ ${room} · 相伴第 ${days} 天`;
       const badge = document.getElementById("navBondUnreadBadge");
-      badge.hidden = unread === 0;
-      badge.textContent = unread;
-      document.getElementById("heroUnreadLetterBanner").hidden = unread === 0;
+      badge.hidden = unread + unshared === 0;
+      badge.textContent = unread + unshared;
+      document.getElementById("heroUnreadLetterBanner").hidden = badge.hidden;
+      document.getElementById("heroCyberDiscoveryNotice").textContent = unshared ?
+        `🌊 她刚在赛博世界记下 ${unshared} 个新发现` : "";
+      document.getElementById("heroUnreadLetterNotice").hidden = unread === 0;
+      document.getElementById("heroUnreadLetterPrefix").textContent = unshared ? "，还有 " : "💌 她给你留了 ";
       document.getElementById("heroUnreadLetterCount").textContent = unread;
-      document.getElementById("bondDays").textContent = "相伴第 " + (summary?.companion_days ?? "—") + " 天";
-      document.getElementById("bondTitle").textContent = summary?.bond_title ?? "—";
-      document.getElementById("bondScore").textContent = summary ? summary.bond_score + " / 100" : "—";
-      document.getElementById("bondProgress").value = summary?.bond_score ?? 0;
-      document.getElementById("bondWarmMoments").textContent = summary?.warm_moments_count ?? "—";
-      document.getElementById("bondLateNights").textContent = summary?.late_night_count ?? "—";
-      const next = summary?.next_milestone;
-      document.getElementById("bondNextMilestone").textContent = next ? next.title + " · " + bondCountdown(next) : "—";
+      document.getElementById("bondDays").textContent = days == null ? "" : `认识第 ${days} 天`;
+    }
+
+    function cyberSourceUrl(value) {
+      try {
+        const url = new URL(value);
+        return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+      } catch {
+        return "";
+      }
+    }
+
+    function renderCyberWorld(cyber) {
+      const room = document.getElementById("cyberRoomName");
+      room.textContent = cyber?.habitat?.room_name ?? "";
+      room.hidden = !room.textContent;
+      document.getElementById("cyberSensation").textContent = cyber?.habitat?.sensation_line ?? "";
+      for (const field of document.querySelectorAll("#cyberMind [data-mind-field]")) {
+        field.textContent = cyber?.mind_state?.[field.dataset.mindField] ?? "";
+        field.parentElement.hidden = !field.textContent;
+      }
+
+      const discoveries = cyber?.discoveries ?? [];
+      if (JSON.stringify(discoveries) !== JSON.stringify(cyberState?.discoveries)) {
+        document.getElementById("cyberDiscoveries").innerHTML = discoveries.map(item => {
+          const source = cyberSourceUrl(item.source_url);
+          return `
+            <li class="bond-entry cyber-note">
+              <strong>${escapeHtml(item.title)}</strong>
+              <div class="bond-tags">
+                ${item.topic ? `<span>${escapeHtml(item.topic)}</span>` : ""}
+                <span>${item.shared ? "已分享" : "她还没跟你聊起"}</span>
+              </div>
+              <p>${escapeHtml(item.summary ?? "")}</p>
+              ${item.thought ? `<p class="cyber-thought">${escapeHtml(item.thought)}</p>` : ""}
+              ${source ? `<p><a href="${escapeHtml(source)}" target="_blank" rel="noopener">看看原文</a></p>` : ""}
+            </li>`;
+        }).join("") || '<li class="bond-meta">还没有记下新的发现。</li>';
+      }
+
+      const impressions = cyber?.impressions ?? [];
+      if (JSON.stringify(impressions) !== JSON.stringify(cyberState?.impressions)) {
+        document.getElementById("cyberImpressions").innerHTML = impressions.map(item => `
+          <li class="bond-entry cyber-note bond-heading">
+            <span>${escapeHtml(item.content)}</span>
+            <button type="button" class="btn sm" data-cyber-impression-id="${escapeHtml(item.id)}" aria-label="删除这条印象">删除</button>
+          </li>`
+        ).join("") || '<li class="bond-meta">她还没有记下对你的印象。</li>';
+      }
+
+      const journal = cyber?.journal ?? [];
+      if (JSON.stringify(journal) !== JSON.stringify(cyberState?.journal)) {
+        document.getElementById("cyberJournal").innerHTML = journal.map(entry => `
+          <li class="bond-entry cyber-note">
+            <strong>${escapeHtml(entry.title)}</strong>
+            <div class="bond-tags">
+              <time>${escapeHtml(entry.entry_date ?? "")}</time>
+              ${entry.mood ? `<span>${escapeHtml(entry.mood)}</span>` : ""}
+            </div>
+            <p class="cyber-thought">${escapeHtml(entry.content)}</p>
+          </li>`
+        ).join("") || '<li class="bond-meta">手记还没写下第一页。</li>';
+      }
+      cyberState = cyber;
     }
 
     function renderBondLetters(letters) {
-      const list = document.getElementById("bondLetters");
+      const list = document.getElementById("bondLettersList");
       const openIds = new Set(Array.from(list.querySelectorAll("details[open]"), card => card.dataset.letterId));
-      const focusedSummary = document.activeElement?.closest("#bondLetters summary")?.parentElement.dataset.letterId;
+      const focusedSummary = document.activeElement?.closest("#bondLettersList summary")?.parentElement.dataset.letterId;
       list.innerHTML = letters.map(letter => `
         <details class="bond-entry" data-letter-id="${escapeHtml(letter.id)}"${openIds.has(String(letter.id)) ? " open" : ""}>
           <summary>
@@ -1926,7 +2023,7 @@
 
     function renderBondMilestones(milestones) {
       const distance = item => item.days_until >= 0 && item.days_until != null ? item.days_until : Infinity;
-      document.getElementById("bondMilestones").innerHTML = [...milestones]
+      document.getElementById("bondMilestonesList").innerHTML = [...milestones]
         .sort((a, b) => distance(a) - distance(b) || a.id - b.id)
         .map(item => `
           <li class="bond-date-item" data-milestone-id="${escapeHtml(item.id)}">
@@ -1944,19 +2041,79 @@
       const request = ++bondLoadRequest;
       ++bondRevision;
       const status = document.getElementById("bondLoadStatus");
-      status.textContent = "正在整理陪伴心事…";
+      if (!bondData) status.textContent = "正在打开赛博小窝…";
       try {
-        const data = await api("/api/bond", { cache: "no-store" });
+        const [cyber, data] = await Promise.all([
+          api("/api/cyber/state", { cache: "no-store" }).catch(error => ({ error })),
+          api("/api/bond", { cache: "no-store" }),
+        ]);
         if (request !== bondLoadRequest) return;
         ++bondRevision;
+        const samePersona = cyber.persona_id === data.summary?.persona_id;
+        const cachedCyber = cyberState?.persona_id === data.summary?.persona_id ? cyberState : null;
+        renderCyberWorld(samePersona ? cyber : cachedCyber);
         renderBondSummary(data.summary);
-        renderBondLetters(data.letters || []);
-        renderBondMilestones(data.milestones || []);
-        status.textContent = "";
+        if (JSON.stringify(data.letters) !== JSON.stringify(bondData?.letters)) {
+          renderBondLetters(data.letters || []);
+        }
+        if (JSON.stringify(data.milestones) !== JSON.stringify(bondData?.milestones)) {
+          renderBondMilestones(data.milestones || []);
+        }
+        bondData = data;
+        status.textContent = cyber.error ? "暂时没能更新赛博栖息地：" + cyber.error.message : "";
       } catch (error) {
-        if (request === bondLoadRequest) status.textContent = "暂时没能打开陪伴心事：" + error.message;
+        if (request === bondLoadRequest) status.textContent = "暂时没能更新赛博小窝：" + error.message;
       }
     }
+
+    async function runCyberAction(path, buttonId, statusId, pending, done) {
+      const button = document.getElementById(buttonId);
+      const status = document.getElementById(statusId);
+      if (button.disabled) return;
+      button.disabled = true;
+      status.textContent = pending;
+      try {
+        const result = await api("/api/cyber/" + path, { method: "POST" });
+        if (!result.ok) {
+          const reason = {
+            no_curiosity: "她还没想好这次要找什么。",
+            no_results: "这次没在网海里找到相关的资料。",
+          }[result.reason];
+          status.textContent = reason || "她这次没能完成，过一会儿再试试。";
+          return;
+        }
+        status.textContent = done;
+        await loadBondData();
+      } catch (error) {
+        status.textContent = "这次没能完成：" + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function exploreCyberWorld() {
+      return runCyberAction("explore", "cyberExploreBtn", "cyberExploreStatus",
+        "她正在网海翻资料…", "她带回了一条新发现。");
+    }
+
+    function runCyberReflection() {
+      return runCyberAction("reflect", "cyberReflectBtn", "cyberReflectStatus",
+        "她正在整理今天的心事…", "她写好了一页成长手记。");
+    }
+
+    document.getElementById("cyberImpressions").addEventListener("click", async event => {
+      const button = event.target.closest("[data-cyber-impression-id]");
+      if (!button || button.disabled || !confirm("删除这条印象？")) return;
+      button.disabled = true;
+      try {
+        await api("/api/cyber/impressions/" + encodeURIComponent(button.dataset.cyberImpressionId), { method: "DELETE" });
+        await loadBondData();
+      } catch (error) {
+        toast("没能删除这条印象：" + error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
 
     async function generateBondLetter() {
       const button = document.getElementById("bondGenerateBtn");
@@ -2048,7 +2205,7 @@
         btn.setAttribute("aria-current", "page");
       }
       if (id === "chat") loadChatHistory();
-      if (id === "bond") void loadBondData();
+      if (id === "bond" || id === "dashboard") void loadBondData();
       if (id === "model") loadTokenStats();
       if (id === "memory") loadMemories();
       if (id === "agent") {
@@ -2121,9 +2278,10 @@
         if (currentBondRevision === bondRevision) {
           const previous = bondSummary;
           renderBondSummary(data.bond_summary);
-          if (previous && data.bond_summary && document.getElementById("tab-bond").classList.contains("active") &&
+          if (previous && data.bond_summary &&
               (previous.persona_id !== data.bond_summary.persona_id ||
-               previous.unread_letters !== data.bond_summary.unread_letters)) {
+               (previous.unread_letters !== data.bond_summary.unread_letters &&
+                document.getElementById("tab-bond").classList.contains("active")))) {
             void loadBondData();
           }
         }
@@ -4708,7 +4866,7 @@
         stream.onopen = () => {
           if (connected) {
             scheduleSyncChat();
-            if (document.getElementById("tab-bond").classList.contains("active")) void loadBondData();
+            void loadBondData();
           }
           connected = true;
           delay = 2000;
@@ -4725,7 +4883,9 @@
           delay = Math.min(delay * 2, 60000);
         };
         stream.addEventListener("chat_message", scheduleSyncChat);
-        stream.addEventListener("bond_letter", () => { void loadBondData(); });
+        for (const event of ["bond_letter", "cyber_discovery", "cyber_reflection", "cyber_mind_updated"]) {
+          stream.addEventListener(event, () => { void loadBondData(); });
+        }
         stream.addEventListener("device_update", scheduleSyncDevices);
         stream.addEventListener("computer_use_update", event => {
           const data = JSON.parse(event.data);
@@ -4741,6 +4901,10 @@
 
     renderSyncAddresses();
     connectConsoleSyncEvents();
+    void loadBondData();
+    setInterval(() => {
+      if (document.querySelector("#tab-dashboard.active, #tab-bond.active")) void loadBondData();
+    }, 15000);
     setInterval(updateSyncCountdown, 1000);
     void refreshSyncDevices();
     setInterval(() => {

@@ -221,9 +221,9 @@ footer a, footer span { font-size: .74rem; padding: 6px 13px; }
   --letter-ink: #59382d;
   --letter-accent: #983f36;
 }
-.bond-control { position: relative; }
+.bond-control { position: relative; min-width: 0; max-width: 100%; }
 .header-controls .bond-pill {
-  display: inline-flex; align-items: center; gap: 6px;
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; overflow-wrap: anywhere;
   color: var(--letter-ink); background: #fff4e8f2; border-color: var(--letter-edge);
   box-shadow: 0 2px 12px #6240291f;
 }
@@ -256,13 +256,37 @@ footer a, footer span { font-size: .74rem; padding: 6px 13px; }
 #bond-modal:not([hidden]) { display: block; }
 #bond-modal::backdrop, #bond-backdrop { background: #3e30274d; backdrop-filter: blur(3px); }
 #bond-backdrop { position: fixed; inset: 0; z-index: 3; }
-.bond-letter-heading, .bond-letter-meta, .bond-letter-actions {
+.bond-letter-heading, .bond-letter-meta, .cottage-section-heading {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
 }
-.bond-letter-heading { justify-content: space-between; }
+.bond-letter-heading, .cottage-section-heading { justify-content: space-between; }
 #bond-modal-title { font-size: 1.2rem; }
-#bond-modal-subtitle, .bond-letter-meta, #bond-modal-status { font-size: .82rem; }
+#bond-modal-subtitle, .bond-letter-meta, #bond-modal-status,
+#cottage-explore-status, #cottage-live-notice { font-size: .82rem; }
 #bond-modal-subtitle, .bond-letter-meta { color: #76554a; }
+.cottage-bond-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--letter-edge); }
+.cottage-section-heading h3 { margin: 0; font-size: 1rem; }
+#cottage-live-notice:not(:empty) {
+  margin-top: 12px; padding: 6px 10px; border-radius: 8px;
+  color: #31574e; background: #e4ede3;
+}
+#cottage-explore-status:not(:empty), #bond-modal-status:not(:empty) { margin-top: 8px; }
+#cottage-explore-btn { padding: 6px 12px; font-size: .85rem; }
+#cottage-discoveries {
+  display: grid; gap: 8px; max-height: 13rem; margin-top: 8px;
+  overflow: auto;
+}
+.cottage-discovery {
+  padding: 10px 12px; border: 1px solid #c9dcd0; border-radius: 12px;
+  background: #f0f5eb; color: #31574e; font-size: .87rem;
+}
+.cottage-discovery h4 { margin: 0 0 4px; font-size: .95rem; }
+.cottage-discovery-thought { margin-top: 6px; color: #47665b; font-style: italic; }
+.cottage-discovery a {
+  display: inline-block; margin-top: 6px; font-size: .78rem;
+  text-decoration: underline; text-underline-offset: .2em;
+}
+.cottage-discovery-empty { color: #76554a; font-size: .82rem; }
 #bond-letter-nav {
   display: flex; flex-wrap: wrap; gap: 6px; max-height: 7rem; margin-top: 14px;
   padding: 4px; overflow: auto; overscroll-behavior: contain;
@@ -282,7 +306,6 @@ footer a, footer span { font-size: .74rem; padding: 6px 13px; }
 #bond-letter-title { margin: 0 0 4px; font-size: 1.12rem; }
 #bond-letter-mood { padding: 0 8px; border-radius: 999px; background: #f7e4d7; }
 #bond-letter-content { margin-top: 10px; white-space: pre-wrap; line-height: 1.8; }
-.bond-letter-actions { margin-top: 14px; }
 #bond-generate-btn { padding: 6px 12px; font-size: .85rem; background: var(--letter-accent); }
 #bond-generate-btn:not(:disabled):hover { background: #77322b; }
 @media (max-width: 640px) {

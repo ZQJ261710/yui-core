@@ -29,8 +29,9 @@ from brain import (
     reminder_engine,
     time_utils,
     voice_policy,
-    weather_engine,
 )
+from brain.cyber import autonomy, context_assembler, inner_mind
+from brain.cyber.event_bus import event_bus
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import screen_watcher
@@ -47,12 +48,10 @@ from brain.webui_store import (
     get_active_persona,
     get_companion_fx_config,
     get_cooldown_minutes,
-    get_memory_config,
     get_proactive_config,
     get_screen_watch_config,
     get_smart_voice_config,
     get_sync_config,
-    get_weather_config,
 )
 
 COOLDOWN_MINUTES = 10
@@ -62,27 +61,6 @@ _SYNC_PUBLIC_PATHS = {
     "/health", "/", "/m", "/mobile", "/live2d", "/manifest.json", "/sw.js",
     "/api/sync/pair", "/api/sync/auth/status", "/api/sync/auth/login", "/api/sync/auth/logout",
 }
-
-
-async def _life_scheduler_loop() -> None:
-    try:
-        await asyncio.sleep(3)
-        while True:
-            try:
-                recent_chat = chat_store.get_recent_messages(limit=8)
-                user_state = db.get_user_state()
-                await asyncio.to_thread(
-                    life_engine.ensure_life_up_to_date,
-                    False,
-                    recent_chat,
-                    user_state,
-                )
-                await asyncio.to_thread(memory_engine.run_lifecycle_maintenance)
-            except Exception as exc:
-                process_manager.add_log("brain", f"[LIFE WARN] 定时推演异常: {exc}")
-            await asyncio.sleep(600)
-    except asyncio.CancelledError:
-        raise
 
 
 async def _proactive_scheduler_loop() -> None:
@@ -116,17 +94,18 @@ async def lifespan(_: FastAPI):
     pc_agent.init_agent_db()
     reminder_engine.init_reminder_db()
     device_hub.init_devices_db()
-    life_task = asyncio.create_task(_life_scheduler_loop())
+    inner_mind.init_cyber_db()
+    cyber_task = asyncio.create_task(autonomy.cyber_coordinator.run_forever())
     proactive_task = asyncio.create_task(_proactive_scheduler_loop())
     reminder_task = asyncio.create_task(_reminder_scheduler_loop())
     try:
         yield
     finally:
-        life_task.cancel()
+        cyber_task.cancel()
         proactive_task.cancel()
         reminder_task.cancel()
         with suppress(asyncio.CancelledError):
-            await life_task
+            await cyber_task
         with suppress(asyncio.CancelledError):
             await proactive_task
         with suppress(asyncio.CancelledError):
@@ -251,6 +230,13 @@ def pc_heartbeat(payload: HeartbeatPayload):
         proactive_engine.on_heartbeat(payload.process_name, payload.window_title)
     except Exception as exc:
         process_manager.add_log("brain", f"[PROACTIVE WARN] Heartbeat: {type(exc).__name__}")
+    with suppress(Exception):
+        autonomy.cyber_coordinator.set_foreground_window(payload.process_name, payload.window_title)
+    with suppress(Exception):
+        event_bus.publish("heartbeat", {
+            "process_name": payload.process_name,
+            "window_title": payload.window_title,
+        })
     try:
         if not get_proactive_config()["enabled"]:
             screen_watcher.maybe_schedule_observation(payload.process_name, payload.window_title)
@@ -264,6 +250,10 @@ def pc_event(payload: EventPayload):
     ts = payload.timestamp or db.to_iso_utc()
     if payload.event == "USER_LEFT_PC":
         db.set_user_away(ts)
+        with suppress(Exception):
+            event_bus.publish("user_left", {"idle_seconds": payload.idle_seconds})
+        with suppress(Exception):
+            autonomy.cyber_coordinator.trigger_on_user_left_async()
         logs = db.get_recent_activities(minutes=60)
         summary = llm.summarize_activities(logs) if logs else ""
         if summary:
@@ -281,6 +271,8 @@ def pc_event(payload: EventPayload):
                 away_seconds = max(away_seconds, int(elapsed.total_seconds()))
     db.set_user_returned(ts)
     if payload.event == "USER_RETURNED_PC":
+        with suppress(Exception):
+            event_bus.publish("user_returned", {"idle_seconds": away_seconds})
         try:
             proactive_engine.on_user_returned(away_seconds)
         except Exception as exc:
@@ -306,53 +298,24 @@ def voice_greet(payload: GreetPayload):
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = [] if summary else db.get_recent_activities(minutes=60)
     history = chat_store.get_recent_messages(limit=20)
-    last_msg = history[-1] if history else None
     now_loc = time_utils.now_local()
     active_persona = get_active_persona()
     emotion_state = emotion_engine.get_emotion_state(active_persona["id"], now=now_loc)
-    emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
-    bond_context = bond_engine.format_bond_context_block(active_persona["id"], now=now_loc)
-
-    life_state, life_events = life_engine.ensure_life_up_to_date(
-        force=False,
-        recent_chat=history[-8:],
-        user_state=state,
+    ctx = context_assembler.assemble_greeting_context(
+        active_persona, summary, history, state, emotion_state, payload.channel_name, now=now_loc,
     )
-    time_context = time_utils.build_time_awareness_block(
-        now_loc, state, last_msg, latest_mem
-    )
-    life_context = life_engine.format_life_context_block(
-        life_state, life_events, now_loc
-    )
-
-    memory_context = ""
-    mem_cfg = get_memory_config()
-    if mem_cfg["enabled"]:
-        query_parts = [summary or "", payload.channel_name]
-        for item in history[-2:]:
-            if item.get("content"):
-                query_parts.append(str(item["content"]))
-        recalled = memory_engine.recall_memories(
-            query=" ".join(query_parts),
-            persona_id=active_persona["id"],
-            top_k=mem_cfg["recall_top_k"],
-            share_across_personas=mem_cfg["share_across_personas"],
-            include_core=True,
-            reinforce=True,
-            now=now_loc,
-        )
-        memory_context = memory_engine.format_memory_context_block(recalled, now_loc)
 
     greeting = llm.generate_greeting(
         summary=summary,
         recent_logs=recent_logs,
         channel_name=payload.channel_name,
         history=history,
-        time_context=time_context,
-        life_context=life_context,
-        memory_context=memory_context,
-        emotion_context=emotion_context,
-        bond_context=bond_context,
+        time_context=ctx["time_context"],
+        life_context=ctx["life_context"],
+        memory_context=ctx["memory_context"],
+        emotion_context=ctx["emotion_context"],
+        bond_context=ctx["bond_context"],
+        cyber_context=ctx["cyber_context"],
     )
     db.update_last_greeted(ts)
 
@@ -456,12 +419,20 @@ def chat_endpoint(payload: ChatPayload):
     history = chat_store.get_recent_messages(limit=20)
     now_loc = time_utils.now_local()
     active_persona = get_active_persona()
-    emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
     user_mood = emotion_engine.detect_user_mood(user_text, now=now_loc)
-    empathy_context = emotion_engine.format_user_empathy_block(user_mood, emotion_state, now=now_loc)
+    emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
     bond_engine.record_chat_interaction(
         active_persona["id"], user_text=user_text, user_mood=user_mood, now=now_loc,
     )
+
+    def appraise_saved_exchange(reply: str) -> None:
+        with suppress(Exception):
+            inner_mind.appraise_chat_async(
+                active_persona, user_text=user_text, assistant_reply=reply,
+                recent_history=history[-8:], now=now_loc,
+            )
+        with suppress(Exception):
+            event_bus.publish("chat_exchange", {"source": payload.source, "persona_id": active_persona["id"]})
 
     def decide_voice(reply: str, action: str = "") -> dict[str, Any]:
         return voice_policy.decide_voice_reply(
@@ -524,6 +495,7 @@ def chat_endpoint(payload: ChatPayload):
             publish_saved_chat(user_msg)
             bot_msg = chat_store.add_message("assistant", reply, source=payload.source, meta=bot_meta)
             publish_saved_chat({**bot_msg, "voice": voice_meta})
+            appraise_saved_exchange(reply)
             process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
             process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
             return {
@@ -542,52 +514,10 @@ def chat_endpoint(payload: ChatPayload):
     latest_mem = db.get_latest_short_term_memory(minutes=120)
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = db.get_recent_activities(minutes=30)
-    last_msg = history[-1] if history else None
-    emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
-    bond_context = bond_engine.format_bond_context_block(active_persona["id"], now=now_loc)
-
-    life_state, life_events = life_engine.ensure_life_up_to_date(
-        force=False,
-        recent_chat=history[-8:],
-        user_state=state,
+    ctx = context_assembler.assemble_chat_context(
+        active_persona, user_text, history, state, emotion_state,
+        recent_logs=recent_logs, latest_mem=latest_mem, allow_weather=True, now=now_loc,
     )
-    time_context = time_utils.build_time_awareness_block(
-        now_loc, state, last_msg, latest_mem
-    )
-    life_context = life_engine.format_life_context_block(
-        life_state, life_events, now_loc
-    )
-
-    weather_context = ""
-    try:
-        w_cfg = get_weather_config()
-        if w_cfg["enabled"]:
-            weather = weather_engine.get_weather(city=w_cfg["city"], auto_ip=w_cfg["auto_ip"])
-            weather_context = weather_engine.format_weather_context_block(weather)
-    except Exception:
-        weather_context = ""
-
-    memory_context = ""
-    mem_cfg = get_memory_config()
-    if mem_cfg["enabled"]:
-        recall_query = user_text
-        if len(user_text) < 12:
-            prev_user = next(
-                (m["content"] for m in reversed(history) if m.get("role") == "user" and m.get("content")),
-                "",
-            )
-            if prev_user:
-                recall_query = f"{prev_user} {user_text}"
-        recalled = memory_engine.recall_memories(
-            query=recall_query,
-            persona_id=active_persona["id"],
-            top_k=mem_cfg["recall_top_k"],
-            share_across_personas=mem_cfg["share_across_personas"],
-            include_core=True,
-            reinforce=True,
-            now=now_loc,
-        )
-        memory_context = memory_engine.format_memory_context_block(recalled, now_loc)
 
     active_tools = pc_agent.get_active_tools() if allow_pc_tools else None
 
@@ -598,13 +528,14 @@ def chat_endpoint(payload: ChatPayload):
             summary=summary,
             recent_logs=recent_logs,
             source=payload.source,
-            time_context=time_context,
-            life_context=life_context,
-            memory_context=memory_context,
-            emotion_context=emotion_context,
-            bond_context=bond_context,
-            empathy_context=empathy_context,
-            weather_context=weather_context,
+            time_context=ctx["time_context"],
+            life_context=ctx["life_context"],
+            memory_context=ctx["memory_context"],
+            emotion_context=ctx["emotion_context"],
+            bond_context=ctx["bond_context"],
+            empathy_context=ctx["empathy_context"],
+            weather_context=ctx["weather_context"],
+            cyber_context=ctx["cyber_context"],
             tools=active_tools,
             tool_executor=lambda name, args: pc_agent.handle_tool_call(
                 name, args, source=payload.source
@@ -656,6 +587,7 @@ def chat_endpoint(payload: ChatPayload):
         "assistant", reply, source=payload.source, meta=bot_meta or None
     )
     publish_saved_chat({**bot_msg, "voice": voice_meta})
+    appraise_saved_exchange(reply)
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
     memory_engine.maybe_schedule_extraction(user_text=user_text)

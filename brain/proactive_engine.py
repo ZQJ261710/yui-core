@@ -7,8 +7,9 @@ from datetime import time as clock_time
 from pathlib import Path
 from typing import Any
 
-from brain import activity_digest, bond_engine, chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
+from brain import activity_digest, bond_engine, chat_store, db, emotion_engine, llm, pc_tools
 from brain import screen_watcher, time_utils, webui_store
+from brain.cyber import context_assembler, inner_mind
 from brain.process_manager import process_manager
 
 
@@ -164,6 +165,9 @@ class ProactiveEngine:
                     )
                     if care_candidate is not None:
                         return "memory_followup", None, care_candidate
+            if triggers.get("cyber_discovery", True) and quiet_sec >= max(cooldown, 300):
+                if inner_mind.list_discoveries(persona_id, only_unshared=True, limit=1):
+                    return "cyber_discovery", None, None
         if triggers.get("idle_impulse", True) and scene_dwell >= min_dwell:
             if (
                 clock_time(0, 30) <= now_loc.time() < clock_time(5)
@@ -196,22 +200,6 @@ class ProactiveEngine:
             process_manager.add_log("brain", f"[PROACTIVE WARN] Screenshot: {type(exc).__name__}")
         self._remove_image(path)
         return None
-
-    @staticmethod
-    def _recall_memory(query: str, now_loc: datetime) -> str:
-        mem_cfg = webui_store.get_memory_config()
-        if not mem_cfg["enabled"]:
-            return ""
-        recalled = memory_engine.recall_memories(
-            query=query,
-            persona_id=webui_store.get_active_persona()["id"],
-            top_k=mem_cfg["recall_top_k"],
-            share_across_personas=mem_cfg["share_across_personas"],
-            include_core=True,
-            reinforce=True,
-            now=now_loc,
-        )
-        return memory_engine.format_memory_context_block(recalled, now_loc)
 
     def evaluate_and_chime(self, force: bool = False, trigger_override: str = "") -> dict[str, Any]:
         cfg = webui_store.get_proactive_config()
@@ -303,14 +291,11 @@ class ProactiveEngine:
             recent_activity = activity_digest.format_activity_digest(recent_logs)
             if not (activity_summary or recent_activity):
                 recent_activity = llm._format_logs_natural(recent_logs, limit=4)
-            life_state, life_events = life_engine.ensure_life_up_to_date(False, history[-8:], state)
-            time_context = time_utils.build_time_awareness_block(
-                now_loc, state, history[-1] if history else None, latest_mem,
+            ctx = context_assembler.assemble_proactive_context(
+                active_persona, title, recent_activity, activity_summary, history, state, emotion_state,
+                active_window={"process_name": proc, "window_title": title, "scene": scene},
+                now=now_loc,
             )
-            life_context = life_engine.format_life_context_block(life_state, life_events, now_loc)
-            memory_context = self._recall_memory(f"{title} {recent_activity or activity_summary}", now_loc)
-            emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
-            bond_context = bond_engine.format_bond_context_block(persona_id, now=now_loc)
 
             activity_details = [activity_summary, recent_activity]
             if shift:
@@ -336,6 +321,15 @@ class ProactiveEngine:
                     f"你一直记挂着对方之前提过的一件事："
                     f"[{care_candidate['category']}] {care_candidate['content']}"
                 )
+            discovery = None
+            if trigger == "cyber_discovery":
+                discoveries = inner_mind.list_discoveries(persona_id, only_unshared=True, limit=1)
+                if discoveries:
+                    discovery = discoveries[0]
+                    activity_details.append(
+                        f"你最近自己在赛博世界发现了一条有意思的信息：《{discovery['title']}》"
+                        f"— {discovery['summary']}（你的想法：{discovery['thought']}）"
+                    )
 
             if cfg["use_vision"] and ag_cfg["vision_enabled"] and proc and title and not immune:
                 image_path = self._capture_image(sw_cfg)
@@ -353,11 +347,12 @@ class ProactiveEngine:
                 activity_summary="\n".join(filter(None, activity_details)),
                 dwell_minutes=window_dwell / 60,
                 history=history,
-                time_context=time_context,
-                life_context=life_context,
-                memory_context=memory_context,
-                emotion_context=emotion_context,
-                bond_context=bond_context,
+                time_context=ctx["time_context"],
+                life_context=ctx["life_context"],
+                memory_context=ctx["memory_context"],
+                emotion_context=ctx["emotion_context"],
+                bond_context=ctx["bond_context"],
+                cyber_context=ctx["cyber_context"],
                 image_path=image_path,
                 force=force,
                 persona=active_persona,
@@ -394,9 +389,11 @@ class ProactiveEngine:
                                 bond_engine.mark_memory_followed_up(
                                     persona_id, care_candidate["id"], now=now_loc,
                                 )
+                            elif trigger == "cyber_discovery" and discovery is not None:
+                                inner_mind.mark_discovery_shared(discovery["id"])
                         except Exception as exc:
                             process_manager.add_log(
-                                "brain", f"[PROACTIVE WARN] Bond update: {type(exc).__name__}",
+                                "brain", f"[PROACTIVE WARN] {trigger} update: {type(exc).__name__}",
                             )
 
                 self._last_proactive_at = time.monotonic()

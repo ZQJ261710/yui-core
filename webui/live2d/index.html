@@ -21,8 +21,8 @@
         <button id="sleep-toggle" type="button" aria-pressed="false">睡眠</button>
         <button id="mode-toggle" type="button" aria-pressed="false">纯试听</button>
         <div class="bond-control">
-          <button id="bond-pill" type="button" class="bond-pill" aria-haspopup="dialog" aria-controls="bond-modal" title="查看她写给你的心事小信">
-            <span id="bond-days-text">相伴 1 天</span>
+          <button id="bond-pill" type="button" class="bond-pill" aria-haspopup="dialog" aria-controls="bond-modal" title="看看她的新发现和心事小信">
+            <span id="bond-days-text">海边小屋 · 第 1 天</span>
             <span class="bond-envelope" aria-hidden="true">💌</span>
             <span id="bond-unread-badge" class="bond-unread" hidden>0</span>
           </button>
@@ -80,21 +80,33 @@
   <dialog id="bond-modal" hidden role="dialog" aria-modal="true" aria-labelledby="bond-modal-title" aria-describedby="bond-modal-subtitle">
     <div class="bond-letter-heading">
       <div>
-        <h2 id="bond-modal-title">心事信箱</h2>
-        <p id="bond-modal-subtitle">相伴 1 天</p>
+        <h2 id="bond-modal-title">她的小屋</h2>
+        <p id="bond-modal-subtitle">海边小屋 · 第 1 天</p>
       </div>
       <button id="bond-modal-close" type="button" autofocus>收好啦</button>
     </div>
-    <nav id="bond-letter-nav" aria-label="翻看小信" hidden></nav>
-    <article id="bond-letter-reader" hidden aria-labelledby="bond-letter-title">
-      <h3 id="bond-letter-title"></h3>
-      <p class="bond-letter-meta"><time id="bond-letter-date"></time><span id="bond-letter-mood" hidden></span></p>
-      <p id="bond-letter-content"></p>
-    </article>
-    <div class="bond-letter-actions">
-      <button id="bond-generate-btn" type="button">写一封今天的小信</button>
+    <p id="cottage-live-notice" role="status"></p>
+    <section class="cottage-bond-section" aria-labelledby="cottage-discoveries-title">
+      <div class="cottage-section-heading">
+        <h3 id="cottage-discoveries-title">她在网海的新发现</h3>
+        <button id="cottage-explore-btn" type="button">让她去逛逛</button>
+      </div>
+      <p id="cottage-explore-status" role="status"></p>
+      <div id="cottage-discoveries" role="region" aria-labelledby="cottage-discoveries-title" tabindex="-1"></div>
+    </section>
+    <section class="cottage-bond-section" aria-labelledby="cottage-letters-title">
+      <div class="cottage-section-heading">
+        <h3 id="cottage-letters-title">心事小信</h3>
+        <button id="bond-generate-btn" type="button">写一封今天的小信</button>
+      </div>
       <p id="bond-modal-status" role="status"></p>
-    </div>
+      <nav id="bond-letter-nav" aria-label="翻看小信" hidden></nav>
+      <article id="bond-letter-reader" hidden aria-labelledby="bond-letter-title">
+        <h4 id="bond-letter-title"></h4>
+        <p class="bond-letter-meta"><time id="bond-letter-date"></time><span id="bond-letter-mood" hidden></span></p>
+        <p id="bond-letter-content"></p>
+      </article>
+    </section>
   </dialog>
   <dialog id="import-modal" hidden role="dialog" aria-labelledby="import-title">
     <form id="import-form">
