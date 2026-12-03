@@ -552,7 +552,7 @@ async def api_get_screenshot(filename: str):
 
 @router.post("/services/{name}/{action}")
 async def api_service_action(name: str, action: str):
-    if name not in ("probe", "discord", "ptt"):
+    if name not in process_manager.status_all():
         raise HTTPException(status_code=404, detail="未知服务")
     try:
         if action == "start":

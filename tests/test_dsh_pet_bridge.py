@@ -2,7 +2,10 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 import requests
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from brain import webui_api
 from probe_pc import dsh_pet_bridge
 
 
@@ -100,3 +103,28 @@ class DshPetClientTests(unittest.TestCase):
 
         self.assertIs(self.client.deliver_message(self.message), False)
         self.assertEqual(self.post.call_args_list, [self.lock_call, self.broadcast_call, self.release_call])
+
+
+class DshPetServiceRouteTests(unittest.TestCase):
+    def setUp(self):
+        app = FastAPI()
+        app.include_router(webui_api.router)
+        self.client = self.enterContext(TestClient(app))
+
+    def test_dsh_pet_service_actions(self):
+        for action in ("start", "stop", "restart"):
+            with (
+                self.subTest(action=action),
+                patch.object(webui_api.process_manager, action, return_value={"key": "dsh_pet"}) as operate,
+            ):
+                response = self.client.post(f"/api/services/dsh_pet/{action}")
+
+                self.assertEqual(response.status_code, 200, response.text)
+                operate.assert_called_once_with("dsh_pet")
+
+    def test_unknown_service_returns_not_found(self):
+        with patch.object(webui_api.process_manager, "start") as start:
+            response = self.client.post("/api/services/unknown_service/start")
+
+        self.assertEqual(response.status_code, 404, response.text)
+        start.assert_not_called()

@@ -11,7 +11,7 @@ import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import Any
 
 import requests
@@ -24,6 +24,14 @@ _HOTKEYS = {
     "scroll_lock": ("scroll_lock", ()),
     "pause": ("pause", ()),
     "ctrl_shift_space": ("space", ("ctrl", "shift")),
+}
+_WIN32_HOTKEY_VKS = {
+    "right_alt": ((0xA5,),),
+    "f8": ((0x77,),),
+    "f9": ((0x78,),),
+    "scroll_lock": ((0x91,),),
+    "pause": ((0x13,),),
+    "ctrl_shift_space": ((0x11, 0xA2, 0xA3), (0x10, 0xA0, 0xA1), (0x20,)),
 }
 _MAX_SECONDS = 30
 _MIN_SECONDS = 0.35
@@ -93,6 +101,32 @@ def parse_hotkey_spec(spec: str) -> dict[str, Any]:
         raise ValueError(f"不支持的热键 {spec!r}。可用热键：{', '.join(_HOTKEYS)}")
     key_name, modifiers = _HOTKEYS[normalized]
     return {"spec": normalized, "key_name": key_name, "modifiers": modifiers}
+
+
+def is_win32_hotkey_active(spec: dict[str, Any], get_async_key_state: Any | None = None) -> bool:
+    """Return whether each virtual-key group contains a currently held key."""
+    groups = _WIN32_HOTKEY_VKS[spec["spec"]]
+    if get_async_key_state is None:
+        import ctypes
+
+        get_async_key_state = ctypes.windll.user32.GetAsyncKeyState
+    return all(any(int(get_async_key_state(vk)) & 0x8000 for vk in group) for group in groups)
+
+
+def resample_pcm16_frames(frames: list[bytes], src_rate: int, dst_rate: int) -> list[bytes]:
+    """Resample mono little-endian PCM16 frames with linear interpolation."""
+    if not frames or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return frames
+
+    import numpy as np
+
+    samples = np.frombuffer(b"".join(frames), dtype="<i2").astype(np.float32)
+    if not samples.size:
+        return frames
+    out_len = max(1, int(round(len(samples) * dst_rate / src_rate)))
+    positions = np.linspace(0.0, len(samples) - 1, out_len)
+    resampled = np.interp(positions, np.arange(len(samples)), samples)
+    return [resampled.clip(-32768, 32767).astype("<i2").tobytes()]
 
 
 def encode_pcm16_wav(frames: list[bytes], sample_rate: int = 16000) -> bytes:
@@ -170,23 +204,40 @@ def fetch_tts_audio(brain_url: str, text: str, timeout: float = 30.0) -> tuple[b
     return response.content, response.headers.get("content-type", "audio/mpeg")
 
 
-def _resolve_hotkey(keyboard: Any, spec: dict[str, Any]) -> tuple[Any, tuple[set[Any], ...]]:
-    key = getattr(keyboard.Key, spec["key_name"])
+def _resolve_hotkey(
+    keyboard: Any, spec: dict[str, Any]
+) -> tuple[set[Any], tuple[set[Any], ...], set[int]]:
+    targets = {getattr(keyboard.Key, spec["key_name"])}
+    target_vks: set[int] = set()
+    if spec["spec"] == "right_alt":
+        alt_gr = getattr(keyboard.Key, "alt_gr", None)
+        if alt_gr is not None:
+            targets.add(alt_gr)
+        target_vks.update(_WIN32_HOTKEY_VKS["right_alt"][0])
     modifiers = tuple(
         {getattr(keyboard.Key, name + suffix) for suffix in ("", "_l", "_r")}
         for name in spec["modifiers"]
     )
-    return key, modifiers
+    return targets, modifiers, target_vks
+
+
+def _key_matches_target(key: Any, targets: set[Any], target_vks: set[int]) -> bool:
+    vk = getattr(getattr(key, "value", key), "vk", None)
+    return vk in target_vks or key in targets
 
 
 def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int:
+    keyboard = None
     try:
-        from pynput import keyboard
         import sounddevice
-        import numpy  # Check the playback dependency before starting the listener.
+        import numpy  # Check the audio dependency before waiting for a hotkey.
+
+        if os.name != "nt":
+            from pynput import keyboard
     except (ImportError, OSError) as exc:
+        dependencies = "sounddevice numpy" if os.name == "nt" else "pynput sounddevice numpy"
         print(
-            f"[PTT ERROR] 无法加载语音依赖。请运行 python -m pip install pynput sounddevice numpy。{exc}",
+            f"[PTT ERROR] 无法加载语音依赖。请运行 python -m pip install {dependencies}。{exc}",
             flush=True,
         )
         return 1
@@ -199,16 +250,29 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
     except ValueError:
         sample_rate = 16000
     sample_rate = min(48000, max(8000, sample_rate))
-    target, modifiers = _resolve_hotkey(keyboard, spec)
+    try:
+        mic_name = sounddevice.query_devices(kind="input")["name"]
+    except Exception:
+        mic_name = "未知"
 
-    # Keep PortAudio and network calls off the Windows keyboard hook thread.
+    # Keep recording and network calls off the pynput listener thread.
     key_events: queue.SimpleQueue[tuple[bool, Any]] = queue.SimpleQueue()
-    clips: queue.SimpleQueue[list[bytes] | None] = queue.SimpleQueue()
+    listener_context = nullcontext()
+    if keyboard is not None:
+        targets, modifiers, target_vks = _resolve_hotkey(keyboard, spec)
+        listener_context = keyboard.Listener(
+            on_press=lambda key: key_events.put((True, key)),
+            on_release=lambda key: key_events.put((False, key)),
+        )
+
+    clips: queue.SimpleQueue[tuple[list[bytes], int] | None] = queue.SimpleQueue()
 
     def process_clips() -> None:
         while (clip := clips.get()) is not None:
+            clip_frames, capture_rate = clip
             try:
-                result = send_voice_clip(brain_url, encode_pcm16_wav(clip, sample_rate), include_tts=False)
+                pcm = resample_pcm16_frames(clip_frames, capture_rate, sample_rate)
+                result = send_voice_clip(brain_url, encode_pcm16_wav(pcm, sample_rate), include_tts=False)
                 transcript = (result.get("transcript") or "").strip()
                 if result.get("empty") or not transcript:
                     print("[PTT] 未识别到语音", flush=True)
@@ -235,25 +299,49 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
                 print(f"[PTT ERROR] 处理语音失败：{exc}", flush=True)
                 _play_cue(sounddevice, "error")
 
-    def open_stream(chunks: list[bytes]) -> Any:
-        remaining_bytes = sample_rate * _MAX_SECONDS * 2
+    def open_stream(chunks: list[bytes]) -> tuple[Any, int]:
+        def start_stream(capture_rate: int) -> Any:
+            remaining_bytes = capture_rate * _MAX_SECONDS * 2
 
-        def capture(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
-            nonlocal remaining_bytes
-            if remaining_bytes:
-                block = indata.tobytes()[:remaining_bytes]
-                chunks.append(block)
-                remaining_bytes -= len(block)
+            def capture(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
+                nonlocal remaining_bytes
+                if remaining_bytes:
+                    block = indata.tobytes()[:remaining_bytes]
+                    chunks.append(block)
+                    remaining_bytes -= len(block)
 
-        stream = sounddevice.InputStream(samplerate=sample_rate, channels=1, dtype="int16", callback=capture)
+            stream = sounddevice.InputStream(
+                samplerate=capture_rate, channels=1, dtype="int16", callback=capture,
+            )
+            try:
+                stream.start()
+            except Exception:
+                with suppress(Exception):
+                    stream.close()
+                raise
+            return stream
+
         try:
-            stream.start()
-        except Exception:
-            stream.close()
-            raise
-        return stream
+            return start_stream(sample_rate), sample_rate
+        except sounddevice.PortAudioError as exc:
+            last_error = exc
+
+        device_rate = 0
+        with suppress(Exception):
+            device_rate = int(sounddevice.query_devices(kind="input")["default_samplerate"])
+        fallback_rates = (device_rate,) if device_rate > 0 and device_rate != sample_rate else (44100, 48000)
+        for capture_rate in fallback_rates:
+            if capture_rate == sample_rate:
+                continue
+            chunks.clear()
+            try:
+                return start_stream(capture_rate), capture_rate
+            except sounddevice.PortAudioError as exc:
+                last_error = exc
+        raise last_error
 
     stream = None
+    active_capture_rate = sample_rate
     started_at = 0.0
     frames: list[bytes] = []
 
@@ -271,27 +359,28 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
         if not frames and elapsed >= _MIN_SECONDS:
             print("[PTT ERROR] 未采集到麦克风音频", flush=True)
             _play_cue(sounddevice, "error")
-        elif min(elapsed, sum(map(len, frames)) / (sample_rate * 2)) < _MIN_SECONDS:
+        elif min(elapsed, sum(map(len, frames)) / (active_capture_rate * 2)) < _MIN_SECONDS:
             print("[PTT] 按键时间过短，已跳过", flush=True)
             _play_cue(sounddevice, "error")
         else:
             _play_cue(sounddevice, "stop")
             print("[PTT] ⏳ 正在识别并生成回复…", flush=True)
-            clips.put(frames)
+            clips.put((frames, active_capture_rate))
 
     worker = threading.Thread(target=process_clips, name="ptt-voice-worker", daemon=True)
     worker.start()
     pressed: set[Any] = set()
     hotkey_active = False
     try:
-        with keyboard.Listener(
-            on_press=lambda key: key_events.put((True, key)),
-            on_release=lambda key: key_events.put((False, key)),
-        ) as listener:
-            print(f"[PTT] 全局热键语音已就绪：按住 {spec['spec']} 说话，松开自动发送", flush=True)
+        with listener_context as listener:
+            backend = "Win32" if listener is None else "pynput"
+            print(
+                f"[PTT] 全局热键语音已就绪：按住 {spec['spec']} 说话，松开自动发送（{backend}，麦克风：{mic_name}）",
+                flush=True,
+            )
             _play_cue(sounddevice, "ready")
-            while listener.is_alive():
-                wait = 0.25
+            while listener is None or listener.is_alive():
+                wait = 0.025 if listener is None else 0.25
                 if stream is not None:
                     remaining = started_at + _MAX_SECONDS - time.monotonic()
                     if remaining <= 0:
@@ -299,23 +388,29 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
                         finish_recording(_MAX_SECONDS)
                     else:
                         wait = min(wait, remaining)
-                try:
-                    is_press, key = key_events.get(timeout=wait)
-                except queue.Empty:
-                    continue
-                if is_press:
-                    if key in pressed:
-                        continue
-                    pressed.add(key)
-                else:
-                    pressed.discard(key)
                 was_active = hotkey_active
-                hotkey_active = target in pressed and all(pressed & group for group in modifiers)
+                if listener is None:
+                    time.sleep(wait)
+                    hotkey_active = is_win32_hotkey_active(spec)
+                else:
+                    try:
+                        is_press, key = key_events.get(timeout=wait)
+                    except queue.Empty:
+                        continue
+                    if is_press:
+                        if key in pressed:
+                            continue
+                        pressed.add(key)
+                    else:
+                        pressed.discard(key)
+                    hotkey_active = all(pressed & group for group in modifiers) and any(
+                        _key_matches_target(key, targets, target_vks) for key in pressed
+                    )
                 if hotkey_active and not was_active:
                     frames = []
                     try:
                         _play_cue(sounddevice, "start")
-                        stream = open_stream(frames)
+                        stream, active_capture_rate = open_stream(frames)
                     except Exception as exc:
                         print(f"[PTT ERROR] 无法开始录音：{exc}", flush=True)
                         _play_cue(sounddevice, "error")
@@ -324,7 +419,8 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
                         print("[PTT] 🎙 正在录音…", flush=True)
                 elif not hotkey_active and stream is not None:
                     finish_recording(time.monotonic() - started_at)
-            listener.join()
+            if listener is not None:
+                listener.join()
     finally:
         if stream is not None:
             finish_recording(0, discard=True)

@@ -448,6 +448,57 @@ class VoicePttTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             voice_ptt.parse_hotkey_spec("ctrl+q")
 
+    def test_win32_hotkeys_require_the_high_bit_for_each_key_group(self):
+        for hotkey, held_keys in (
+            ("right_alt", (0xA5,)),
+            ("f8", (0x77,)),
+            ("ctrl_shift_space", (0xA2, 0xA0, 0x20)),
+        ):
+            with self.subTest(hotkey=hotkey):
+                spec = voice_ptt.parse_hotkey_spec(hotkey)
+                states = dict.fromkeys(held_keys, 0x0001)
+
+                def get_key_state(vk):
+                    return states.get(vk, 0)
+
+                self.assertFalse(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
+                states.update(dict.fromkeys(held_keys, 0x8000))
+                self.assertTrue(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
+                if hotkey == "right_alt":
+                    states[0xA2] = 0x8000  # AltGr can also report Left Ctrl.
+                    self.assertTrue(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
+                states[held_keys[0]] = 0x0001
+                self.assertFalse(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
+
+    def test_right_alt_matches_pynput_alt_gr_and_virtual_key(self):
+        keyboard = SimpleNamespace(Key=SimpleNamespace(alt_r=object(), alt_gr=object()))
+        spec = voice_ptt.parse_hotkey_spec("right_alt")
+        targets, modifiers, target_vks = voice_ptt._resolve_hotkey(keyboard, spec)
+
+        self.assertEqual(modifiers, ())
+        for key in (
+            keyboard.Key.alt_r,
+            keyboard.Key.alt_gr,
+            SimpleNamespace(vk=0xA5),
+            SimpleNamespace(value=SimpleNamespace(vk=0xA5)),
+        ):
+            with self.subTest(key=key):
+                self.assertTrue(voice_ptt._key_matches_target(key, targets, target_vks))
+        self.assertFalse(voice_ptt._key_matches_target(Mock(spec=["vk"], vk=0xA4), targets, target_vks))
+
+    @unittest.skipIf(find_spec("numpy") is None, "NumPy is required for PCM resampling")
+    def test_resample_pcm16_frames_downsamples_and_preserves_signal(self):
+        raw = struct.pack("<441h", *range(-22000, 22001, 100))
+        frames = [raw[:400], raw[400:]]
+
+        resampled = voice_ptt.resample_pcm16_frames(frames, src_rate=44100, dst_rate=16000)
+
+        self.assertEqual(len(resampled), 1)
+        self.assertEqual(len(resampled[0]), 160 * 2)
+        samples = struct.unpack("<160h", resampled[0])
+        self.assertEqual((samples[0], samples[-1]), (-22000, 22000))
+        self.assertAlmostEqual(samples[80], 138, delta=1)
+
     def test_encode_pcm16_wav_writes_mono_pcm_at_requested_rate(self):
         frames = [struct.pack("<h", 123), struct.pack("<h", -456)]
         audio = voice_ptt.encode_pcm16_wav(frames, sample_rate=24000)
