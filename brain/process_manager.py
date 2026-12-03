@@ -27,6 +27,7 @@ _MANAGED_SCRIPT_MARKERS = (
     "voice_discord\\bot.py",
     "voice_discord/bot.py",
 )
+_SERVER_MARKER = "brain.main:app"
 
 
 def _terminate_process_tree(pid: int) -> None:
@@ -40,6 +41,71 @@ def _terminate_process_tree(pid: int) -> None:
         creationflags=CREATE_NO_WINDOW,
         timeout=10,
     )
+
+
+def _query_python_processes() -> list[dict[str, Any]]:
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+        "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+        timeout=10,
+    )
+    raw = (result.stdout or "").strip()
+    if result.returncode != 0 or not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def cleanup_stale_yui_processes(
+    tracked_pids: set[int] | None = None, *, include_server: bool = False
+) -> int:
+    """Terminate stale yui-core Python processes without disturbing current or tracked PIDs."""
+    if os.name != "nt":
+        return 0
+    safe_pids = set(tracked_pids or ())
+    safe_pids.add(os.getpid())
+    with suppress(Exception):
+        ppid = os.getppid()
+        if isinstance(ppid, int) and ppid > 0:
+            safe_pids.add(ppid)
+
+    project_marker = str(PROJECT_ROOT).casefold()
+    markers = list(_MANAGED_SCRIPT_MARKERS)
+    if include_server:
+        markers.append(_SERVER_MARKER)
+
+    killed = 0
+    for row in _query_python_processes():
+        cmd = str(row.get("CommandLine") or "")
+        cmd_lower = cmd.casefold()
+        if project_marker not in cmd_lower and not (include_server and _SERVER_MARKER in cmd_lower):
+            continue
+        if not any(marker.casefold() in cmd_lower for marker in markers):
+            continue
+        pid = row.get("ProcessId")
+        ppid = row.get("ParentProcessId")
+        if not isinstance(pid, int) or pid <= 0:
+            continue
+        if pid in safe_pids or (isinstance(ppid, int) and ppid in safe_pids):
+            continue
+        with suppress(Exception):
+            _terminate_process_tree(pid)
+            killed += 1
+    return killed
 
 
 class ManagedService:
@@ -211,47 +277,7 @@ class ProcessManager:
             tracked_pids = {
                 svc.proc.pid for svc in self._services.values() if svc.proc is not None and svc.running
             }
-        ps_cmd = (
-            "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
-            "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
-        )
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=CREATE_NO_WINDOW,
-            timeout=10,
-        )
-        raw = (result.stdout or "").strip()
-        if result.returncode != 0 or not raw:
-            return 0
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return 0
-        rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
-        project_marker = str(PROJECT_ROOT).casefold()
-        killed = 0
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            cmd = str(row.get("CommandLine") or "")
-            cmd_lower = cmd.casefold()
-            if project_marker not in cmd_lower:
-                continue
-            if not any(marker.casefold() in cmd_lower for marker in _MANAGED_SCRIPT_MARKERS):
-                continue
-            pid = row.get("ProcessId")
-            ppid = row.get("ParentProcessId")
-            if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
-                continue
-            if pid in tracked_pids or (isinstance(ppid, int) and ppid in tracked_pids):
-                continue
-            with suppress(Exception):
-                _terminate_process_tree(pid)
-                killed += 1
+        killed = cleanup_stale_yui_processes(tracked_pids=tracked_pids, include_server=False)
         if killed:
             self.add_log("brain", f"[MANAGER] 已清理 {killed} 个遗留后台子进程")
         return killed
@@ -319,3 +345,9 @@ class ProcessManager:
 
 
 process_manager = ProcessManager()
+
+
+if __name__ == "__main__":
+    if "--cleanup-all" in sys.argv:
+        cleaned = cleanup_stale_yui_processes(include_server=True)
+        print(f"[Yui] Cleaned {cleaned} stale background processes.")

@@ -30,6 +30,11 @@ AUX_LLM_DEFAULTS = {
     "aux_base_url": "",
     "aux_api_key": "",
 }
+LLM_FALLBACK_DEFAULTS = {
+    "auto_fallback": True,
+    "fallback_models": [],
+    "fallback_cooldown_sec": 300,
+}
 LLM_PRICING_DEFAULTS = {
     "currency": "CNY",
     "input_per_1m": 2.0,
@@ -275,6 +280,10 @@ def _default_config() -> dict[str, Any]:
             "api_key": pick(api_key_name, ""),
             "model": pick(model_name, "gpt-4o-mini"),
             **AUX_LLM_DEFAULTS,
+            **{
+                k: list(v) if isinstance(v, list) else v
+                for k, v in LLM_FALLBACK_DEFAULTS.items()
+            },
             "timeout_sec": 45,
             "pricing": dict(LLM_PRICING_DEFAULTS),
             "env_keys": {
@@ -479,6 +488,49 @@ def load_config() -> dict[str, Any]:
         return _load_config()
 
 
+def _normalize_fallback_models(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        items = re.split(r"[\s,;，]+", raw.strip())
+    elif isinstance(raw, list):
+        items = [str(item).strip() for item in raw]
+    else:
+        return []
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            cleaned.append(item)
+    return cleaned
+
+
+def _normalize_llm_config(saved: Any) -> dict[str, Any]:
+    defaults = {
+        **AUX_LLM_DEFAULTS,
+        "auto_fallback": LLM_FALLBACK_DEFAULTS["auto_fallback"],
+        "fallback_models": [],
+        "fallback_cooldown_sec": LLM_FALLBACK_DEFAULTS["fallback_cooldown_sec"],
+    }
+    llm = _deep_merge(defaults, saved) if isinstance(saved, dict) else dict(defaults)
+    for key in AUX_LLM_DEFAULTS:
+        val = llm.get(key)
+        llm[key] = val.strip() if isinstance(val, str) else ""
+    auto_val = str(llm.get("auto_fallback", True)).strip().lower()
+    if auto_val in ("0", "false", "no", "off"):
+        llm["auto_fallback"] = False
+    elif auto_val in ("1", "true", "yes", "on"):
+        llm["auto_fallback"] = True
+    else:
+        llm["auto_fallback"] = True
+    llm["fallback_models"] = _normalize_fallback_models(llm.get("fallback_models"))
+    try:
+        cooldown = int(llm.get("fallback_cooldown_sec", LLM_FALLBACK_DEFAULTS["fallback_cooldown_sec"]))
+    except (TypeError, ValueError, OverflowError):
+        cooldown = LLM_FALLBACK_DEFAULTS["fallback_cooldown_sec"]
+    llm["fallback_cooldown_sec"] = min(7200, max(30, cooldown))
+    return llm
+
+
 def _load_config() -> dict[str, Any]:
     defaults = _default_config()
     if not CONFIG_PATH.exists():
@@ -491,7 +543,7 @@ def _load_config() -> dict[str, Any]:
             # An omitted cooldown uses the frequency preset, even after merging defaults.
             proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
-        cfg["llm"] = _normalize_config_section(AUX_LLM_DEFAULTS, cfg.get("llm"))
+        cfg["llm"] = _normalize_llm_config(cfg.get("llm"))
         cfg["tts"] = _normalize_tts_config(cfg.get("tts"))
         cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
         cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
@@ -511,7 +563,7 @@ def _load_config() -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
     if "llm" in cfg:
-        cfg["llm"] = _normalize_config_section(AUX_LLM_DEFAULTS, cfg["llm"])
+        cfg["llm"] = _normalize_llm_config(cfg["llm"])
     if "tts" in cfg:
         cfg["tts"] = _normalize_tts_config(cfg["tts"])
     cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
@@ -591,6 +643,15 @@ def get_aux_llm_config() -> dict[str, str]:
             or "https://api.openai.com/v1"
         ).strip(),
         "aux_api_key": (llm["aux_api_key"] or llm.get("api_key") or os.getenv("LLM_API_KEY") or "").strip(),
+    }
+
+
+def get_llm_fallback_config() -> dict[str, Any]:
+    llm = load_config()["llm"]
+    return {
+        "auto_fallback": bool(llm.get("auto_fallback", True)),
+        "fallback_models": list(llm.get("fallback_models") or []),
+        "fallback_cooldown_sec": int(llm.get("fallback_cooldown_sec", LLM_FALLBACK_DEFAULTS["fallback_cooldown_sec"])),
     }
 
 

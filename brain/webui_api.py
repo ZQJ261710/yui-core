@@ -728,6 +728,13 @@ def api_llm_balance(payload: LLMProbePayload | None = None):
     return llm.fetch_api_balance(**(payload or LLMProbePayload()).model_dump())
 
 
+@router.post("/llm/reset-fallback")
+def api_llm_reset_fallback():
+    llm.clear_model_cooldowns()
+    process_manager.add_log("brain", "[LLM] 已重置模型降级冷却状态，恢复优先使用主模型")
+    return {"ok": True, "health": llm.get_llm_runtime_health()}
+
+
 @router.get("/tokens/stats")
 def api_token_stats(scope: Literal["day", "month", "all"] = "day"):
     return token_tracker.get_stats(scope, pricing=get_llm_pricing())
@@ -1094,6 +1101,8 @@ async def api_update_config(payload: ConfigUpdatePayload, request: Request = Non
         cfg.setdefault("agent", {})["vision_enabled"] = bool(cfg["probe"]["screen_watch"]["use_vision"])
 
     cfg = save_config(cfg, sync_env=True)
+    if payload.llm is not None:
+        llm.clear_model_cooldowns()
     if cfg["sync"]["enabled"]:
         cfg["sync"]["master_token"] = ensure_sync_master_token()
     process_manager.add_log("brain", "[CONFIG] 配置已保存并同步到 .env")

@@ -184,6 +184,20 @@ _aux_client_sig: Optional[tuple[str, str, float]] = None
 _client_lock = threading.Lock()
 _runtime_lock = threading.Lock()
 _in_flight: dict[str, tuple[str, float]] = {}
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_last_active_model: str = ""
+
+DEFAULT_GEMINI_FALLBACK_LADDER = (
+    "gemini-3.1-pro-preview",
+    "gemini-3-pro-preview",
+    "gemini-2.5-pro",
+    "gemini-2.5-pro-preview",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+)
 
 
 def _get_llm_settings() -> tuple[str, str, str]:
@@ -255,15 +269,112 @@ def _end_llm_call(call_id: str) -> None:
         _in_flight.pop(call_id, None)
 
 
+def clear_model_cooldowns() -> None:
+    global _last_active_model
+    with _runtime_lock:
+        _MODEL_COOLDOWN_UNTIL.clear()
+        _last_active_model = ""
+
+
+def get_fallback_candidates(
+    primary_model: str, fallback_cfg: dict[str, Any] | None = None
+) -> list[str]:
+    primary = (primary_model or "").strip()
+    if not primary:
+        return []
+    if fallback_cfg is None:
+        try:
+            fallback_cfg = webui_store.get_llm_fallback_config()
+        except Exception:
+            fallback_cfg = {"auto_fallback": True, "fallback_models": [], "fallback_cooldown_sec": 300}
+
+    if not fallback_cfg.get("auto_fallback", True):
+        return [primary]
+
+    explicit = [str(m).strip() for m in (fallback_cfg.get("fallback_models") or []) if str(m).strip()]
+    candidates = [primary]
+    seen = {primary}
+    if explicit:
+        for item in explicit:
+            if item not in seen:
+                seen.add(item)
+                candidates.append(item)
+        return candidates
+
+    lower = primary.lower()
+    if lower.startswith("gemini-"):
+        ladder_lower = [m.lower() for m in DEFAULT_GEMINI_FALLBACK_LADDER]
+        if lower in ladder_lower:
+            idx = ladder_lower.index(lower)
+            tail = DEFAULT_GEMINI_FALLBACK_LADDER[idx + 1 :]
+        elif "lite" in lower:
+            tail = ("gemini-2.5-flash-lite", "gemini-2.0-flash-lite")
+        elif "flash" in lower:
+            tail = ("gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+        else:
+            # Custom or newer Gemini Pro/Experimental tier falls back cleanly to Flash -> Lite tiers.
+            tail = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+        for item in tail:
+            if item.lower() != lower and item not in seen:
+                seen.add(item)
+                candidates.append(item)
+    return candidates
+
+
+def _is_fallback_trigger_error(exc: Exception) -> tuple[bool, bool, str, int]:
+    """Return (should_fallback, should_cooldown, reason, min_cooldown_sec)."""
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and getattr(exc, "response", None) is not None:
+        status_code = getattr(exc.response, "status_code", None)
+    msg = str(exc).lower()
+
+    if status_code in (401, 403):
+        return False, False, f"auth_{status_code}", 0
+    if status_code == 400 and "quota" not in msg and "rate limit" not in msg:
+        return False, False, "bad_request_400", 0
+
+    is_quota = (
+        status_code == 429
+        or "resource_exhausted" in msg
+        or "quota" in msg
+        or "rate limit" in msg
+        or "too many requests" in msg
+        or "ratelimit" in type(exc).__name__.lower()
+    )
+    if is_quota:
+        min_cd = 900 if ("daily" in msg or "per_day" in msg or "day" in msg) else 0
+        return True, True, "quota_429", min_cd
+
+    if status_code in (503, 529) or "overloaded" in msg or "service unavailable" in msg:
+        return True, True, f"overloaded_{status_code or 503}", 0
+
+    if status_code == 404 or "not found" in msg or "does not exist" in msg:
+        return True, True, "not_found_404", 0
+
+    return False, False, type(exc).__name__, 0
+
+
 def get_llm_runtime_health() -> dict[str, Any]:
     timeout_sec = _get_llm_timeout()
     watchdog_sec = max(60.0, timeout_sec + 15.0)
+    try:
+        configured_model = _get_model()
+    except Exception:
+        configured_model = ""
+    now = time.monotonic()
     with _runtime_lock:
-        now = time.monotonic()
         calls = [
             {"id": call_id, "source": source, "elapsed_sec": max(0.0, now - started)}
             for call_id, (source, started) in _in_flight.items()
         ]
+        expired = [m for m, until in _MODEL_COOLDOWN_UNTIL.items() if until <= now]
+        for m in expired:
+            _MODEL_COOLDOWN_UNTIL.pop(m, None)
+        cooled_down = [
+            {"model": m, "remaining_sec": max(1, int(round(until - now)))}
+            for m, until in sorted(_MODEL_COOLDOWN_UNTIL.items(), key=lambda item: item[1])
+        ]
+        active_model = _last_active_model or configured_model
     stalled = sum(call["elapsed_sec"] > watchdog_sec for call in calls)
     return {
         "healthy": stalled == 0,
@@ -272,6 +383,9 @@ def get_llm_runtime_health() -> dict[str, Any]:
         "timeout_sec": timeout_sec,
         "watchdog_sec": watchdog_sec,
         "calls": calls,
+        "configured_model": configured_model,
+        "active_model": active_model,
+        "cooled_down_models": cooled_down,
     }
 
 
@@ -283,13 +397,52 @@ def _record_llm_usage(source: str, model: str, resp: Any) -> None:
 
 
 def _tracked_completion(client: Any, model: str, source: str, **kwargs: Any) -> Any:
-    call_id = _begin_llm_call(source)
+    global _last_active_model
     try:
-        resp = client.chat.completions.create(model=model, **kwargs)
-    finally:
-        _end_llm_call(call_id)
-    _record_llm_usage(source, model, resp)
-    return resp
+        fallback_cfg = webui_store.get_llm_fallback_config()
+    except Exception:
+        fallback_cfg = {"auto_fallback": True, "fallback_models": [], "fallback_cooldown_sec": 300}
+
+    candidates = get_fallback_candidates(model, fallback_cfg) or [model]
+    now = time.monotonic()
+    with _runtime_lock:
+        active_candidates = [m for m in candidates if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+    ordered = active_candidates if active_candidates else list(reversed(candidates))
+
+    cooldown_base = int(fallback_cfg.get("fallback_cooldown_sec", 300) or 300)
+    last_exc: Exception | None = None
+
+    for idx, candidate in enumerate(ordered):
+        call_id = _begin_llm_call(source)
+        try:
+            resp = client.chat.completions.create(model=candidate, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            should_fb, should_cd, reason, min_cd = _is_fallback_trigger_error(exc)
+            if not should_fb or idx >= len(ordered) - 1:
+                raise
+            if should_cd:
+                with _runtime_lock:
+                    _MODEL_COOLDOWN_UNTIL[candidate] = time.monotonic() + max(cooldown_base, min_cd)
+            next_candidate = ordered[idx + 1]
+            with suppress(Exception):
+                process_manager.add_log(
+                    "brain",
+                    f"[LLM FALLBACK] {candidate} 额度受限/不可用 ({reason}) → 自动切换至 {next_candidate}",
+                )
+            continue
+        finally:
+            _end_llm_call(call_id)
+
+        with _runtime_lock:
+            _last_active_model = candidate
+            _MODEL_COOLDOWN_UNTIL.pop(candidate, None)
+        _record_llm_usage(source, candidate, resp)
+        return resp
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No LLM model candidates available")
 
 
 def _get_model() -> str:

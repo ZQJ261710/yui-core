@@ -766,7 +766,7 @@
           </div>
         </div>
         <details class="adv-details llm-aux-details">
-          <summary>辅助小模型使用其他服务商</summary>
+          <summary>辅助小模型使用其他服务商 &amp; 额度用完自动降级</summary>
           <div class="grid-2">
             <div class="field">
               <label for="llm-aux-base-url">辅助模型 API Base URL</label>
@@ -778,6 +778,25 @@
                 <input id="llm-aux-api-key" type="password" placeholder="留空则复用主模型 Key" />
                 <button type="button" class="btn" onclick="toggleSecret('llm-aux-api-key')">显示</button>
               </div>
+            </div>
+            <div class="field">
+              <label class="inline-check"><input id="llmAutoFallback" type="checkbox" checked /> <span>额度用完 (429/503) 自动降级低级模型</span></label>
+              <p class="service-meta">使用 Gemini 时留空下方列表即可自动按 Pro → Flash → Flash-Lite 逐级降级；也支持自定义逗号分隔模型链。</p>
+            </div>
+            <div class="field">
+              <label for="llmFallbackModels">自定义降级模型链（可选）</label>
+              <input id="llmFallbackModels" placeholder="如：gemini-2.5-flash, gemini-2.5-flash-lite" />
+            </div>
+            <div class="field">
+              <label for="llmFallbackCooldown">降级冷却恢复（秒）</label>
+              <input id="llmFallbackCooldown" type="number" min="30" max="7200" step="30" value="300" />
+            </div>
+            <div class="field">
+              <label>当前模型路由状态</label>
+              <div class="btn-row">
+                <button type="button" class="btn sm" onclick="resetLLMFallback()">🔄 恢复使用主模型</button>
+              </div>
+              <div id="llmFallbackStatus" class="service-meta"></div>
             </div>
           </div>
         </details>
@@ -2449,6 +2468,11 @@
       document.getElementById("llm-aux-model").value = llm.aux_model || "";
       document.getElementById("llm-aux-base-url").value = llm.aux_base_url || "";
       document.getElementById("llm-aux-api-key").value = llm.aux_api_key || "";
+      document.getElementById("llmAutoFallback").checked = llm.auto_fallback !== false;
+      document.getElementById("llmFallbackModels").value = Array.isArray(llm.fallback_models)
+        ? llm.fallback_models.join(", ")
+        : (llm.fallback_models || "");
+      document.getElementById("llmFallbackCooldown").value = llm.fallback_cooldown_sec ?? 300;
       document.getElementById("llmTimeoutSec").value = llm.timeout_sec ?? 45;
       for (const field of document.querySelectorAll("#llmPricing [name]")) {
         field.value = llm.pricing?.[field.name] ?? (field.defaultValue ?? "CNY");
@@ -2732,6 +2756,20 @@
         api_key: document.getElementById("llmApiKey").value.trim(),
         timeout_sec: timeout.valueAsNumber,
       };
+    }
+
+    async function resetLLMFallback() {
+      try {
+        const res = await api("/api/llm/reset-fallback", { method: "POST" });
+        const statusEl = document.getElementById("llmFallbackStatus");
+        if (statusEl) {
+          statusEl.textContent = `已恢复优先使用：${res.health?.configured_model || "主模型"}`;
+        }
+        toast("已重置模型降级冷却状态");
+        await refreshStatus();
+      } catch (e) {
+        toast("重置失败：" + e.message);
+      }
     }
 
     async function refreshLLMModels() {
@@ -3053,6 +3091,12 @@
               aux_model: document.getElementById("llm-aux-model").value.trim(),
               aux_base_url: auxBaseUrl.value.trim(),
               aux_api_key: document.getElementById("llm-aux-api-key").value.trim(),
+              auto_fallback: document.getElementById("llmAutoFallback").checked,
+              fallback_models: document.getElementById("llmFallbackModels").value
+                .split(/[\s,;，]+/)
+                .map(s => s.trim())
+                .filter(Boolean),
+              fallback_cooldown_sec: Number(document.getElementById("llmFallbackCooldown").value) || 300,
               pricing,
             },
             tts: readTTSSettings(),
