@@ -20,6 +20,14 @@
         <button id="history-toggle" type="button" aria-expanded="false" aria-controls="history-drawer">记录</button>
         <button id="sleep-toggle" type="button" aria-pressed="false">睡眠</button>
         <button id="mode-toggle" type="button" aria-pressed="false">纯试听</button>
+        <div class="bond-control">
+          <button id="bond-pill" type="button" class="bond-pill" aria-haspopup="dialog" aria-controls="bond-modal" title="查看她写给你的心事小信">
+            <span id="bond-days-text">相伴 1 天</span>
+            <span class="bond-envelope" aria-hidden="true">💌</span>
+            <span id="bond-unread-badge" class="bond-unread" hidden>0</span>
+          </button>
+          <p id="bond-notice" role="status"></p>
+        </div>
       </div>
     </header>
     <aside id="history-drawer" hidden aria-label="对话记录">
@@ -68,6 +76,26 @@
     </section>
     <footer id="credit"></footer>
   </main>
+  <div id="bond-backdrop" hidden aria-hidden="true"></div>
+  <dialog id="bond-modal" hidden role="dialog" aria-modal="true" aria-labelledby="bond-modal-title" aria-describedby="bond-modal-subtitle">
+    <div class="bond-letter-heading">
+      <div>
+        <h2 id="bond-modal-title">心事信箱</h2>
+        <p id="bond-modal-subtitle">相伴 1 天</p>
+      </div>
+      <button id="bond-modal-close" type="button" autofocus>收好啦</button>
+    </div>
+    <nav id="bond-letter-nav" aria-label="翻看小信" hidden></nav>
+    <article id="bond-letter-reader" hidden aria-labelledby="bond-letter-title">
+      <h3 id="bond-letter-title"></h3>
+      <p class="bond-letter-meta"><time id="bond-letter-date"></time><span id="bond-letter-mood" hidden></span></p>
+      <p id="bond-letter-content"></p>
+    </article>
+    <div class="bond-letter-actions">
+      <button id="bond-generate-btn" type="button">写一封今天的小信</button>
+      <p id="bond-modal-status" role="status"></p>
+    </div>
+  </dialog>
   <dialog id="import-modal" hidden role="dialog" aria-labelledby="import-title">
     <form id="import-form">
       <div class="import-heading">

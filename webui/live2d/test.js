@@ -730,12 +730,203 @@ async function pollSleepMutter() {
   finally { mutterInFlight = false; }
 }
 
+const bondDialog = byId("bond-modal");
+const bondPill = byId("bond-pill");
+const bondNav = byId("bond-letter-nav");
+const bondReader = byId("bond-letter-reader");
+const bondGenerate = byId("bond-generate-btn");
+const bondClose = byId("bond-modal-close");
+const bondBackdrop = byId("bond-backdrop");
+const bondStatus = byId("bond-modal-status");
+const bondNotice = byId("bond-notice");
+const bondReads = new Set();
+let bondReadQueue = Promise.resolve();
+let cottageLetters = [];
+let cottageBondSummary;
+let cottageBondRevision = 0;
+let cottageBondRequest = 0;
+let activeBondLetterId;
+let bondNoticeTimer;
+
+function renderCottageBondSummary(summary) {
+  if (!summary) return;
+  cottageBondSummary = summary;
+  const count = summary?.unread_letters ?? 0;
+  const days = "相伴 " + (summary.companion_days ?? 1) + " 天";
+  const subtitle = [days, summary.bond_title].filter(Boolean).join(" · ");
+  const badge = byId("bond-unread-badge");
+  byId("bond-days-text").textContent = days;
+  byId("bond-modal-subtitle").textContent = subtitle;
+  badge.textContent = count;
+  badge.hidden = count === 0;
+  bondPill.classList.toggle("has-unread", count > 0);
+  bondPill.title = subtitle + " · 查看她写给你的心事小信";
+  bondPill.setAttribute("aria-label", [subtitle, "打开心事信箱", count && count + " 封未读小信"]
+    .filter(Boolean).join("，"));
+}
+
+function clearBondNotice() {
+  clearTimeout(bondNoticeTimer);
+  bondNotice.textContent = "";
+}
+
+function showCottageLetter(letter) {
+  activeBondLetterId = letter?.id;
+  bondReader.hidden = !letter;
+  if (!bondGenerate.disabled) bondStatus.textContent = letter ? "" : "信箱里还没有小信。";
+  if (!letter) return;
+  for (const chip of bondNav.children) {
+    chip.setAttribute("aria-current", String(chip.dataset.letterId === String(letter.id)));
+  }
+  byId("bond-letter-title").textContent = letter.title;
+  const date = byId("bond-letter-date");
+  date.textContent = letter.created_at?.slice(0, 16).replace("T", " ") || "";
+  date.dateTime = date.textContent.replace(" ", "T");
+  const mood = byId("bond-letter-mood");
+  mood.textContent = letter.mood || "";
+  mood.hidden = !letter.mood;
+  byId("bond-letter-content").textContent = letter.content;
+  if (!letter.is_read && !bondReads.has(letter.id)) {
+    bondReads.add(letter.id);
+    bondReadQueue = bondReadQueue.then(() => markCottageLetterRead(letter));
+  }
+}
+
+function renderCottageLetters(preferredId = activeBondLetterId) {
+  const focusedId = bondNav.contains(document.activeElement) ? document.activeElement.dataset.letterId : undefined;
+  bondNav.replaceChildren(...cottageLetters.map(letter => {
+    const chip = element("button", letter.title);
+    chip.type = "button";
+    chip.dataset.letterId = String(letter.id);
+    chip.addEventListener("click", () => showCottageLetter(letter));
+    return chip;
+  }));
+  bondNav.hidden = cottageLetters.length < 2;
+  showCottageLetter(cottageLetters.find(letter => letter.id === preferredId)
+    ?? cottageLetters.find(letter => !letter.is_read) ?? cottageLetters[0]);
+  if (focusedId) {
+    const chip = Array.from(bondNav.children).find(button => button.dataset.letterId === focusedId);
+    (chip && !bondNav.hidden ? chip : bondClose).focus();
+  }
+}
+
+async function loadCottageBond() {
+  const request = ++cottageBondRequest;
+  const revision = cottageBondRevision;
+  try {
+    const data = await apiJson("/api/bond");
+    if (request !== cottageBondRequest) return;
+    if (revision !== cottageBondRevision) {
+      if (!bondDialog.hidden) return loadCottageBond();
+      return;
+    }
+    ++cottageBondRevision;
+    renderCottageBondSummary(data.summary);
+    if (bondDialog.hidden) return;
+    cottageLetters = data.letters ?? [];
+    renderCottageLetters();
+  } catch (error) {
+    if (request === cottageBondRequest && !bondDialog.hidden && !bondGenerate.disabled) {
+      bondStatus.textContent = "暂时没能打开信箱：" + error.message;
+    }
+  }
+}
+
+async function markCottageLetterRead(letter) {
+  try {
+    const data = await apiJson("/api/bond/letters/" + encodeURIComponent(letter.id) + "/read", { method: "POST" });
+    letter.is_read = true;
+    const currentLetter = cottageLetters.find(item => item.id === letter.id);
+    if (currentLetter) currentLetter.is_read = true;
+    ++cottageBondRevision;
+    renderCottageBondSummary({ ...cottageBondSummary, unread_letters: data.unread_letters });
+  } catch (error) {
+    if (!bondDialog.hidden && activeBondLetterId === letter.id && !bondGenerate.disabled) {
+      bondStatus.textContent = "未能标记已读：" + error.message;
+    }
+  } finally {
+    bondReads.delete(letter.id);
+  }
+}
+
+bondPill.addEventListener("click", () => {
+  if (!bondDialog.hidden) return;
+  clearBondNotice();
+  activeBondLetterId = undefined;
+  cottageLetters = [];
+  bondNav.hidden = true;
+  bondReader.hidden = true;
+  bondStatus.textContent = bondGenerate.disabled ? "她正在写小信…" : "正在打开信箱…";
+  bondDialog.hidden = false;
+  if (typeof bondDialog.showModal === "function") {
+    bondDialog.showModal();
+  } else {
+    bondBackdrop.hidden = false;
+    document.querySelector(".cottage").inert = true;
+    bondClose.focus();
+  }
+  void loadCottageBond();
+});
+
+function closeCottageBond() {
+  if (bondDialog.open) bondDialog.close();
+  if (!bondBackdrop.hidden) {
+    bondBackdrop.hidden = true;
+    document.querySelector(".cottage").inert = false;
+  }
+  bondDialog.hidden = true;
+  bondPill.focus();
+}
+
+bondClose.addEventListener("click", closeCottageBond);
+bondBackdrop.addEventListener("click", closeCottageBond);
+bondDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  closeCottageBond();
+});
+bondDialog.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !bondBackdrop.hidden) closeCottageBond();
+});
+bondDialog.addEventListener("click", event => {
+  if (event.target !== bondDialog) return;
+  const { left, right, top, bottom } = bondDialog.getBoundingClientRect();
+  if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) {
+    closeCottageBond();
+  }
+});
+
+bondGenerate.addEventListener("click", async () => {
+  if (bondGenerate.disabled) return;
+  bondGenerate.disabled = true;
+  bondGenerate.textContent = "她正在写小信…";
+  bondStatus.textContent = "她正在写小信…";
+  try {
+    const data = await apiJson("/api/bond/letters/generate", { method: "POST" });
+    ++cottageBondRevision;
+    renderCottageBondSummary({ ...cottageBondSummary, unread_letters: data.unread_letters });
+    if (!bondDialog.hidden) {
+      const letter = data.letter;
+      cottageLetters = [letter, ...cottageLetters.filter(item => item.id !== letter.id)];
+      renderCottageLetters(letter.id);
+      bondStatus.textContent = "今天的小信写好啦。";
+    }
+  } catch (error) {
+    if (!bondDialog.hidden) bondStatus.textContent = "小信没能写好：" + error.message;
+  } finally {
+    bondGenerate.disabled = false;
+    bondGenerate.textContent = "写一封今天的小信";
+  }
+});
+
 async function refreshStatus() {
+  const bondRevision = cottageBondRevision;
   const data = await apiJson("/api/status");
+  if (bondRevision === cottageBondRevision) renderCottageBondSummary(data.bond_summary);
   byId("name").textContent = data.active_persona?.name || "Yui";
   const state = data.life?.state;
   byId("persona-status").textContent = [state?.mood, state?.activity].filter(Boolean).join(" · ");
   setSleeping(Boolean(data.screen_watch?.sleep_mode));
+  return cottageBondSummary;
 }
 
 // Serialize history reads with requests that also write chat messages.
@@ -786,8 +977,7 @@ async function pollUpdates() {
       const latest = await readHistory();
       const speakNew = historyReady;
       historyReady = true;
-      if (!latest) return;
-      if (latest.id > previousCursor) {
+      if (latest && latest.id > previousCursor) {
         showMessage(latest);
         void triggerSubtleExpression(currentModel, latest.content, latest.meta?.action || "");
         if (speakNew && autoTTS) void speakText(latest.content);
@@ -808,9 +998,29 @@ function connectChatEvents() {
   // EventSource reconnects interrupted streams and stops on HTTP 401 or 403.
   let connected = false;
   stream.onopen = () => {
-    if (connected) void pollUpdates();
+    if (connected) {
+      void pollUpdates();
+      if (!bondDialog.hidden) void loadCottageBond();
+    }
     connected = true;
   };
+  stream.addEventListener("bond_letter", async event => {
+    if (!bondDialog.hidden) {
+      if (!bondGenerate.disabled) void loadCottageBond();
+      return;
+    }
+    let letter;
+    try {
+      const data = JSON.parse(event.data);
+      letter = (data?.payload ?? data)?.letter;
+    } catch { /* Refresh the badge even without a letter payload. */ }
+    const summary = await refreshStatus().catch(() => undefined);
+    if (!bondDialog.hidden || !summary?.unread_letters) return;
+    if (letter?.persona_id && letter.persona_id !== summary.persona_id) return;
+    clearBondNotice();
+    bondNotice.textContent = "有一封心事小信到了。";
+    bondNoticeTimer = setTimeout(clearBondNotice, 4500);
+  });
   stream.addEventListener("chat_message", event => {
     let data;
     try { data = JSON.parse(event.data); } catch { return; }
@@ -1173,7 +1383,7 @@ function setDrawer(open) {
 historyToggle.addEventListener("click", () => setDrawer(drawer.hidden));
 byId("history-close").addEventListener("click", () => setDrawer(false));
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !importModal.open && !drawer.hidden) setDrawer(false);
+  if (event.key === "Escape" && !importModal.open && !bondDialog.open && !drawer.hidden) setDrawer(false);
 });
 
 sleepToggle.addEventListener("click", async () => {

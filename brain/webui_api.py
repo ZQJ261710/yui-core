@@ -17,9 +17,10 @@ import edge_tts
 import httpx
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from brain import (
+    bond_engine,
     chat_store,
     companion_fx,
     db,
@@ -96,6 +97,17 @@ class LLMProbePayload(BaseModel):
     base_url: str = ""
     api_key: str = ""
     timeout_sec: float = 15.0
+
+
+class BondLetterGeneratePayload(BaseModel):
+    trigger_type: str = "manual"
+
+
+class BondMilestonePayload(BaseModel):
+    title: str
+    date_str: str = Field(validation_alias=AliasChoices("date_str", "date"))
+    recurring: str = Field(default="yearly", validation_alias=AliasChoices("recurring", "repeat"))
+    note: str = ""
 
 
 class ProbeSleepPayload(BaseModel):
@@ -718,6 +730,7 @@ async def api_status():
             "config": get_life_config(),
         },
         "emotion": emotion_engine.get_emotion_state(active["id"]),
+        "bond_summary": bond_engine.get_bond_summary(active["id"]),
         "memory": {
             "stats": mem_stats,
             "config": mem_cfg,
@@ -733,6 +746,74 @@ async def api_status():
         "weather": weather_engine.get_cached_weather(),
         "reminders_pending": len(reminder_engine.list_reminders(status="pending", limit=20)),
     }
+
+
+@router.get("/bond")
+def api_bond():
+    persona_id = get_active_persona()["id"]
+    return {
+        "ok": True,
+        "summary": bond_engine.get_bond_summary(persona_id),
+        "letters": bond_engine.list_letters(persona_id),
+        "milestones": bond_engine.list_milestones(persona_id),
+    }
+
+
+@router.post("/bond/letters/generate")
+async def api_bond_generate_letter(payload: BondLetterGeneratePayload | None = None):
+    if not llm.has_api_key():
+        raise HTTPException(status_code=400, detail="请先配置 LLM API Key")
+    active = get_active_persona()
+    payload = payload or BondLetterGeneratePayload()
+    letter = await asyncio.to_thread(
+        bond_engine.generate_and_save_letter, active, trigger_type=payload.trigger_type,
+    )
+    device_hub.publish_event("bond_letter", {"letter": letter})
+    return {
+        "ok": True,
+        "letter": letter,
+        "unread_letters": bond_engine.get_unread_letter_count(active["id"]),
+    }
+
+
+@router.post("/bond/letters/{letter_id}/read")
+def api_bond_mark_letter_read(letter_id: int):
+    active = get_active_persona()
+    letter = bond_engine.mark_letter_read(letter_id)
+    if letter is None:
+        raise HTTPException(status_code=404, detail="来信不存在")
+    return {
+        "ok": True,
+        "letter": letter,
+        "unread_letters": bond_engine.get_unread_letter_count(active["id"]),
+    }
+
+
+@router.delete("/bond/letters/{letter_id}")
+def api_bond_delete_letter(letter_id: int):
+    active = get_active_persona()
+    if not bond_engine.delete_letter(letter_id):
+        raise HTTPException(status_code=404, detail="来信不存在")
+    return {"ok": True, "unread_letters": bond_engine.get_unread_letter_count(active["id"])}
+
+
+@router.post("/bond/milestones")
+def api_bond_add_milestone(payload: BondMilestonePayload):
+    active = get_active_persona()
+    try:
+        milestone = bond_engine.add_milestone(
+            active["id"], payload.title, payload.date_str, recurring=payload.recurring, note=payload.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "milestone": milestone}
+
+
+@router.delete("/bond/milestones/{milestone_id}")
+def api_bond_delete_milestone(milestone_id: int):
+    if not bond_engine.delete_milestone(milestone_id):
+        raise HTTPException(status_code=404, detail="纪念日不存在")
+    return {"ok": True}
 
 
 @router.post("/llm/models")

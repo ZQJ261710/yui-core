@@ -7,7 +7,7 @@ from datetime import time as clock_time
 from pathlib import Path
 from typing import Any
 
-from brain import activity_digest, chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
+from brain import activity_digest, bond_engine, chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
 from brain import screen_watcher, time_utils, webui_store
 from brain.process_manager import process_manager
 
@@ -119,28 +119,29 @@ class ProactiveEngine:
     def _select_trigger_locked(
         self, cfg: dict[str, Any], scene: str, window_dwell: float,
         scene_dwell: float, scene_started_at: float | None, quiet_sec: float, now: float,
-        now_loc: datetime, emotion: dict[str, Any],
-    ) -> str:
+        now_loc: datetime, emotion: dict[str, Any], persona_id: str,
+    ) -> tuple[str, dict[str, Any] | None, dict[str, Any] | None]:
         triggers = cfg["triggers"]
         min_dwell = cfg["dwell_sec"]
+        cooldown = cfg["min_cooldown_sec"]
         if triggers["returned_pc"] and self._pending_return_away_sec >= 300:
-            return "returned_pc"
+            return "returned_pc", None, None
         # A long scene can span multiple windows, including different code projects.
         if window_dwell < min_dwell:
-            return ""
+            return "", None, None
         if (
             triggers["activity_shift"]
             and self._pending_shift
             and now - self._pending_shift["at"] <= 180
         ):
-            return "activity_shift"
+            return "activity_shift", None, None
         if (
             triggers["deep_focus"]
             and scene_dwell >= 1800
             and scene in ("coding", "gaming")
             and self._deep_focus_notified_at != scene_started_at
         ):
-            return "deep_focus"
+            return "deep_focus", None, None
         if (
             triggers["scene_interest"]
             and scene != self._last_scene_interest_scene
@@ -149,19 +150,31 @@ class ProactiveEngine:
                 or (scene == "browsing" and scene_dwell >= max(min_dwell, 90))
             )
         ):
-            return "scene_interest"
+            return "scene_interest", None, None
+        if scene_dwell >= min_dwell:
+            if triggers.get("daily_ritual", False) and quiet_sec >= max(cooldown, 300):
+                ritual_slot = bond_engine.check_daily_ritual_slot(persona_id, now=now_loc)
+                if ritual_slot is not None:
+                    return "daily_ritual", ritual_slot, None
+            if triggers.get("memory_followup", False) and quiet_sec >= max(cooldown, 600):
+                mem_cfg = webui_store.get_memory_config()
+                if mem_cfg["enabled"]:
+                    care_candidate = bond_engine.pick_care_followup_candidate(
+                        persona_id, share_across_personas=mem_cfg["share_across_personas"], now=now_loc,
+                    )
+                    if care_candidate is not None:
+                        return "memory_followup", None, care_candidate
         if triggers.get("idle_impulse", True) and scene_dwell >= min_dwell:
-            cooldown = cfg["min_cooldown_sec"]
             if (
                 clock_time(0, 30) <= now_loc.time() < clock_time(5)
                 and emotion["energy"] <= 42
                 and quiet_sec >= cooldown
             ):
-                return "late_night_care"
+                return "late_night_care", None, None
             idle_threshold = 420 if emotion["loneliness"] >= 55 else max(cooldown, 600)
             if quiet_sec >= idle_threshold:
-                return "idle_impulse"
-        return ""
+                return "idle_impulse", None, None
+        return "", None, None
 
     @staticmethod
     def _remove_image(path: Path) -> None:
@@ -252,15 +265,18 @@ class ProactiveEngine:
             now_loc = time_utils.now_local()
             try:
                 active_persona = webui_store.get_active_persona()
-                emotion_state = emotion_engine.get_emotion_state(active_persona["id"], now=now_loc)
+                persona_id = active_persona["id"]
+                emotion_state = emotion_engine.get_emotion_state(persona_id, now=now_loc)
+                trigger, ritual_slot, care_candidate = trigger_override, None, None
+                if not trigger:
+                    trigger, ritual_slot, care_candidate = self._select_trigger_locked(
+                        cfg, scene, window_dwell, scene_dwell, scene_started_at, quiet_sec, now,
+                        now_loc, emotion_state, persona_id,
+                    )
             except Exception as exc:
-                process_manager.add_log("brain", f"[PROACTIVE WARN] Emotion state: {type(exc).__name__}")
+                process_manager.add_log("brain", f"[PROACTIVE WARN] Trigger selection: {type(exc).__name__}")
                 return {"ok": False, "reason": "error"}
 
-            trigger = trigger_override or self._select_trigger_locked(
-                cfg, scene, window_dwell, scene_dwell, scene_started_at, quiet_sec, now,
-                now_loc, emotion_state,
-            )
             if not trigger and not force:
                 return {"ok": False, "reason": "dwell"}
             trigger = trigger or "manual"
@@ -294,6 +310,7 @@ class ProactiveEngine:
             life_context = life_engine.format_life_context_block(life_state, life_events, now_loc)
             memory_context = self._recall_memory(f"{title} {recent_activity or activity_summary}", now_loc)
             emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
+            bond_context = bond_engine.format_bond_context_block(persona_id, now=now_loc)
 
             activity_details = [activity_summary, recent_activity]
             if shift:
@@ -306,6 +323,19 @@ class ProactiveEngine:
                 activity_details.append(f"刚回到电脑前，离开了约 {away_seconds / 60:.0f} 分钟。")
             if last_topic_tag:
                 activity_details.append(f"上次主动聊天的话题：{last_topic_tag}。")
+            if trigger == "daily_ritual" and ritual_slot is not None:
+                slot = ritual_slot["slot"]
+                if slot == "milestone":
+                    activity_details.append(f"纪念日时段：{ritual_slot['milestone']['title']}。")
+                elif slot == "morning":
+                    activity_details.append("早安时段：适合道一声早安。")
+                elif slot == "evening":
+                    activity_details.append("晚安时段：适合道一声晚安。")
+            if trigger == "memory_followup" and care_candidate is not None:
+                activity_details.append(
+                    f"你一直记挂着对方之前提过的一件事："
+                    f"[{care_candidate['category']}] {care_candidate['content']}"
+                )
 
             if cfg["use_vision"] and ag_cfg["vision_enabled"] and proc and title and not immune:
                 image_path = self._capture_image(sw_cfg)
@@ -327,6 +357,7 @@ class ProactiveEngine:
                 life_context=life_context,
                 memory_context=memory_context,
                 emotion_context=emotion_context,
+                bond_context=bond_context,
                 image_path=image_path,
                 force=force,
                 persona=active_persona,
@@ -355,6 +386,18 @@ class ProactiveEngine:
                 if not model_skip:
                     message = chat_store.add_message("assistant", msg, source="proactive", meta=meta)
                     saved = bool(attachments)
+                    if result["should_speak"]:
+                        try:
+                            if trigger == "daily_ritual" and ritual_slot is not None:
+                                bond_engine.mark_ritual_sent(persona_id, ritual_slot["slot"], now=now_loc)
+                            elif trigger == "memory_followup" and care_candidate is not None:
+                                bond_engine.mark_memory_followed_up(
+                                    persona_id, care_candidate["id"], now=now_loc,
+                                )
+                        except Exception as exc:
+                            process_manager.add_log(
+                                "brain", f"[PROACTIVE WARN] Bond update: {type(exc).__name__}",
+                            )
 
                 self._last_proactive_at = time.monotonic()
                 if (

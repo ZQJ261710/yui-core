@@ -15,6 +15,7 @@ from pydantic import BaseModel
 load_dotenv()
 
 from brain import (
+    bond_engine,
     chat_store,
     companion_fx,
     db,
@@ -109,6 +110,7 @@ async def lifespan(_: FastAPI):
     db.init_db()
     chat_store.init_chat_db()
     emotion_engine.init_emotion_db()
+    bond_engine.init_bond_db()
     life_engine.init_life_db()
     memory_engine.init_memory_db()
     pc_agent.init_agent_db()
@@ -309,6 +311,7 @@ def voice_greet(payload: GreetPayload):
     active_persona = get_active_persona()
     emotion_state = emotion_engine.get_emotion_state(active_persona["id"], now=now_loc)
     emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
+    bond_context = bond_engine.format_bond_context_block(active_persona["id"], now=now_loc)
 
     life_state, life_events = life_engine.ensure_life_up_to_date(
         force=False,
@@ -349,6 +352,7 @@ def voice_greet(payload: GreetPayload):
         life_context=life_context,
         memory_context=memory_context,
         emotion_context=emotion_context,
+        bond_context=bond_context,
     )
     db.update_last_greeted(ts)
 
@@ -453,6 +457,11 @@ def chat_endpoint(payload: ChatPayload):
     now_loc = time_utils.now_local()
     active_persona = get_active_persona()
     emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
+    user_mood = emotion_engine.detect_user_mood(user_text, now=now_loc)
+    empathy_context = emotion_engine.format_user_empathy_block(user_mood, emotion_state, now=now_loc)
+    bond_engine.record_chat_interaction(
+        active_persona["id"], user_text=user_text, user_mood=user_mood, now=now_loc,
+    )
 
     def decide_voice(reply: str, action: str = "") -> dict[str, Any]:
         return voice_policy.decide_voice_reply(
@@ -535,6 +544,7 @@ def chat_endpoint(payload: ChatPayload):
     recent_logs = db.get_recent_activities(minutes=30)
     last_msg = history[-1] if history else None
     emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
+    bond_context = bond_engine.format_bond_context_block(active_persona["id"], now=now_loc)
 
     life_state, life_events = life_engine.ensure_life_up_to_date(
         force=False,
@@ -592,6 +602,8 @@ def chat_endpoint(payload: ChatPayload):
             life_context=life_context,
             memory_context=memory_context,
             emotion_context=emotion_context,
+            bond_context=bond_context,
+            empathy_context=empathy_context,
             weather_context=weather_context,
             tools=active_tools,
             tool_executor=lambda name, args: pc_agent.handle_tool_call(
@@ -647,6 +659,13 @@ def chat_endpoint(payload: ChatPayload):
     process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
     process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
     memory_engine.maybe_schedule_extraction(user_text=user_text)
+    with suppress(Exception):
+        bond_engine.maybe_schedule_auto_letter(
+            active_persona,
+            user_mood=user_mood,
+            on_created=lambda letter: device_hub.publish_event("bond_letter", {"letter": letter}),
+            now=now_loc,
+        )
 
     return {
         "ok": True,

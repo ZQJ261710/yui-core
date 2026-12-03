@@ -43,6 +43,7 @@ header h1, .back, footer a, footer span, .picker {
 .back span { margin-right: .25em; }
 h1 { font-size: .95rem; font-weight: 600; letter-spacing: .12em; padding: 5px 15px; }
 .portrait {
+  position: relative;
   height: clamp(300px, calc(100svh - 285px), 790px);
   display: grid; align-items: center; justify-items: end;
 }
@@ -213,4 +214,78 @@ footer a, footer span { font-size: .74rem; padding: 6px 13px; }
   #import-form { padding: 14px; }
   #speech-form textarea { grid-column: 1 / -1; }
   #mic-btn { grid-column: 2; }
+}
+.bond-control, #bond-modal {
+  --letter-paper: #fff9f0;
+  --letter-edge: #e5c4af;
+  --letter-ink: #59382d;
+  --letter-accent: #983f36;
+}
+.bond-control { position: relative; }
+.header-controls .bond-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  color: var(--letter-ink); background: #fff4e8f2; border-color: var(--letter-edge);
+  box-shadow: 0 2px 12px #6240291f;
+}
+.header-controls .bond-pill:hover,
+.header-controls .bond-pill.has-unread { background: #fbe0d2; }
+.bond-envelope { line-height: 1; }
+.bond-unread {
+  min-width: 1.45em; padding-inline: .35em; border-radius: 999px;
+  color: #fff9f0; background: #ad5146; box-shadow: 0 0 0 2px #fff3e7;
+  font-size: .72rem; text-align: center; font-variant-numeric: tabular-nums;
+}
+#bond-notice {
+  position: absolute; inset: calc(100% + 6px) 0 auto auto; z-index: 1;
+  color: var(--letter-ink); font-size: .8rem; white-space: nowrap; pointer-events: none;
+}
+#bond-notice:not(:empty) {
+  padding: 5px 10px; border: 1px solid var(--letter-edge); border-radius: 9px;
+  background: var(--letter-paper); box-shadow: 0 3px 12px #62402926;
+}
+#bond-modal {
+  position: fixed; inset: 0; margin: auto; z-index: 4;
+  width: min(480px, calc(100% - 28px)); height: max-content;
+  max-height: calc(100vh - 28px); max-height: calc(100dvh - 28px);
+  padding: clamp(16px, 4vw, 24px); overflow: auto; overscroll-behavior: contain;
+  overflow-wrap: anywhere; color: var(--letter-ink);
+  border: 1px solid #fff9f0; border-radius: 18px;
+  background: linear-gradient(145deg, #fff8edf5, #ffedebed);
+  backdrop-filter: blur(16px); box-shadow: 0 14px 48px #49322252;
+}
+#bond-modal:not([hidden]) { display: block; }
+#bond-modal::backdrop, #bond-backdrop { background: #3e30274d; backdrop-filter: blur(3px); }
+#bond-backdrop { position: fixed; inset: 0; z-index: 3; }
+.bond-letter-heading, .bond-letter-meta, .bond-letter-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+}
+.bond-letter-heading { justify-content: space-between; }
+#bond-modal-title { font-size: 1.2rem; }
+#bond-modal-subtitle, .bond-letter-meta, #bond-modal-status { font-size: .82rem; }
+#bond-modal-subtitle, .bond-letter-meta { color: #76554a; }
+#bond-letter-nav {
+  display: flex; flex-wrap: wrap; gap: 6px; max-height: 7rem; margin-top: 14px;
+  padding: 4px; overflow: auto; overscroll-behavior: contain;
+}
+#bond-modal-close, #bond-letter-nav button {
+  padding: 4px 10px; color: var(--letter-ink); background: var(--letter-paper);
+  border: 1px solid var(--letter-edge); font-size: .8rem;
+}
+#bond-letter-nav button { max-width: 100%; overflow-wrap: anywhere; text-align: start; }
+#bond-modal-close:hover, #bond-letter-nav button:hover { background: #f9dfd4; }
+#bond-letter-nav button[aria-current="true"] { background: #f9dfd4; border-color: #b87969; }
+#bond-letter-reader {
+  margin-top: 12px; padding: clamp(12px, 3vw, 18px);
+  border: 1px solid var(--letter-edge); border-radius: 12px; background: var(--letter-paper);
+}
+#bond-letter-title, #bond-letter-content { font-family: Georgia, "Songti SC", SimSun, serif; }
+#bond-letter-title { margin: 0 0 4px; font-size: 1.12rem; }
+#bond-letter-mood { padding: 0 8px; border-radius: 999px; background: #f7e4d7; }
+#bond-letter-content { margin-top: 10px; white-space: pre-wrap; line-height: 1.8; }
+.bond-letter-actions { margin-top: 14px; }
+#bond-generate-btn { padding: 6px 12px; font-size: .85rem; background: var(--letter-accent); }
+#bond-generate-btn:not(:disabled):hover { background: #77322b; }
+@media (max-width: 640px) {
+  #bond-modal { inset: auto 0 12px; margin: 0 auto; }
+  #bond-notice { inset-inline: 0 auto; }
 }

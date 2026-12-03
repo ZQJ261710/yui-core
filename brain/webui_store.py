@@ -95,6 +95,8 @@ PROACTIVE_DEFAULTS = {
         "returned_pc": True,
         "idle_impulse": True,
         "scene_interest": True,
+        "daily_ritual": True,
+        "memory_followup": True,
     },
 }
 _PROACTIVE_COOLDOWN_PRESETS = {"quiet": 1800, "balanced": 600, "lively": 240}
@@ -692,14 +694,11 @@ def get_screen_watch_config() -> dict[str, Any]:
     return _deep_merge(SCREEN_WATCH_DEFAULTS, watch) if isinstance(watch, dict) else dict(SCREEN_WATCH_DEFAULTS)
 
 
-def get_proactive_config() -> dict[str, Any]:
-    saved = load_config().get("proactive")
+def _normalize_proactive_config(saved: Any) -> dict[str, Any]:
     if not isinstance(saved, dict):
         saved = {}
     config = _deep_merge(PROACTIVE_DEFAULTS, saved)
-    if not isinstance(config["triggers"], dict):
-        config["triggers"] = PROACTIVE_DEFAULTS["triggers"]
-    config["triggers"] = dict(config["triggers"])
+    config["triggers"] = _normalize_config_section(PROACTIVE_DEFAULTS["triggers"], saved.get("triggers"))
 
     frequency = str(config["frequency"]).strip().lower()
     if frequency not in _PROACTIVE_COOLDOWN_PRESETS:
@@ -727,6 +726,10 @@ def get_proactive_config() -> dict[str, Any]:
             value = PROACTIVE_DEFAULTS[key]
         config[key] = min(upper, max(lower, value))
     return config
+
+
+def get_proactive_config() -> dict[str, Any]:
+    return _normalize_proactive_config(load_config().get("proactive"))
 
 
 def get_life_config() -> dict[str, Any]:

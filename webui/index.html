@@ -452,6 +452,62 @@
     @media (max-width: 480px) {
       .cu-goal-fields { grid-template-columns: minmax(0, 1fr); }
     }
+    /* Companionship */
+    :root {
+      --bond-paper: #fffaf1;
+      --bond-peach: #f9e8dc;
+      --bond-line: #e7cdb9;
+      --bond-ink: #50372e;
+      --bond-soft-ink: #77564a;
+      --bond-accent: #a44f42;
+      --bond-letter-font: Georgia, "Noto Serif SC", "Songti SC", SimSun, serif;
+    }
+    .bond-pill, .badge-pill {
+      display: inline-flex; align-items: center; padding: 3px 9px; border: 1px solid var(--bond-line);
+      border-radius: 999px; background: var(--bond-peach); color: var(--bond-ink); font-size: 12px;
+    }
+    .badge-pill { margin-inline-start: auto; padding: 1px 7px; }
+    :is(.bond-pill, .badge-pill, .bond-banner)[hidden] { display: none; }
+    .bond-banner {
+      display: block; width: 100%; margin-top: 12px; padding: 9px 13px; text-align: left;
+      border: 1px solid var(--bond-line); border-radius: 10px; background: var(--bond-paper);
+      color: var(--bond-ink); cursor: pointer;
+    }
+    .bond-banner:hover { background: var(--bond-peach); }
+    .bond-stack { display: grid; gap: 18px; max-width: 860px; }
+    .bond-card {
+      color-scheme: light; padding: clamp(16px, 3vw, 30px); border: 1px solid var(--bond-line);
+      border-radius: var(--radius); background: var(--bond-paper); color: var(--bond-ink);
+      overflow-wrap: anywhere;
+    }
+    .bond-card h3 { font: 700 20px/1.35 var(--bond-letter-font); }
+    .bond-overview { background: linear-gradient(135deg, var(--bond-paper), var(--bond-peach)); }
+    .bond-days { margin-block: 12px 4px; font: 700 clamp(25px, 5vw, 38px)/1.2 var(--bond-letter-font); }
+    .bond-heading, .bond-tags, .bond-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; }
+    .bond-heading { justify-content: space-between; }
+    .bond-tags, .bond-stats, .bond-feedback, .bond-meta { color: var(--bond-soft-ink); font-size: 13px; }
+    #bondProgress { display: block; width: min(100%, 340px); height: 9px; margin-block: 8px 14px; accent-color: var(--bond-accent); }
+    .bond-stats { gap: 12px 30px; }
+    .bond-stats dd { color: var(--bond-ink); font-weight: 650; }
+    .bond-card .btn { color: var(--bond-ink); background: var(--bond-peach); border-color: var(--bond-line); }
+    .bond-card .btn:hover { background: #f3d9ca; }
+    .bond-list { display: grid; gap: 10px; margin-top: 14px; list-style: none; }
+    .bond-entry { border: 1px solid var(--bond-line); border-radius: 10px; background: #fffdf8; }
+    .bond-entry summary { padding: 12px 14px; cursor: pointer; }
+    .bond-entry summary > strong { margin-inline-start: 4px; font-size: 15px; }
+    .bond-entry summary .bond-tags { margin-top: 5px; }
+    .bond-tags > span { padding: 1px 8px; border-radius: 999px; background: var(--bond-peach); }
+    .bond-unread { color: var(--bond-accent); }
+    .bond-unread::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 4px; border-radius: 50%; background: currentColor; }
+    .bond-letter-body { padding: 12px 14px 14px; border-top: 1px solid var(--bond-line); }
+    .bond-letter-body p { margin-bottom: 12px; white-space: pre-wrap; font: 16px/1.85 var(--bond-letter-font); }
+    .bond-date-item { padding: 10px 0; border-bottom: 1px solid var(--bond-line); }
+    .bond-date-item strong { margin-inline-end: 6px; }
+    .bond-feedback:not(:empty) { margin-top: 8px; }
+    .bond-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 10px; align-items: end; margin-top: 16px; }
+    .bond-form label { display: grid; gap: 4px; min-width: 0; color: var(--bond-soft-ink); }
+    .bond-form :is(input, select) { width: 100%; min-width: 0; padding: 7px 9px; border: 1px solid var(--bond-line); border-radius: 7px; background: #fffdf8; color: var(--bond-ink); }
+    .bond-card :focus-visible, .bond-banner:focus-visible { outline-color: var(--bond-accent); }
   </style>
 </head>
 <body>
@@ -471,6 +527,9 @@
     <button type="button" class="nav-btn" data-tab="chat" onclick="switchTab('chat', this)">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l1.5-4A8.5 8.5 0 1 1 21 11.5Z" /></svg>
       在线聊天
+    </button>
+    <button type="button" class="nav-btn" data-tab="bond" onclick="switchTab('bond', this)">
+      <span>陪伴心事</span><span id="navBondUnreadBadge" class="badge-pill" hidden>0</span>
     </button>
     <a class="nav-btn" href="/live2d-test" style="text-decoration:none">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 5h6v6M19 5l-9 9" /><path d="M10 5H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3" /></svg>
@@ -535,6 +594,7 @@
               <span id="heroPersonaName">加载人设中…</span>
               <span id="lifeMoodBadge" class="life-mood-pill" style="display:none;"></span>
               <span id="lifeUpdatedAt" class="life-meta"></span>
+              <span id="heroBondPill" class="bond-pill" hidden></span>
             </span>
             <div class="btn-row">
               <button type="button" class="btn sm" onclick="goToChatTab()">去聊天</button>
@@ -560,6 +620,9 @@
           <div id="heroMoodText" class="inline-result" style="display:none;"></div>
           <div id="lifeThoughtText" class="life-thought" style="display:none;"></div>
           <div id="lifeEventsList" class="life-events" style="display:none;"></div>
+          <button type="button" id="heroUnreadLetterBanner" class="bond-banner" onclick="switchTab('bond')" hidden>
+            💌 她给你留了 <span id="heroUnreadLetterCount">0</span> 封心事小信，点开看看 →
+          </button>
         </div>
 
         <div class="card">
@@ -699,6 +762,44 @@
             <button id="chatSendBtn" type="button" class="btn primary" onclick="sendChat()">发送</button>
           </div>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-bond" class="page" aria-labelledby="bondPageTitle">
+      <div class="page-head"><h2 id="bondPageTitle">陪伴心事</h2></div>
+      <div class="bond-stack">
+        <section class="bond-card bond-overview" aria-labelledby="bondOverviewTitle">
+          <h3 id="bondOverviewTitle">我们的羁绊</h3>
+          <p id="bondDays" class="bond-days">相伴第 — 天</p>
+          <label for="bondProgress"><strong id="bondTitle">—</strong> · <span id="bondScore">—</span></label>
+          <progress id="bondProgress" max="100" value="0" aria-label="羁绊进度"></progress>
+          <dl class="bond-stats">
+            <div><dt>暖心时刻</dt><dd id="bondWarmMoments">—</dd></div>
+            <div><dt>深夜同行</dt><dd id="bondLateNights">—</dd></div>
+            <div><dt>距离下一个重要时刻</dt><dd id="bondNextMilestone">—</dd></div>
+          </dl>
+          <p id="bondLoadStatus" class="bond-feedback" role="status"></p>
+        </section>
+        <section class="bond-card" aria-labelledby="bondMailboxTitle">
+          <div class="bond-heading">
+            <h3 id="bondMailboxTitle">心事信箱</h3>
+            <button type="button" id="bondGenerateBtn" class="btn sm" onclick="generateBondLetter()">请她写一封今天的小信</button>
+          </div>
+          <p id="bondLetterStatus" class="bond-feedback" role="status"></p>
+          <div id="bondLetters" class="bond-list"></div>
+        </section>
+        <section class="bond-card" aria-labelledby="bondMilestoneTitle">
+          <h3 id="bondMilestoneTitle">共同约定与重要日子</h3>
+          <ul id="bondMilestones" class="bond-list"></ul>
+          <form id="bondMilestoneForm" class="bond-form">
+            <label>标题<input name="title" required></label>
+            <label>日期<input name="date_str" placeholder="YYYY-MM-DD 或 MM-DD" pattern="(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}" title="YYYY-MM-DD 或 MM-DD" required></label>
+            <label>重复方式<select name="recurring"><option value="yearly">每年重复</option><option value="once">单次</option></select></label>
+            <label>备注（可选）<input name="note"></label>
+            <button type="submit" class="btn sm">记下这个日子</button>
+          </form>
+          <p id="bondMilestoneStatus" class="bond-feedback" role="status"></p>
+        </section>
       </div>
     </section>
 
@@ -1753,6 +1854,187 @@
         .replaceAll('"', "&quot;");
     }
 
+    let bondSummary;
+    let bondRevision = 0;
+    let bondLoadRequest = 0;
+    const bondReads = new Set();
+    const bondTriggers = new Map([
+      ["manual", "应你邀请"], ["daily_note", "日常心事"],
+      ["milestone", "重要日子"], ["comfort_aftercare", "温柔陪伴"],
+    ]);
+
+    function bondCountdown(item) {
+      if (item.is_today || item.days_until === 0) return "就是今天！";
+      if (item.days_until == null) return "日期待定";
+      if (item.days_until < 0) return "已过去 " + Math.abs(item.days_until) + " 天";
+      return "还有 " + item.days_until + " 天";
+    }
+
+    function renderBondSummary(summary) {
+      bondSummary = summary;
+      const unread = summary?.unread_letters ?? 0;
+      const pill = document.getElementById("heroBondPill");
+      pill.hidden = !summary;
+      pill.textContent = summary ? "✨ 相伴 " + summary.companion_days + " 天 · " + summary.bond_title : "";
+      const badge = document.getElementById("navBondUnreadBadge");
+      badge.hidden = unread === 0;
+      badge.textContent = unread;
+      document.getElementById("heroUnreadLetterBanner").hidden = unread === 0;
+      document.getElementById("heroUnreadLetterCount").textContent = unread;
+      document.getElementById("bondDays").textContent = "相伴第 " + (summary?.companion_days ?? "—") + " 天";
+      document.getElementById("bondTitle").textContent = summary?.bond_title ?? "—";
+      document.getElementById("bondScore").textContent = summary ? summary.bond_score + " / 100" : "—";
+      document.getElementById("bondProgress").value = summary?.bond_score ?? 0;
+      document.getElementById("bondWarmMoments").textContent = summary?.warm_moments_count ?? "—";
+      document.getElementById("bondLateNights").textContent = summary?.late_night_count ?? "—";
+      const next = summary?.next_milestone;
+      document.getElementById("bondNextMilestone").textContent = next ? next.title + " · " + bondCountdown(next) : "—";
+    }
+
+    function renderBondLetters(letters) {
+      const list = document.getElementById("bondLetters");
+      const openIds = new Set(Array.from(list.querySelectorAll("details[open]"), card => card.dataset.letterId));
+      const focusedSummary = document.activeElement?.closest("#bondLetters summary")?.parentElement.dataset.letterId;
+      list.innerHTML = letters.map(letter => `
+        <details class="bond-entry" data-letter-id="${escapeHtml(letter.id)}"${openIds.has(String(letter.id)) ? " open" : ""}>
+          <summary>
+            <strong>${escapeHtml(letter.title)}</strong>
+            ${letter.is_read ? "" : '<span class="bond-unread">未读</span>'}
+            <span class="bond-tags">
+              <time>${escapeHtml(letter.created_at?.slice(0, 16) || "")}</time>
+              <span>${escapeHtml(letter.mood || "未写心境")}</span>
+              <span>${escapeHtml(bondTriggers.get(letter.trigger_type) || letter.trigger_type || "心事小信")}</span>
+            </span>
+          </summary>
+          <div class="bond-letter-body">
+            <p>${escapeHtml(letter.content)}</p>
+            <button type="button" class="btn sm" data-bond-delete="letters">删除这封信</button>
+          </div>
+        </details>
+      `).join("") || '<p class="bond-meta">信箱里还没有小信。</p>';
+      for (const card of list.querySelectorAll("details")) {
+        let wasOpen = card.open;
+        card.addEventListener("toggle", () => {
+          if (card.open && !wasOpen && card.querySelector(".bond-unread")) {
+            void markBondLetterRead(card.dataset.letterId);
+          }
+          wasOpen = card.open;
+        });
+        if (card.dataset.letterId === focusedSummary) card.querySelector("summary").focus({ preventScroll: true });
+      }
+    }
+
+    function renderBondMilestones(milestones) {
+      const distance = item => item.days_until >= 0 && item.days_until != null ? item.days_until : Infinity;
+      document.getElementById("bondMilestones").innerHTML = [...milestones]
+        .sort((a, b) => distance(a) - distance(b) || a.id - b.id)
+        .map(item => `
+          <li class="bond-date-item" data-milestone-id="${escapeHtml(item.id)}">
+            <div class="bond-heading">
+              <div><strong>${escapeHtml(item.title)}</strong><span class="bond-meta">${escapeHtml(bondCountdown(item))}</span></div>
+              <button type="button" class="btn sm" data-bond-delete="milestones">删除</button>
+            </div>
+            <p class="bond-meta">${escapeHtml(item.date_str)} · ${item.recurring === "yearly" ? "每年重复" : "单次"}</p>
+            ${item.note ? `<p>${escapeHtml(item.note)}</p>` : ""}
+          </li>
+        `).join("") || '<li class="bond-meta">还没有记下重要的日子。</li>';
+    }
+
+    async function loadBondData() {
+      const request = ++bondLoadRequest;
+      ++bondRevision;
+      const status = document.getElementById("bondLoadStatus");
+      status.textContent = "正在整理陪伴心事…";
+      try {
+        const data = await api("/api/bond", { cache: "no-store" });
+        if (request !== bondLoadRequest) return;
+        ++bondRevision;
+        renderBondSummary(data.summary);
+        renderBondLetters(data.letters || []);
+        renderBondMilestones(data.milestones || []);
+        status.textContent = "";
+      } catch (error) {
+        if (request === bondLoadRequest) status.textContent = "暂时没能打开陪伴心事：" + error.message;
+      }
+    }
+
+    async function generateBondLetter() {
+      const button = document.getElementById("bondGenerateBtn");
+      const status = document.getElementById("bondLetterStatus");
+      if (button.disabled) return;
+      button.disabled = true;
+      status.textContent = "她正在写小信…";
+      try {
+        await api("/api/bond/letters/generate", { method: "POST" });
+        status.textContent = "小信写好啦。";
+        await loadBondData();
+      } catch (error) {
+        status.textContent = "小信没能写好：" + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function markBondLetterRead(id) {
+      if (bondReads.has(id)) return;
+      bondReads.add(id);
+      try {
+        await api("/api/bond/letters/" + encodeURIComponent(id) + "/read", { method: "POST" });
+        await loadBondData();
+      } catch (error) {
+        toast("未能标记已读：" + error.message);
+      } finally {
+        bondReads.delete(id);
+      }
+    }
+
+    document.getElementById("tab-bond").addEventListener("click", async event => {
+      const button = event.target.closest("[data-bond-delete]");
+      if (!button || button.disabled) return;
+      const type = button.dataset.bondDelete;
+      const isLetter = type === "letters";
+      const id = isLetter ? button.closest("details").dataset.letterId :
+        button.closest("[data-milestone-id]").dataset.milestoneId;
+      if (!confirm(isLetter ? "删除这封小信？" : "删除这个重要日子？")) return;
+      button.disabled = true;
+      try {
+        await api("/api/bond/" + type + "/" + encodeURIComponent(id), { method: "DELETE" });
+        await loadBondData();
+      } catch (error) {
+        toast("删除失败：" + error.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    document.getElementById("bondMilestoneForm").addEventListener("submit", async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = form.querySelector('button[type="submit"]');
+      const status = document.getElementById("bondMilestoneStatus");
+      if (button.disabled) return;
+      const payload = Object.fromEntries(new FormData(form));
+      payload.title = payload.title.trim();
+      payload.note = payload.note.trim();
+      if (!payload.title) {
+        status.textContent = "请给这个日子起个名字。";
+        form.elements.title.focus();
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "正在记下这个日子…";
+      try {
+        await api("/api/bond/milestones", { method: "POST", body: JSON.stringify(payload) });
+        form.reset();
+        status.textContent = "这个日子记下啦。";
+        await loadBondData();
+      } catch (error) {
+        status.textContent = "没能保存这个日子：" + error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+
     function switchTab(id, btn) {
       document.querySelectorAll(".page").forEach(p => p.classList.remove("active"));
       document.querySelectorAll(".nav-btn").forEach(b => {
@@ -1766,6 +2048,7 @@
         btn.setAttribute("aria-current", "page");
       }
       if (id === "chat") loadChatHistory();
+      if (id === "bond") void loadBondData();
       if (id === "model") loadTokenStats();
       if (id === "memory") loadMemories();
       if (id === "agent") {
@@ -1830,10 +2113,20 @@
 
     async function refreshStatus() {
       const screenWatchRevision = state.screenWatchRevision;
+      const currentBondRevision = bondRevision;
       const linkStatus = document.getElementById("heroLinkStatus");
       const weatherPill = document.getElementById("vitalWeatherPill");
       try {
         const data = await api("/api/status");
+        if (currentBondRevision === bondRevision) {
+          const previous = bondSummary;
+          renderBondSummary(data.bond_summary);
+          if (previous && data.bond_summary && document.getElementById("tab-bond").classList.contains("active") &&
+              (previous.persona_id !== data.bond_summary.persona_id ||
+               previous.unread_letters !== data.bond_summary.unread_letters)) {
+            void loadBondData();
+          }
+        }
         const weather = data.weather;
         weatherPill.hidden = !weather?.ok;
         if (weather?.ok) {
@@ -4413,7 +4706,10 @@
       function connect() {
         const stream = new EventSource("/api/sync/events");
         stream.onopen = () => {
-          if (connected) scheduleSyncChat();
+          if (connected) {
+            scheduleSyncChat();
+            if (document.getElementById("tab-bond").classList.contains("active")) void loadBondData();
+          }
           connected = true;
           delay = 2000;
           scheduleSyncDevices();
@@ -4429,6 +4725,7 @@
           delay = Math.min(delay * 2, 60000);
         };
         stream.addEventListener("chat_message", scheduleSyncChat);
+        stream.addEventListener("bond_letter", () => { void loadBondData(); });
         stream.addEventListener("device_update", scheduleSyncDevices);
         stream.addEventListener("computer_use_update", event => {
           const data = JSON.parse(event.data);
