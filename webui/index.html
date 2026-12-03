@@ -193,7 +193,7 @@
     .tag-brain { background: rgba(99,102,241,.14); color: #a5b4fc; }
     .tag-probe { background: rgba(16,185,129,.10); color: #6ee7b7; }
     .tag-discord { background: rgba(148,163,184,.12); color: #cbd5e1; }
-    .tag-ptt { background: rgba(96,165,250,.10); color: #93c5fd; }
+    .tag-ptt, .tag-dsh_pet { background: rgba(96,165,250,.10); color: #93c5fd; }
     .tag-reminder { background: rgba(245,158,11,.10); color: #fcd34d; }
 
     /* Chat */
@@ -341,6 +341,7 @@
       .switch input, .switch input::before, input.switch, input.switch::before { transition: none; }
       .toast { transform: none; }
     }
+    #vitalWeatherPill[hidden] { display: none; }
     .vital-strip {
       display: flex;
       flex-wrap: wrap;
@@ -475,6 +476,7 @@
             </label>
             <span class="vital-chip">亲近 <span id="vitalAffectionVal">60</span></span>
             <span class="vital-chip">脾气 <span id="vitalAnnoyanceVal">0</span></span>
+            <span id="vitalWeatherPill" class="chip" hidden></span>
             <span id="vitalReason" class="vital-reason"></span>
             <button type="button" class="btn sm vital-reset" onclick="resetEmotionState()">安抚情绪</button>
           </div>
@@ -514,6 +516,13 @@
                 <input id="sw-ptt" type="checkbox" aria-label="启停全局按住说话" onchange="toggleService('ptt', this.checked)" />
               </label>
               <button type="button" class="btn-icon" title="重启按住说话" aria-label="重启全局按住说话" onclick="svcAction('ptt','restart')">↻</button>
+            </li>
+            <li class="service-row">
+              <div class="status-row"><span id="dot-dsh_pet" class="dot off"></span><span>DSH 桌宠桥接</span><span id="txt-dsh_pet">检测中...</span></div>
+              <label class="switch" title="启停 DSH 桌宠桥接">
+                <input id="sw-dsh_pet" type="checkbox" aria-label="启停 DSH 桌宠桥接" onchange="toggleService('dsh_pet', this.checked)" />
+              </label>
+              <button type="button" class="btn-icon" title="重启 DSH 桌宠桥接" aria-label="重启 DSH 桌宠桥接" onclick="svcAction('dsh_pet','restart')">↻</button>
             </li>
           </ul>
         </div>
@@ -572,6 +581,7 @@
               <option value="probe">仅探针</option>
               <option value="brain">仅大脑</option>
               <option value="ptt">仅按住说话 (PTT)</option>
+              <option value="dsh_pet">仅 DSH 桌宠</option>
             </select>
             <button type="button" class="btn sm" onclick="toggleLogExpand(this)">展开</button>
             <button type="button" class="btn sm" onclick="clearLogs()">清空</button>
@@ -1089,6 +1099,32 @@
       </div>
 
       <div class="card">
+        <h3>环境感知与 DSH 桌宠桥接</h3>
+        <h4>环境天气与情感拓展</h4>
+        <label class="checkbox-row"><input id="weatherEnabled" type="checkbox" /> 启用实时天气感知（免费 Open-Meteo，免 API Key）</label>
+        <div class="field">
+          <label for="weatherCity">所在城市</label>
+          <input id="weatherCity" placeholder="所在城市，如 北京 / Shanghai（留空按 IP 自动粗定位）" />
+        </div>
+        <label class="checkbox-row"><input id="stickersEnabled" type="checkbox" /> 聊天情绪合适时偶尔附带 Yui 表情包</label>
+        <label class="checkbox-row"><input id="sleepMutterEnabled" type="checkbox" /> 睡眠模式下在海边小屋偶尔冒出轻声梦话</label>
+
+        <h4>DSH 桌宠联动配置（PC2005-cloud/dsh-pet）</h4>
+        <div class="grid-2">
+          <div class="field">
+            <label for="dshPetBaseUrl">DSH Pet HTTP 基址</label>
+            <input id="dshPetBaseUrl" placeholder="http://127.0.0.1:7340" />
+          </div>
+          <div class="field">
+            <label for="dshPetName">指定宠物名</label>
+            <input id="dshPetName" placeholder="留空联动默认主宠" />
+          </div>
+        </div>
+        <label class="checkbox-row"><input id="dshPetUseLock" type="checkbox" /> 播报期间短时独占锁定桌宠（拖拽优先自动让权）</label>
+        <label class="checkbox-row"><input id="dshPetAutoStart" type="checkbox" /> 启动主程序时自动开启 DSH 桌宠桥接</label>
+      </div>
+
+      <div class="card">
         <h3>自主生活与时间流逝引擎</h3>
         <div class="field">
           <label>生活状态自然推进间隔（分钟，最小 10，默认 60）</label>
@@ -1409,8 +1445,14 @@
     async function refreshStatus() {
       const screenWatchRevision = state.screenWatchRevision;
       const linkStatus = document.getElementById("heroLinkStatus");
+      const weatherPill = document.getElementById("vitalWeatherPill");
       try {
         const data = await api("/api/status");
+        const weather = data.weather;
+        weatherPill.hidden = !weather?.ok;
+        if (weather?.ok) {
+          weatherPill.textContent = `${weather.city} · ${weather.condition} ${Math.round(weather.temperature_c)}°C`;
+        }
         linkStatus.dataset.online = "true";
         linkStatus.textContent = "在线 · 127.0.0.1:8000";
         const personaName = data.active_persona?.name;
@@ -1448,7 +1490,7 @@
           }
         }
         document.getElementById("sidebarPersonaName").textContent = personaName || "-";
-        for (const key of ["probe", "discord", "ptt"]) {
+        for (const key of ["probe", "discord", "ptt", "dsh_pet"]) {
           const svc = data.services?.[key] ?? { running: false };
           const running = Boolean(svc.running);
           const sw = document.getElementById("sw-" + key);
@@ -1468,6 +1510,7 @@
           badge.style.display = pendingCnt > 0 ? "inline-block" : "none";
         }
       } catch (e) {
+        weatherPill.hidden = true;
         linkStatus.dataset.online = "false";
         linkStatus.textContent = "连接异常";
       }
@@ -1795,7 +1838,7 @@
           const actionLabel = action === "start" ? "启动" : "重启";
           toast(`全局热键语音已${actionLabel}！按住 ${hotkeyLabel} 说话，松开自动发送`);
         } else {
-          const serviceLabel = { probe: "Windows 感知探针", discord: "Discord 语音端", ptt: "全局热键语音" }[name] || name;
+          const serviceLabel = { probe: "Windows 感知探针", discord: "Discord 语音端", ptt: "全局热键语音", dsh_pet: "DSH 桌宠桥接" }[name] || name;
           const actionLabel = { start: "启动", restart: "重启", stop: "停止" }[action] || action;
           toast(`${serviceLabel}已${actionLabel}`);
         }
@@ -2191,6 +2234,15 @@
       document.getElementById("proactiveTrigReturn").checked = triggers.returned_pc !== false;
       document.getElementById("proactiveTrigIdle").checked = triggers.idle_impulse !== false;
       document.getElementById("proactiveTrigScene").checked = triggers.scene_interest !== false;
+
+      document.getElementById("weatherEnabled").checked = cfg.weather?.enabled === true;
+      document.getElementById("weatherCity").value = cfg.weather?.city ?? "";
+      document.getElementById("stickersEnabled").checked = cfg.companion_fx?.stickers_enabled !== false;
+      document.getElementById("sleepMutterEnabled").checked = cfg.companion_fx?.sleep_mutter_enabled !== false;
+      document.getElementById("dshPetBaseUrl").value = cfg.dsh_pet?.base_url || "http://127.0.0.1:7340";
+      document.getElementById("dshPetName").value = cfg.dsh_pet?.pet ?? "";
+      document.getElementById("dshPetUseLock").checked = cfg.dsh_pet?.use_lock !== false;
+      document.getElementById("dshPetAutoStart").checked = cfg.dsh_pet?.auto_start === true;
 
       document.getElementById("lifeIntervalMinutes").value = cfg.life?.interval_minutes ?? 60;
       document.getElementById("lifeEnabled").checked = cfg.life?.enabled !== false;
@@ -2732,6 +2784,20 @@
                 idle_impulse: document.getElementById("proactiveTrigIdle").checked,
                 scene_interest: document.getElementById("proactiveTrigScene").checked,
               },
+            },
+            weather: {
+              enabled: document.getElementById("weatherEnabled").checked,
+              city: document.getElementById("weatherCity").value.trim(),
+            },
+            companion_fx: {
+              stickers_enabled: document.getElementById("stickersEnabled").checked,
+              sleep_mutter_enabled: document.getElementById("sleepMutterEnabled").checked,
+            },
+            dsh_pet: {
+              base_url: document.getElementById("dshPetBaseUrl").value.trim() || "http://127.0.0.1:7340",
+              pet: document.getElementById("dshPetName").value.trim(),
+              use_lock: document.getElementById("dshPetUseLock").checked,
+              auto_start: document.getElementById("dshPetAutoStart").checked,
             },
             life: {
               enabled: document.getElementById("lifeEnabled").checked,

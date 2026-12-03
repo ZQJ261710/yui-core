@@ -14,6 +14,7 @@ load_dotenv()
 
 from brain import (
     chat_store,
+    companion_fx,
     db,
     emotion_engine,
     life_engine,
@@ -23,6 +24,7 @@ from brain import (
     pc_tools,
     reminder_engine,
     time_utils,
+    weather_engine,
 )
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
@@ -30,10 +32,12 @@ from brain.screen_watcher import screen_watcher
 from brain.webui_api import register_webui
 from brain.webui_store import (
     get_active_persona,
+    get_companion_fx_config,
     get_cooldown_minutes,
     get_memory_config,
     get_proactive_config,
     get_screen_watch_config,
+    get_weather_config,
 )
 
 COOLDOWN_MINUTES = 10
@@ -402,6 +406,7 @@ def chat_endpoint(payload: ChatPayload):
             return {
                 "ok": True,
                 "reply": reply,
+                "action": "",
                 "attachments": attachments,
                 "pending_actions": [],
                 "tool_trace": tool_trace,
@@ -427,6 +432,15 @@ def chat_endpoint(payload: ChatPayload):
     life_context = life_engine.format_life_context_block(
         life_state, life_events, now_loc
     )
+
+    weather_context = ""
+    try:
+        w_cfg = get_weather_config()
+        if w_cfg["enabled"]:
+            weather = weather_engine.get_weather(city=w_cfg["city"], auto_ip=w_cfg["auto_ip"])
+            weather_context = weather_engine.format_weather_context_block(weather)
+    except Exception:
+        weather_context = ""
 
     memory_context = ""
     mem_cfg = get_memory_config()
@@ -463,6 +477,7 @@ def chat_endpoint(payload: ChatPayload):
             life_context=life_context,
             memory_context=memory_context,
             emotion_context=emotion_context,
+            weather_context=weather_context,
             tools=active_tools,
             tool_executor=lambda name, args: pc_agent.handle_tool_call(
                 name, args, source=payload.source
@@ -474,14 +489,26 @@ def chat_endpoint(payload: ChatPayload):
         raise HTTPException(status_code=500, detail=f"生成回复失败: {exc}")
 
     reply = (gen_res.get("reply") or "").strip()
+    clean_reply, explicit_action = companion_fx.extract_action_tag(reply)
+    reply = clean_reply or reply
+    action = explicit_action or companion_fx.infer_action_from_emotion(
+        emotion_state.get("emotion_label", "")
+    )
     if not reply:
         reply = "（刚才走神了一下，你再说一遍？）"
 
     attachments = gen_res.get("attachments") or []
+    fx_cfg = get_companion_fx_config()
+    if not attachments and fx_cfg["stickers_enabled"]:
+        sticker = companion_fx.maybe_pick_sticker(action, emotion_state)
+        if sticker:
+            attachments = [sticker]
     pending_actions = gen_res.get("pending_actions") or []
     tool_trace = gen_res.get("tool_trace") or []
 
     bot_meta = {}
+    if action:
+        bot_meta["action"] = action
     if attachments:
         bot_meta["attachments"] = attachments
     if pending_actions:
@@ -507,6 +534,7 @@ def chat_endpoint(payload: ChatPayload):
         "tool_trace": tool_trace,
         "user_message": user_msg,
         "assistant_message": bot_msg,
+        "action": action,
     }
 
 

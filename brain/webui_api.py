@@ -6,6 +6,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import PureWindowsPath
 from typing import Any, Literal
 
 import edge_tts
@@ -16,6 +17,7 @@ from pydantic import BaseModel
 
 from brain import (
     chat_store,
+    companion_fx,
     db,
     emotion_engine,
     life_engine,
@@ -26,6 +28,7 @@ from brain import (
     reminder_engine,
     stt,
     token_tracker,
+    weather_engine,
 )
 from brain.live2d import register_live2d
 from brain.proactive_engine import proactive_engine
@@ -37,13 +40,16 @@ from brain.webui_store import (
     PROJECT_ROOT,
     _deep_merge,
     activate_persona,
+    build_dsh_pet_env,
     delete_persona,
     get_active_persona,
     get_agent_config,
+    get_companion_fx_config,
     get_life_config,
     get_llm_pricing,
     get_memory_config,
     get_tts_config,
+    get_weather_config,
     load_config,
     save_config,
     upsert_persona,
@@ -99,6 +105,9 @@ class ConfigUpdatePayload(BaseModel):
     memory: dict[str, Any] | None = None
     agent: dict[str, Any] | None = None
     proactive: dict[str, Any] | None = None
+    weather: dict[str, Any] | None = None
+    companion_fx: dict[str, Any] | None = None
+    dsh_pet: dict[str, Any] | None = None
     restart_services: bool = False
 
 
@@ -134,6 +143,52 @@ class ReminderCreatePayload(BaseModel):
 
 
 router = APIRouter(prefix="/api", tags=["webui"])
+
+
+@router.get("/stickers/{asset_path:path}")
+async def api_sticker(asset_path: str):
+    root = companion_fx.STICKER_DIR.resolve()
+    if ".." in PureWindowsPath(asset_path).parts:
+        raise HTTPException(status_code=404, detail="表情包不存在")
+    try:
+        target = (root / asset_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="表情包不存在")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail="表情包不存在") from exc
+
+    suffix = target.suffix.lower()
+    if suffix not in {".svg", ".png", ".webp", ".gif"}:
+        raise HTTPException(status_code=404, detail="表情包不存在")
+    if suffix == ".svg":
+        return FileResponse(target, media_type="image/svg+xml")
+    return FileResponse(target)
+
+
+@router.get("/weather")
+async def api_weather(force: bool = False):
+    w_cfg = get_weather_config()
+    if not w_cfg["enabled"]:
+        return {"ok": False, "disabled": True}
+    return await asyncio.to_thread(
+        weather_engine.get_weather, city=w_cfg["city"], auto_ip=w_cfg["auto_ip"], force=force
+    )
+
+
+@router.get("/sleep/mutter")
+async def api_sleep_mutter(force: bool = False):
+    sleeping = bool(screen_watcher.get_status().get("sleep_mode"))
+    fx_cfg = get_companion_fx_config()
+    if (not sleeping and not force) or not fx_cfg["sleep_mutter_enabled"]:
+        return {"ok": True, "sleeping": sleeping, "text": ""}
+
+    active = get_active_persona()
+    emo = emotion_engine.get_emotion_state(active["id"])
+    return {
+        "ok": True,
+        "sleeping": sleeping,
+        "text": companion_fx.pick_sleep_mutter(active["name"], emo),
+    }
 
 
 @router.get("/status")
@@ -172,6 +227,7 @@ async def api_status():
         "llm_health": llm.get_llm_runtime_health(),
         "screen_watch": screen_watcher.get_status(),
         "proactive": proactive_engine.get_status(),
+        "weather": weather_engine.get_cached_weather(),
         "reminders_pending": len(reminder_engine.list_reminders(status="pending", limit=20)),
     }
 
@@ -548,7 +604,7 @@ async def api_update_config(payload: ConfigUpdatePayload):
 
     restarted: list[str] = []
     if payload.restart_services:
-        for svc_name in ("probe", "discord", "ptt"):
+        for svc_name in ("probe", "discord", "ptt", "dsh_pet"):
             if process_manager.get_service_status(svc_name)["running"]:
                 try:
                     process_manager.restart(svc_name)
@@ -603,6 +659,7 @@ async def api_activate_persona(persona_id: str):
 
 
 def _clean_text_for_tts(text: str) -> str:
+    text, _ = companion_fx.extract_action_tag(text)
     # 1. 保留 **加粗词** 或 ＊＊加粗词＊＊ 的正文
     text = re.sub(r"([*＊])\1(.*?)\1\1", r"\2", text)
     # 2. 剔除单星号包裹的动作（兼容半角 * 和全角 ＊）

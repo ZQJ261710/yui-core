@@ -21,6 +21,12 @@ a:hover { text-decoration: underline; text-underline-offset: .25em; }
   content: ""; position: fixed; inset: 0; z-index: -2;
   background: #e5d7bd url("/live2d/ui/seaside.webp") center / cover no-repeat;
 }
+.cottage.is-sleeping::before {
+  filter: sepia(.18) saturate(.72) brightness(.66);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cottage::before { transition: filter .8s ease; }
+}
 #viewport {
   position: absolute; inset: 0; z-index: -1; overflow: hidden; pointer-events: none;
   mask-image: linear-gradient(to bottom, black var(--fade-start, 100%), transparent calc(var(--fade-start, 100%) + 95px));
@@ -114,6 +120,15 @@ button:disabled { opacity: .6; cursor: default; }
   border: 1px solid #bcb69f; border-radius: 6px;
 }
 #reply-attachments img:hover { border-color: var(--ink); }
+#reply-attachments .att-sticker {
+  max-width: 112px; max-height: 112px; border-radius: 12px;
+}
+#reply-attachments a.att-sticker {
+  display: block; background: #fffaf0; box-shadow: 0 2px 8px #493b2529;
+}
+#reply-attachments .att-sticker img {
+  width: auto; height: auto; object-fit: contain; border-color: transparent;
+}
 #pending-actions { display: grid; gap: 8px; margin-block: 10px; }
 #pending-actions > * {
   padding: 10px 12px; background: #fff2d6; border: 1px solid #d5b474;

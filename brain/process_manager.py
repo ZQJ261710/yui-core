@@ -8,7 +8,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from brain.webui_store import PROJECT_ROOT, build_proactive_env, build_tts_env, build_voice_env, load_config
+from brain.webui_store import (
+    PROJECT_ROOT,
+    build_dsh_pet_env,
+    build_proactive_env,
+    build_tts_env,
+    build_voice_env,
+    load_config,
+)
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -35,6 +42,7 @@ class ProcessManager:
             "probe": ManagedService("probe", "Windows 感知探针"),
             "discord": ManagedService("discord", "Discord 语音端"),
             "ptt": ManagedService("ptt", "全局热键语音 (PTT)"),
+            "dsh_pet": ManagedService("dsh_pet", "DSH 桌宠桥接"),
         }
 
     def add_log(self, service: str, text: str) -> None:
@@ -64,6 +72,9 @@ class ProcessManager:
         if name == "ptt":
             script = PROJECT_ROOT / "probe_pc" / "voice_ptt.py"
             return [sys.executable, "-u", str(script)], script
+        if name == "dsh_pet":
+            script = PROJECT_ROOT / "probe_pc" / "dsh_pet_bridge.py"
+            return [sys.executable, "-u", str(script)], script
         raise ValueError(f"未知服务: {name}")
 
     def _build_env(self) -> dict[str, str]:
@@ -75,6 +86,7 @@ class ProcessManager:
         env.update(build_tts_env(cfg))
         env.update(build_proactive_env(cfg))
         env.update(build_voice_env(cfg))
+        env.update(build_dsh_pet_env(cfg))
         if cfg.get("llm", {}).get("api_key"):
             env["LLM_API_KEY"] = cfg["llm"]["api_key"]
         env["DISCORD_BOT_TOKEN"] = cfg["discord"].get("bot_token", "")
@@ -181,6 +193,11 @@ class ProcessManager:
                 self.start("ptt")
             except Exception as exc:
                 self.add_log("ptt", f"[WARN] 自动启动跳过: {exc}")
+        if cfg.get("dsh_pet", {}).get("auto_start", False):
+            try:
+                self.start("dsh_pet")
+            except Exception as exc:
+                self.add_log("dsh_pet", f"[WARN] 自动启动跳过: {exc}")
 
     def stop_all(self) -> None:
         for name in list(self._services.keys()):

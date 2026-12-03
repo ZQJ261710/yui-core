@@ -79,6 +79,24 @@ PROACTIVE_DEFAULTS = {
 }
 _PROACTIVE_COOLDOWN_PRESETS = {"quiet": 1800, "balanced": 600, "lively": 240}
 
+WEATHER_DEFAULTS = {
+    "enabled": True,
+    "city": "",
+    "auto_ip": True,
+}
+COMPANION_FX_DEFAULTS = {
+    "stickers_enabled": True,
+    "sleep_mutter_enabled": True,
+}
+DSH_PET_DEFAULTS = {
+    "enabled": False,
+    "auto_start": False,
+    "base_url": "http://127.0.0.1:7340",
+    "pet": "",
+    "use_lock": True,
+    "speak": False,
+}
+
 
 def _tts_env_name(key: str) -> str:
     return f"TTS_{key.upper()}"
@@ -116,6 +134,16 @@ def build_proactive_env(cfg: dict[str, Any]) -> dict[str, str]:
     return {
         "DISCORD_PROACTIVE_TEXT": "1" if proactive.get("deliver_discord_text", True) else "0",
         "DISCORD_PROACTIVE_VOICE": "1" if proactive.get("deliver_discord_voice", True) else "0",
+    }
+
+
+def build_dsh_pet_env(cfg: dict[str, Any]) -> dict[str, str]:
+    dsh_pet = _normalize_dsh_pet_config(cfg.get("dsh_pet"))
+    return {
+        "DSH_PET_BASE_URL": dsh_pet["base_url"],
+        "DSH_PET_NAME": dsh_pet["pet"],
+        "DSH_PET_USE_LOCK": "1" if dsh_pet["use_lock"] else "0",
+        "DSH_PET_SPEAK": "1" if dsh_pet["speak"] else "0",
     }
 
 
@@ -213,6 +241,9 @@ def _default_config() -> dict[str, Any]:
             "screen_watch": dict(SCREEN_WATCH_DEFAULTS),
         },
         "proactive": _deep_merge({}, PROACTIVE_DEFAULTS),
+        "weather": dict(WEATHER_DEFAULTS),
+        "companion_fx": dict(COMPANION_FX_DEFAULTS),
+        "dsh_pet": dict(DSH_PET_DEFAULTS),
         "memory": {
             "enabled": True,
             "share_across_personas": False,
@@ -244,6 +275,29 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             merged[k] = v
     return merged
+
+
+def _normalize_config_section(defaults: dict[str, Any], saved: Any) -> dict[str, Any]:
+    section = _deep_merge(defaults, saved) if isinstance(saved, dict) else dict(defaults)
+    for key, default in defaults.items():
+        value = section[key]
+        if isinstance(default, bool):
+            flag = str(value).strip().lower()
+            if flag in ("1", "true", "yes", "on"):
+                section[key] = True
+            elif flag in ("0", "false", "no", "off"):
+                section[key] = False
+            else:
+                section[key] = default
+        elif isinstance(default, str):
+            section[key] = value.strip() if isinstance(value, str) else default
+    return section
+
+
+def _normalize_dsh_pet_config(saved: Any) -> dict[str, Any]:
+    dsh_pet = _normalize_config_section(DSH_PET_DEFAULTS, saved)
+    dsh_pet["base_url"] = dsh_pet["base_url"].rstrip("/") or DSH_PET_DEFAULTS["base_url"]
+    return dsh_pet
 
 
 def _normalize_voice_config(saved: Any) -> dict[str, Any]:
@@ -339,6 +393,9 @@ def load_config() -> dict[str, Any]:
             proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
         cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
+        cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
+        cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
+        cfg["dsh_pet"] = _normalize_dsh_pet_config(cfg.get("dsh_pet"))
         if not cfg.get("personas"):
             cfg["personas"] = defaults["personas"]
             cfg["active_persona_id"] = defaults["active_persona_id"]
@@ -349,6 +406,9 @@ def load_config() -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
     cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
+    cfg["weather"] = _normalize_config_section(WEATHER_DEFAULTS, cfg.get("weather"))
+    cfg["companion_fx"] = _normalize_config_section(COMPANION_FX_DEFAULTS, cfg.get("companion_fx"))
+    cfg["dsh_pet"] = _normalize_dsh_pet_config(cfg.get("dsh_pet"))
     CONFIG_PATH.write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -409,6 +469,18 @@ def get_tts_config() -> dict[str, Any]:
 
 def get_voice_config() -> dict[str, Any]:
     return load_config()["voice"]
+
+
+def get_weather_config() -> dict[str, Any]:
+    return load_config()["weather"]
+
+
+def get_companion_fx_config() -> dict[str, Any]:
+    return load_config()["companion_fx"]
+
+
+def get_dsh_pet_config() -> dict[str, Any]:
+    return load_config()["dsh_pet"]
 
 
 def get_screen_watch_config() -> dict[str, Any]:

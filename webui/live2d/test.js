@@ -23,7 +23,7 @@ const renderedIds = new Set();
 const sourceLabels = new Map(Object.entries({
   live2d: "海边小屋", live2d_voice: "海边小屋语音", webui: "控制台", discord: "Discord",
   proactive: "主动搭话", screen_watch: "主动看屏", voice_greet: "语音连线",
-  reminder: "定时提醒"
+  reminder: "定时提醒", ptt: "桌面语音", mutter: "梦话"
 }));
 let context, analyser, samples, ttsAbortController, audioUrl, currentModel;
 let autoTTS = true;
@@ -599,9 +599,34 @@ async function speakText(text, { userInitiated = false } = {}) {
   }
 }
 
-async function triggerSubtleExpression(model, text) {
+const sleepExpression = /sleep|tired|困|闭眼/i;
+const expressionPatterns = new Map([
+  ["happy", /happy|smile|笑|开心|joy/i],
+  ["angry", /angry|mad|气|怒|不高兴/i],
+  ["tsundere", /tsundere|pout|傲娇|噘嘴|嘟嘴/i],
+  ["sleepy", sleepExpression],
+  ["shy", /shy|blush|害羞|脸红/i],
+  ["sad", /sad|cry|委屈|难过|低落/i],
+  ["surprised", /surpris|shock|惊/i],
+  ["thinking", /think|ponder|思考|沉思|疑惑/i],
+  ["sleep", sleepExpression]
+]);
+
+async function triggerSubtleExpression(model, text, action = "") {
+  if ((!text && !action) || typeof model?.expression !== "function") return;
   try {
-    if (text && model?.internalModel?.motionManager?.expressionManager) await model.expression();
+    const pattern = expressionPatterns.get(action);
+    const expressions = model.internalModel?.settings?.expressions;
+    if (pattern && Array.isArray(expressions)) {
+      let index = expressions.findIndex(entry =>
+        pattern.test(entry?.Name ?? "") || pattern.test(entry?.name ?? ""));
+      if (index < 0) {
+        index = expressions.findIndex(entry =>
+          pattern.test((entry?.File ?? "").split(/[\\/]/).pop()));
+      }
+      if (index >= 0 && await model.expression(index) !== false) return;
+    }
+    await model.expression();
   } catch { /* Expressions are optional. */ }
 }
 
@@ -612,13 +637,13 @@ function element(tag, text) {
 }
 
 function renderReply({ text = "", source, toolTrace = [], attachments = [], transcript = "" }) {
-  lastReplyText = text;
+  lastReplyText = source === "mutter" ? "" : text;
   if (!voiceSession?.recognition) {
     voiceTranscript.hidden = !transcript;
     voiceTranscript.textContent = transcript ? "你说：" + transcript : "";
   }
   byId("reply-text").textContent = text;
-  replay.hidden = !text;
+  replay.hidden = !lastReplyText;
   const badge = byId("reply-source");
   badge.hidden = !source;
   badge.textContent = sourceLabels.get(source) || source || "";
@@ -630,9 +655,10 @@ function renderReply({ text = "", source, toolTrace = [], attachments = [], tran
   const images = byId("reply-attachments");
   images.replaceChildren();
   for (const attachment of attachments) {
-    if (attachment.type !== "image") continue;
     const path = attachment.url || (attachment.filename && "/api/agent/screenshots/" + encodeURIComponent(attachment.filename));
-    if (!path) continue;
+    if (typeof path !== "string" || !path) continue;
+    const sticker = attachment.sticker || path.includes("/api/stickers/");
+    if (attachment.type !== "image" && !sticker) continue;
     let url;
     try { url = new URL(path, location.href); } catch { continue; }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
@@ -642,7 +668,11 @@ function renderReply({ text = "", source, toolTrace = [], attachments = [], tran
     link.rel = "noopener noreferrer";
     const image = document.createElement("img");
     image.src = url.href;
-    image.alt = "查看完整截图";
+    image.alt = sticker ? "表情贴纸" : "查看完整截图";
+    if (sticker) {
+      link.classList.add("att-sticker");
+      image.classList.add("att-sticker");
+    }
     link.append(image);
     images.append(link);
   }
@@ -676,8 +706,27 @@ async function refreshPending() {
 
 function setSleeping(value) {
   isSleeping = value;
+  document.querySelector(".cottage")?.classList.toggle("is-sleeping", Boolean(value));
   sleepToggle.setAttribute("aria-pressed", String(value));
   sleepToggle.textContent = value ? "睡眠中" : "睡眠";
+}
+
+let mutterInFlight = false;
+function canShowMutter() {
+  return isSleeping && !voiceSession && !ttsAbortController && player.paused;
+}
+
+async function pollSleepMutter() {
+  if (mutterInFlight || !canShowMutter()) return;
+  mutterInFlight = true;
+  try {
+    const data = await apiJson("/api/sleep/mutter");
+    const text = data.text?.trim();
+    if (!text || !canShowMutter()) return;
+    renderReply({ text: "zzZ " + text, source: "mutter" });
+    void triggerSubtleExpression(currentModel, text, "sleep");
+  } catch { /* Sleep mutters are optional. */ }
+  finally { mutterInFlight = false; }
 }
 
 async function refreshStatus() {
@@ -738,6 +787,7 @@ async function pollUpdates() {
       if (!latest) return;
       if (latest.id > previousCursor) {
         showMessage(latest);
+        void triggerSubtleExpression(currentModel, latest.content, latest.meta?.action || "");
         if (speakNew && autoTTS) void speakText(latest.content);
       }
       await Promise.all([refreshPending(), refreshStatus()]);
@@ -940,7 +990,7 @@ async function submitRecording(session) {
     renderReply({ text: data.reply, source: "live2d_voice", transcript: data.transcript,
       toolTrace: data.tool_trace, attachments: data.attachments });
     renderPendingActions(data.pending_actions ?? []);
-    void triggerSubtleExpression(currentModel, data.reply);
+    void triggerSubtleExpression(currentModel, data.reply, data.action || "");
     if (autoTTS) void speakText(data.reply, { userInitiated: true });
     else audioStatus.textContent = "已识别语音，Yui 已回复。";
   });
@@ -1039,7 +1089,7 @@ async function sendChatMessage(text, { source = "live2d", transcript, onSent } =
     appendLocalMessage(data.user_message);
     appendLocalMessage(data.assistant_message);
     renderReply({ text: data.reply, source, transcript, toolTrace: data.tool_trace, attachments: data.attachments });
-    void triggerSubtleExpression(currentModel, data.reply);
+    void triggerSubtleExpression(currentModel, data.reply, data.action || "");
     if (autoTTS) void speakText(data.reply, { userInitiated: true });
     else if (transcript) audioStatus.textContent = "已识别语音，Yui 已回复。";
     await refreshPending();
@@ -1135,6 +1185,7 @@ withHistory(async () => {
   ]);
 });
 setInterval(pollUpdates, 3000);
+setInterval(pollSleepMutter, 55000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void pollUpdates();
 });
