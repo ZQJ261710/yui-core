@@ -175,3 +175,39 @@ class DiscordSmartVoiceTests(unittest.TestCase):
         voice = {"should_speak": True, "spoken_text": " Hello ", "dual_output": False}
         self.assertEqual(bot.get_smart_voice_reply({"voice": voice}), ("Hello", False))
         self.assertEqual(bot.get_smart_voice_reply({"voice": {**voice, "should_speak": False}}), ("", False))
+
+    def test_on_message_does_not_upload_audio_file_and_speaks_in_voice_channel(self):
+        from unittest.mock import MagicMock
+
+        channel = SimpleNamespace(id=56, name="chat", typing=MagicMock(), send=AsyncMock())
+        typing_ctx = channel.typing.return_value
+        typing_ctx.__aenter__ = AsyncMock(return_value=None)
+        typing_ctx.__aexit__ = AsyncMock(return_value=False)
+        message = SimpleNamespace(
+            author=SimpleNamespace(bot=False, id=34),
+            content="早呀",
+            channel=channel,
+            mentions=(),
+            reference=None,
+            attachments=[],
+        )
+        voice_ch = SimpleNamespace(name="私密语音")
+        fake_bot_user = SimpleNamespace(id=12)
+
+        with (
+            patch.multiple(bot, TARGET_USER_ID=34, CHAT_CHANNEL_IDS={56}),
+            patch.object(bot, "_bot_user", fake_bot_user, create=True),
+            patch.object(bot.commands.Bot, "user", new_callable=lambda: property(lambda _self: fake_bot_user)),
+            patch.object(bot, "fetch_chat_reply", AsyncMock(return_value={
+                "reply": "早安呀，快十点半了。",
+                "voice": {"should_speak": True, "spoken_text": "早安呀，快十点半了。", "dual_output": True},
+            })),
+            patch.object(bot, "synthesize_tts_to_file", AsyncMock()) as synth_file,
+            patch.object(bot, "find_user_voice_channel", return_value=voice_ch),
+            patch.object(bot, "speak_in_channel", AsyncMock()) as speak_ch,
+        ):
+            asyncio.run(bot.on_message(message))
+
+        channel.send.assert_awaited_once_with("早安呀，快十点半了。")
+        synth_file.assert_not_called()
+        speak_ch.assert_awaited_once_with(voice_ch, "早安呀，快十点半了。")

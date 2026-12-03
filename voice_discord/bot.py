@@ -15,7 +15,6 @@ import uuid
 from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Callable, Optional
 
 import discord
@@ -844,7 +843,7 @@ async def on_message(message: discord.Message):
     reply = (data.get("reply") or "").strip()
     attachments = data.get("attachments") or []
     pending_actions = data.get("pending_actions") or []
-    spoken_text, dual_output = get_smart_voice_reply(data)
+    spoken_text, _ = get_smart_voice_reply(data)
 
     if not reply and not attachments and not spoken_text:
         return
@@ -861,37 +860,22 @@ async def on_message(message: discord.Message):
             stack.callback(image_file.close)
             files.append(image_file)
 
-        display_text = reply
-        if spoken_text:
-            try:
-                TEMP_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-                folder = stack.enter_context(TemporaryDirectory(dir=TEMP_AUDIO_DIR))
-                audio_path = await asyncio.wait_for(
-                    synthesize_tts_to_file(spoken_text, Path(folder) / "reply"), timeout=90.0,
-                )
-                voice_file = discord.File(audio_path)
-                stack.callback(voice_file.close)
-                files.append(voice_file)
-                if not dual_output:
-                    display_text = ""
-            except Exception as exc:
-                print(f"[TTS WARN] Discord reply audio failed ({type(exc).__name__})")
-
+        display_text = reply or spoken_text
         if hints:
             display_text = f"{display_text}\n{hints}".strip()
-        if not display_text and not files:
-            return
-        send_kwargs = {"files": files} if files else {}
-        if is_dm or is_dedicated_channel:
-            await message.channel.send(display_text or None, **send_kwargs)
-        else:
-            await message.reply(display_text or None, mention_author=False, **send_kwargs)
-    print(f"[CHAT OUT] {reply}")
+        if display_text or files:
+            send_kwargs = {"files": files} if files else {}
+            if is_dm or is_dedicated_channel:
+                await message.channel.send(display_text or None, **send_kwargs)
+            else:
+                await message.reply(display_text or None, mention_author=False, **send_kwargs)
+    print(f"[CHAT OUT] {reply or spoken_text}")
 
-    if reply:
+    voice_text = reply or spoken_text
+    if voice_text:
         voice_ch = find_user_voice_channel(TARGET_USER_ID)
         if voice_ch is not None:
-            await speak_in_channel(voice_ch, reply)
+            await speak_in_channel(voice_ch, voice_text)
 
 
 @bot.event
