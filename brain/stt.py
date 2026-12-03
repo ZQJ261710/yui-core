@@ -17,6 +17,15 @@ import httpx
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 DEFAULT_GEMINI_STT_MODEL = "gemini-2.5-flash"
 DEFAULT_OPENAI_STT_MODEL = "whisper-1"
+GEMINI_STT_TIMEOUT_SECONDS = 15.0
+_GEMINI_STT_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-transcribe",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+)
+_GEMINI_MODEL_FALLBACK_STATUSES = {404, 429, 500, 502, 503, 504}
 _CHAT_ONLY_HOSTS = ("deepseek.com",)
 
 
@@ -28,6 +37,15 @@ def _is_chat_only_url(base_url: str) -> bool:
     return any(host == domain or host.endswith(f".{domain}") for domain in _CHAT_ONLY_HOSTS)
 
 
+def _is_google_gemini_url(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    domain = "generativelanguage.googleapis.com"
+    return host == domain or host.endswith(f".{domain}")
+
+
 def _resolve_stt_provider(voice_cfg: dict, tts_cfg: dict, llm_cfg: dict) -> str:
     provider = voice_cfg.get("stt_provider")
     if provider in ("windows", "gemini", "openai"):
@@ -36,8 +54,12 @@ def _resolve_stt_provider(voice_cfg: dict, tts_cfg: dict, llm_cfg: dict) -> str:
         return "gemini"
     if voice_cfg.get("stt_api_key"):
         return "openai"
-    if llm_cfg.get("api_key") and not _is_chat_only_url(llm_cfg.get("base_url") or ""):
-        return "openai"
+    if llm_cfg.get("api_key"):
+        base_url = llm_cfg.get("base_url") or ""
+        if _is_google_gemini_url(base_url):
+            return "gemini"
+        if not _is_chat_only_url(base_url):
+            return "openai"
     if os.name == "nt":
         return "windows"
     return "openai"
@@ -127,7 +149,13 @@ try {{
     $rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
     $rec.SetInputToWaveFile($wavPath)
     $parts = @()
-    while (($res = $rec.Recognize()) -ne $null) {{
+    while ($true) {{
+        try {{
+            $res = $rec.Recognize()
+        }} catch [System.InvalidOperationException] {{
+            break
+        }}
+        if ($null -eq $res) {{ break }}
         if ($res.Text) {{ $parts += $res.Text }}
     }}
     [Console]::Out.Write(($parts -join ' '))
@@ -159,9 +187,10 @@ async def transcribe_with_gemini(
 ) -> str:
     if not api_key or not api_key.strip():
         raise ValueError("Missing Gemini STT API key")
-    model = (model or DEFAULT_GEMINI_STT_MODEL).removeprefix("models/").strip()
-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", model):
+    primary_model = (model or DEFAULT_GEMINI_STT_MODEL).removeprefix("models/").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9._-]+", primary_model):
         raise ValueError("Invalid Gemini STT model name")
+    candidate_models = [primary_model] + [m for m in _GEMINI_STT_FALLBACK_MODELS if m != primary_model]
 
     prompt = (
         "Transcribe the speech in the audio verbatim. Return only the transcript, "
@@ -171,7 +200,6 @@ async def transcribe_with_gemini(
     if language:
         prompt += f" Use this language hint when interpreting the speech: {language}."
     clean_mime = mime_type.split(";", 1)[0].strip() or "audio/wav"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "contents": [
             {
@@ -182,9 +210,24 @@ async def transcribe_with_gemini(
             }
         ],
     }
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        response = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
-        response.raise_for_status()
+    async with httpx.AsyncClient(timeout=GEMINI_STT_TIMEOUT_SECONDS) as client:
+        for index, candidate_model in enumerate(candidate_models):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+            try:
+                response = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
+                response.raise_for_status()
+            except httpx.TimeoutException:
+                if index == len(candidate_models) - 1:
+                    raise
+                continue
+            except httpx.HTTPStatusError as exc:
+                if (
+                    exc.response.status_code not in _GEMINI_MODEL_FALLBACK_STATUSES
+                    or index == len(candidate_models) - 1
+                ):
+                    raise
+                continue
+            break
         data = response.json()
 
     candidates = data.get("candidates") or []
@@ -254,9 +297,32 @@ async def transcribe_audio(
     if provider in ("gemini", "openai"):
         try:
             if provider == "gemini":
-                api_key = voice_cfg.get("gemini_api_key") or tts_cfg.get("gemini_api_key") or ""
+                voice_key = voice_cfg.get("gemini_api_key")
+                tts_key = tts_cfg.get("gemini_api_key")
+                keys = [voice_key, tts_key]
+                if (
+                    (configured_provider == "auto" or not (voice_key or tts_key))
+                    and _is_google_gemini_url(llm_cfg.get("base_url") or "")
+                ):
+                    keys.append(llm_cfg.get("api_key"))
+                candidate_keys = []
+                for key in keys:
+                    key = (key or "").strip()
+                    if key and key not in candidate_keys:
+                        candidate_keys.append(key)
+                if configured_provider != "auto":
+                    candidate_keys = candidate_keys[:1]
+                candidate_keys = candidate_keys or [""]
+
                 model = voice_cfg.get("gemini_model") or DEFAULT_GEMINI_STT_MODEL
-                text = await transcribe_with_gemini(audio_bytes, mime_type, model, api_key, lang)
+                for index, candidate_key in enumerate(candidate_keys):
+                    try:
+                        text = await transcribe_with_gemini(audio_bytes, mime_type, model, candidate_key, lang)
+                    except Exception:
+                        if index == len(candidate_keys) - 1:
+                            raise
+                        continue
+                    break
             else:
                 api_key = voice_cfg.get("stt_api_key") or llm_cfg.get("api_key") or ""
                 base_url = voice_cfg.get("stt_base_url") or llm_cfg.get("base_url") or ""

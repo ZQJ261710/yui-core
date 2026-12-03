@@ -10,7 +10,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from threading import Event, Lock
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -59,6 +59,48 @@ class SpeechToTextTests(unittest.IsolatedAsyncioTestCase):
                 if expected == "windows":
                     self.assertEqual(result["model"], "windows-system-speech")
                     windows.assert_awaited_once_with(audio, "audio/wav", "zh")
+
+    async def test_transcribe_audio_selects_gemini_for_google_llm_url(self):
+        audio = b"test audio"
+        cfg = {
+            "voice": {"stt_provider": "auto"},
+            "llm": {"api_key": "llm-key", "base_url": "https://generativelanguage.googleapis.com/v1beta"},
+        }
+        with (
+            patch.object(stt, "transcribe_with_gemini", return_value="Gemini text") as gemini,
+            patch.object(stt, "transcribe_with_openai") as openai,
+        ):
+            result = await stt.transcribe_audio(audio, cfg=cfg)
+
+        self.assertEqual(result, {"text": "Gemini text", "provider": "gemini", "model": "gemini-2.5-flash"})
+        gemini.assert_awaited_once_with(audio, "audio/wav", "gemini-2.5-flash", "llm-key", "zh")
+        openai.assert_not_called()
+
+    async def test_transcribe_audio_retries_google_llm_key_after_gemini_401(self):
+        audio = b"test audio"
+        cfg = {
+            "voice": {"stt_provider": "auto", "gemini_api_key": " voice-key "},
+            "tts": {"gemini_api_key": "voice-key"},
+            "llm": {"api_key": " llm-key ", "base_url": "https://generativelanguage.googleapis.com/v1beta"},
+        }
+        request = stt.httpx.Request(
+            "POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        )
+        error = stt.httpx.HTTPStatusError(
+            "Unauthorized", request=request, response=stt.httpx.Response(401, request=request),
+        )
+        with (
+            patch.object(stt, "transcribe_with_gemini", side_effect=[error, "Gemini text"]) as gemini,
+            patch.object(stt, "transcribe_with_windows_speech") as windows,
+        ):
+            result = await stt.transcribe_audio(audio, cfg=cfg)
+
+        self.assertEqual(result, {"text": "Gemini text", "provider": "gemini", "model": "gemini-2.5-flash"})
+        self.assertEqual(gemini.await_args_list, [
+            call(audio, "audio/wav", "gemini-2.5-flash", "voice-key", "zh"),
+            call(audio, "audio/wav", "gemini-2.5-flash", "llm-key", "zh"),
+        ])
+        windows.assert_not_called()
 
     async def test_gemini_failure_falls_back_only_in_auto_mode_on_windows(self):
         audio = b"test audio"
@@ -135,6 +177,29 @@ class SpeechToTextTests(unittest.IsolatedAsyncioTestCase):
                 [wav_path] = wav_paths
                 self.assertFalse(wav_path.exists())
 
+    async def test_transcribe_with_windows_speech_catches_invalid_operation_in_recognition_loop(self):
+        with (
+            patch.object(stt, "os", SimpleNamespace(name="nt")),
+            patch.object(stt.subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["powershell"], 0, "Hello", "",
+            )) as process,
+        ):
+            await stt.transcribe_with_windows_speech(b"RIFF test audio")
+
+        script = process.call_args.args[0][3]
+        self.assertIn(
+            "    while ($true) {\n"
+            "        try {\n"
+            "            $res = $rec.Recognize()\n"
+            "        } catch [System.InvalidOperationException] {\n"
+            "            break\n"
+            "        }\n"
+            "        if ($null -eq $res) { break }\n"
+            "        if ($res.Text) { $parts += $res.Text }\n"
+            "    }\n",
+            script,
+        )
+
     async def test_transcribe_with_windows_speech_rejects_non_windows(self):
         with (
             patch.object(stt, "os", SimpleNamespace(name="posix")),
@@ -200,6 +265,57 @@ class SpeechToTextTests(unittest.IsolatedAsyncioTestCase):
                     "data": base64.b64encode(audio).decode("ascii"),
                 }})
                 response.raise_for_status.assert_called_once_with()
+
+    async def test_transcribe_with_gemini_retries_fallback_model_on_404(self):
+        base_url = "https://generativelanguage.googleapis.com/v1beta/models"
+        primary_url = f"{base_url}/gemini-2.5-flash:generateContent"
+        fallback_url = f"{base_url}/gemini-3.5-flash-lite:generateContent"
+        missing = stt.httpx.Response(404, request=stt.httpx.Request("POST", primary_url))
+        success = stt.httpx.Response(200, request=stt.httpx.Request("POST", fallback_url), json={
+            "candidates": [{"content": {"parts": [{"text": " Hello "}]}}],
+        })
+        with patch.object(stt.httpx, "AsyncClient") as client:
+            session = client.return_value.__aenter__.return_value
+            session.post = AsyncMock(side_effect=[missing, success])
+
+            result = await stt.transcribe_with_gemini(b"test audio", "audio/wav", "gemini-2.5-flash", "test-key")
+
+        self.assertEqual(result, "Hello")
+        primary, fallback = session.post.await_args_list
+        self.assertEqual((primary.args, fallback.args), ((primary_url,), (fallback_url,)))
+        self.assertEqual(primary.kwargs["headers"], {"x-goog-api-key": "test-key"})
+        self.assertEqual(fallback.kwargs, primary.kwargs)
+
+    async def test_transcribe_with_gemini_retries_fallback_model_on_timeout(self):
+        base_url = "https://generativelanguage.googleapis.com/v1beta/models"
+        primary_url = f"{base_url}/gemini-2.5-flash:generateContent"
+        fallback_url = f"{base_url}/gemini-3.5-flash-lite:generateContent"
+        timeout_err = stt.httpx.ReadTimeout("timed out", request=stt.httpx.Request("POST", primary_url))
+        success = stt.httpx.Response(200, request=stt.httpx.Request("POST", fallback_url), json={
+            "candidates": [{"content": {"parts": [{"text": " Hello "}]}}],
+        })
+        with patch.object(stt.httpx, "AsyncClient") as client:
+            session = client.return_value.__aenter__.return_value
+            session.post = AsyncMock(side_effect=[timeout_err, success])
+
+            result = await stt.transcribe_with_gemini(b"test audio", "audio/wav", "gemini-2.5-flash", "test-key")
+
+        self.assertEqual(result, "Hello")
+        primary, fallback = session.post.await_args_list
+        self.assertEqual((primary.args, fallback.args), ((primary_url,), (fallback_url,)))
+
+    async def test_transcribe_with_gemini_fails_without_model_retry_on_401(self):
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+        response = stt.httpx.Response(401, request=stt.httpx.Request("POST", url))
+        with patch.object(stt.httpx, "AsyncClient") as client:
+            session = client.return_value.__aenter__.return_value
+            session.post = AsyncMock(return_value=response)
+
+            with self.assertRaises(stt.httpx.HTTPStatusError) as raised:
+                await stt.transcribe_with_gemini(b"test audio", "audio/wav", "gemini-2.5-flash", "test-key")
+
+        self.assertIs(raised.exception.response, response)
+        session.post.assert_awaited_once()
 
     async def test_transcribe_with_openai_uploads_multipart_audio_and_extracts_text(self):
         audio = b"test audio"
