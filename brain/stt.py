@@ -1,21 +1,156 @@
+import asyncio
 import base64
+import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import wave
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 DEFAULT_GEMINI_STT_MODEL = "gemini-2.5-flash"
 DEFAULT_OPENAI_STT_MODEL = "whisper-1"
+_CHAT_ONLY_HOSTS = ("deepseek.com",)
+
+
+def _is_chat_only_url(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url.strip()).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in _CHAT_ONLY_HOSTS)
 
 
 def _resolve_stt_provider(voice_cfg: dict, tts_cfg: dict, llm_cfg: dict) -> str:
     provider = voice_cfg.get("stt_provider")
-    if provider in ("gemini", "openai"):
+    if provider in ("windows", "gemini", "openai"):
         return provider
     if voice_cfg.get("gemini_api_key") or tts_cfg.get("gemini_api_key"):
         return "gemini"
+    if voice_cfg.get("stt_api_key"):
+        return "openai"
+    if llm_cfg.get("api_key") and not _is_chat_only_url(llm_cfg.get("base_url") or ""):
+        return "openai"
+    if os.name == "nt":
+        return "windows"
     return "openai"
+
+
+def _clean_transcript(text: str) -> str:
+    transcript = text.strip()
+    if transcript.casefold() in {
+        "[silence]", "(silence)", "[no speech]", "(no speech)", "[noise]", "(noise)",
+        "[无声]", "(无声)", "（无声）", "[静音]", "(静音)", "（静音）",
+    }:
+        return ""
+    return transcript
+
+
+async def _convert_to_wav(audio_bytes: bytes) -> bytes:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ValueError("Windows 本机离线语音识别需要 ffmpeg 将音频转为 WAV")
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-f", "wav", "-ac", "1", "-ar", "16000", "pipe:1"],
+            input=audio_bytes,
+            capture_output=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("ffmpeg 音频转码超时") from exc
+    except OSError as exc:
+        raise ValueError(f"无法启动 ffmpeg 进行音频转码：{exc}") from exc
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"ffmpeg 音频转码失败：{detail or '无法转换为 WAV'}")
+
+    # ffmpeg cannot write the final RIFF sizes to a pipe. Rewrite the WAV header.
+    output = io.BytesIO()
+    try:
+        with wave.open(io.BytesIO(result.stdout), "rb") as source, wave.open(output, "wb") as target:
+            target.setparams(source.getparams()._replace(nframes=0))
+            target.writeframes(source.readframes(source.getnframes()))
+    except (EOFError, wave.Error) as exc:
+        raise ValueError("ffmpeg 音频转码失败：输出不是有效的 WAV") from exc
+    return output.getvalue()
+
+
+async def transcribe_with_windows_speech(
+    audio_bytes: bytes, mime_type: str = "audio/wav", language: str = "zh"
+) -> str:
+    if os.name != "nt":
+        raise ValueError("Windows 本机离线语音识别仅支持 Windows 系统")
+
+    clean_mime = mime_type.split(";", 1)[0].strip().lower()
+    if clean_mime not in ("audio/wav", "audio/x-wav", "audio/wave") or not audio_bytes.startswith(b"RIFF"):
+        audio_bytes = await _convert_to_wav(audio_bytes)
+
+    culture = language.strip()
+    culture = {"zh": "zh-CN", "en": "en-US"}.get(culture.lower(), culture)
+    if not re.fullmatch(r"[a-zA-Z0-9-]+", culture):
+        culture = ""
+
+    wav_file = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+    wav_path = Path(wav_file.name)
+    try:
+        with wav_file:
+            wav_file.write(audio_bytes)
+
+        # Encode the path so PowerShell treats all of its characters as data.
+        encoded_path = base64.b64encode(str(wav_path).encode("utf-8")).decode("ascii")
+        ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$wavPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded_path}'))
+$recognizers = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+if ($recognizers.Count -eq 0) {{
+    [Console]::Error.WriteLine('No installed System.Speech recognizers.')
+    exit 3
+}}
+$recognizer = $recognizers | Where-Object {{ $_.Culture.Name -eq '{culture}' }} | Select-Object -First 1
+if ($null -eq $recognizer) {{
+    $recognizer = $recognizers[0]
+}}
+$rec = [System.Speech.Recognition.SpeechRecognitionEngine]::new($recognizer)
+try {{
+    $rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+    $rec.SetInputToWaveFile($wavPath)
+    $parts = @()
+    while (($res = $rec.Recognize()) -ne $null) {{
+        if ($res.Text) {{ $parts += $res.Text }}
+    }}
+    [Console]::Out.Write(($parts -join ' '))
+}} finally {{
+    $rec.Dispose()
+}}
+"""
+        result = await asyncio.to_thread(
+            subprocess.run, ["powershell", "-NoProfile", "-Command", ps_script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Windows 本机离线语音识别超时") from exc
+    except OSError as exc:
+        raise ValueError(f"无法运行 Windows 本机离线语音识别：{exc}") from exc
+    finally:
+        wav_path.unlink(missing_ok=True)
+
+    if result.returncode == 3:
+        raise ValueError("Windows 未安装 System.Speech 语音识别器")
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise ValueError(f"Windows 本机离线语音识别失败：{detail or result.returncode}")
+    return _clean_transcript(result.stdout)
 
 
 async def transcribe_with_gemini(
@@ -55,13 +190,7 @@ async def transcribe_with_gemini(
     if not candidates:
         return ""
     parts = (candidates[0].get("content") or {}).get("parts") or []
-    transcript = "".join(part.get("text") or "" for part in parts).strip()
-    if transcript.casefold() in {
-        "[silence]", "(silence)", "[no speech]", "(no speech)", "[noise]", "(noise)",
-        "[无声]", "(无声)", "（无声）", "[静音]", "(静音)", "（静音）",
-    }:
-        return ""
-    return transcript
+    return _clean_transcript("".join(part.get("text") or "" for part in parts))
 
 
 async def transcribe_with_openai(
@@ -120,7 +249,10 @@ async def transcribe_audio(
     llm_cfg = cfg.get("llm") or {}
     provider = _resolve_stt_provider(voice_cfg, tts_cfg, llm_cfg)
     lang = (language if language is not None else voice_cfg.get("stt_language", "zh")).strip()
-    if provider == "gemini":
+    if provider == "windows":
+        model = "windows-system-speech"
+        text = await transcribe_with_windows_speech(audio_bytes, mime_type, lang)
+    elif provider == "gemini":
         api_key = voice_cfg.get("gemini_api_key") or tts_cfg.get("gemini_api_key") or ""
         model = voice_cfg.get("gemini_model") or DEFAULT_GEMINI_STT_MODEL
         text = await transcribe_with_gemini(audio_bytes, mime_type, model, api_key, lang)

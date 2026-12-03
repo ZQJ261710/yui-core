@@ -42,6 +42,7 @@ VOICE_DEFAULTS = {
     "stt_api_key": "",
     "stt_model": "whisper-1",
     "stt_language": "zh",
+    "web_browser_stt": True,
     "gemini_api_key": "",
     "gemini_model": "gemini-2.5-flash",
     "ptt_enabled": False,
@@ -253,10 +254,12 @@ def _normalize_voice_config(saved: Any) -> dict[str, Any]:
             voice[key] = value.strip() if isinstance(value, str) else default
 
     provider = voice["stt_provider"].lower()
-    voice["stt_provider"] = provider if provider in ("auto", "gemini", "openai") else VOICE_DEFAULTS["stt_provider"]
+    voice["stt_provider"] = (
+        provider if provider in ("auto", "windows", "gemini", "openai") else VOICE_DEFAULTS["stt_provider"]
+    )
     voice["ptt_hotkey"] = voice["ptt_hotkey"] or VOICE_DEFAULTS["ptt_hotkey"]
 
-    for key in ("ptt_enabled", "ptt_auto_start", "ptt_play_reply"):
+    for key in ("web_browser_stt", "ptt_enabled", "ptt_auto_start", "ptt_play_reply"):
         value = str(voice[key]).strip().lower()
         if value in ("1", "true", "yes", "on"):
             voice[key] = True

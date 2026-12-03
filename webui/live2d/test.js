@@ -6,6 +6,8 @@ const form = byId("speech-form");
 const phrase = byId("phrase");
 const speak = byId("speak");
 const mic = byId("mic-btn");
+const voiceTranscript = byId("voice-transcript");
+const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 const action = byId("action");
 const autoToggle = byId("auto-tts-toggle");
 const modeToggle = byId("mode-toggle");
@@ -32,6 +34,9 @@ let lastMessageId = 0;
 let lastReplyText = "";
 let pollInFlight = false;
 let voiceSession;
+let useBrowserStt = true;
+let sttLanguage = "zh-CN";
+let voiceConfigRequest;
 
 function openMouth() {
   if (!analyser || player.paused || player.ended || player.muted || !player.volume) return 0;
@@ -214,6 +219,26 @@ async function apiJson(url, options = {}) {
     throw new Error(data.detail || response.statusText || String(response.status));
   }
   return response.json();
+}
+
+async function syncVoiceConfig() {
+  voiceConfigRequest?.abort();
+  const request = new AbortController();
+  voiceConfigRequest = request;
+  const timeout = setTimeout(() => request.abort(), 3000);
+  try {
+    const cfg = await apiJson("/api/config", { signal: request.signal });
+    if (request.signal.aborted) return;
+    const language = cfg.voice?.stt_language?.trim() || "zh";
+    const languageTags = new Map([["zh", "zh-CN"], ["en", "en-US"], ["ja", "ja-JP"]]);
+    useBrowserStt = cfg.voice?.web_browser_stt !== false;
+    sttLanguage = languageTags.get(language.toLowerCase()) ?? language;
+  } catch {
+    // Keep the last known configuration or the defaults.
+  } finally {
+    clearTimeout(timeout);
+    if (voiceConfigRequest === request) voiceConfigRequest = null;
+  }
 }
 
 function postJson(body) {
@@ -588,9 +613,10 @@ function element(tag, text) {
 
 function renderReply({ text = "", source, toolTrace = [], attachments = [], transcript = "" }) {
   lastReplyText = text;
-  const voiceTranscript = byId("voice-transcript");
-  voiceTranscript.hidden = !transcript;
-  voiceTranscript.textContent = transcript ? "你说：" + transcript : "";
+  if (!voiceSession?.recognition) {
+    voiceTranscript.hidden = !transcript;
+    voiceTranscript.textContent = transcript ? "你说：" + transcript : "";
+  }
   byId("reply-text").textContent = text;
   replay.hidden = !text;
   const badge = byId("reply-source");
@@ -770,7 +796,8 @@ function updateMode() {
 }
 
 function updateMic() {
-  const recording = voiceSession?.recorder?.state === "recording";
+  const recording = voiceSession?.recorder?.state === "recording"
+    || Boolean(voiceSession?.recognition && !voiceSession.stopRequested);
   mic.disabled = auditionMode || (speak.disabled && !recording);
   mic.setAttribute("aria-pressed", String(recording));
   mic.title = auditionMode ? "纯试听模式不可使用麦克风" : "按一下开始说话，再按停止发送";
@@ -793,6 +820,7 @@ function finishVoiceSession(session) {
   if (voiceSession !== session) return;
   voiceSession = null;
   stopVoiceCapture(session);
+  session.recognition?.abort();
   speak.disabled = modeToggle.disabled = false;
   updateMic();
 }
@@ -800,6 +828,75 @@ function finishVoiceSession(session) {
 function reportVoiceError(message) {
   playMicCue("error");
   audioStatus.textContent = message;
+}
+
+function startBrowserRecognition(session) {
+  const noSpeech = "未识别到清晰人声，请重试。";
+  const serviceUnavailable = "浏览器在线语音服务不可用，可在控制台切到本机离线模式或云端 Key。";
+  const errors = {
+    "not-allowed": "麦克风权限被拒绝，请在浏览器中允许麦克风访问后重试。",
+    "audio-capture": "无法读取麦克风，请检查设备是否已连接或被占用。",
+    "network": serviceUnavailable,
+    "service-not-allowed": serviceUnavailable
+  };
+  function fail(message) {
+    if (voiceSession !== session) return;
+    finishVoiceSession(session);
+    voiceTranscript.hidden = true;
+    voiceTranscript.textContent = "";
+    reportVoiceError(message);
+  }
+
+  try {
+    const recognition = new SpeechRecognition();
+    recognition.lang = sttLanguage;
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+    session.finalText = session.interimText = "";
+    recognition.onresult = event => {
+      if (voiceSession !== session) return;
+      session.finalText = session.interimText = "";
+      for (let index = 0; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        if (result.isFinal) session.finalText += result[0].transcript;
+        else session.interimText += result[0].transcript;
+      }
+      voiceTranscript.textContent = "正在听：" + ((session.finalText + session.interimText).trim() || "…");
+    };
+    recognition.onerror = event => {
+      if (event.error === "no-speech" && session.stopText) return;
+      fail(event.error === "no-speech" ? noSpeech : errors[event.error] || "浏览器语音识别失败，请重试。");
+    };
+    recognition.onend = () => {
+      if (voiceSession !== session) return;
+      session.recognition = null;
+      const finalText = session.stopRequested
+        ? (session.finalText + session.interimText).trim() || session.stopText
+        : session.finalText.trim();
+      if (!finalText) {
+        fail(noSpeech);
+        return;
+      }
+      playMicCue("stop");
+      finishVoiceSession(session);
+      voiceTranscript.textContent = "你说：" + finalText;
+      audioStatus.textContent = "⏳ 等待 Yui 回复…";
+      void sendChatMessage(finalText, { source: "live2d_voice", transcript: finalText });
+    };
+    playMicCue("start");
+    recognition.start();
+    session.recognition = recognition;
+    session.startedAt = performance.now();
+    session.clock = setInterval(updateMic, 250);
+    session.limit = setTimeout(() => requestVoiceStop(session), 60_000);
+    updateMic();
+    voiceTranscript.textContent = "正在听：…";
+    voiceTranscript.hidden = false;
+    audioStatus.textContent = "🎙 浏览器实时语音聆听中…说完自动发送或再按停止";
+  } catch (error) {
+    fail(error.name === "NotAllowedError" ? errors["not-allowed"] : "无法启动浏览器语音识别，请重试。");
+  }
 }
 
 async function submitRecording(session) {
@@ -850,12 +947,19 @@ async function submitRecording(session) {
 }
 
 function requestVoiceStop(session) {
+  if (voiceSession !== session) return;
+  if (session.recognition) {
+    session.stopRequested = true;
+    session.stopText = (session.finalText + session.interimText).trim();
+    session.recognition.stop();
+  }
   stopVoiceCapture(session);
   updateMic();
 }
 
 mic.addEventListener("click", async () => {
   if (auditionMode || mic.disabled) return;
+  const configReady = syncVoiceConfig();
   if (voiceSession) {
     requestVoiceStop(voiceSession);
     return;
@@ -864,16 +968,23 @@ mic.addEventListener("click", async () => {
     reportVoiceError("麦克风需要 HTTPS 或本机地址，请从安全页面打开海边小屋。");
     return;
   }
-  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-    reportVoiceError("当前浏览器不支持麦克风录音。");
-    return;
-  }
   const session = { chunks: [] };
   voiceSession = session;
   speak.disabled = modeToggle.disabled = true;
   updateMic();
   stopSpeech();
   try { prepareAudio(); } catch { /* Recording can proceed without Web Audio. */ }
+  await configReady;
+  if (voiceSession !== session) return;
+  if (useBrowserStt && SpeechRecognition) {
+    startBrowserRecognition(session);
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    finishVoiceSession(session);
+    reportVoiceError("当前浏览器不支持麦克风录音。");
+    return;
+  }
   audioStatus.textContent = "正在请求麦克风权限…";
   try {
     session.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -911,8 +1022,31 @@ mic.addEventListener("click", async () => {
 });
 
 window.addEventListener("pagehide", () => {
+  if (voiceSession?.recognition) {
+    voiceTranscript.hidden = true;
+    voiceTranscript.textContent = "";
+  }
   if (voiceSession) finishVoiceSession(voiceSession);
 });
+
+async function sendChatMessage(text, { source = "live2d", transcript, onSent } = {}) {
+  speak.disabled = modeToggle.disabled = true;
+  updateMic();
+  action.textContent = "思考中…";
+  await withHistory(async () => {
+    const data = await apiJson("/chat", postJson({ message: text, source }));
+    onSent?.();
+    appendLocalMessage(data.user_message);
+    appendLocalMessage(data.assistant_message);
+    renderReply({ text: data.reply, source, transcript, toolTrace: data.tool_trace, attachments: data.attachments });
+    void triggerSubtleExpression(currentModel, data.reply);
+    if (autoTTS) void speakText(data.reply, { userInitiated: true });
+    else if (transcript) audioStatus.textContent = "已识别语音，Yui 已回复。";
+    await refreshPending();
+  });
+  speak.disabled = modeToggle.disabled = false;
+  updateMode();
+}
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
@@ -923,21 +1057,9 @@ form.addEventListener("submit", async event => {
     void speakText(text, { userInitiated: true });
     return;
   }
-  speak.disabled = modeToggle.disabled = true;
-  updateMic();
-  action.textContent = "思考中…";
-  await withHistory(async () => {
-    const data = await apiJson("/chat", postJson({ message: text, source: "live2d" }));
+  await sendChatMessage(text, { onSent: () => {
     if (phrase.value === original) phrase.value = "";
-    appendLocalMessage(data.user_message);
-    appendLocalMessage(data.assistant_message);
-    renderReply({ text: data.reply, source: "live2d", toolTrace: data.tool_trace, attachments: data.attachments });
-    void triggerSubtleExpression(currentModel, data.reply);
-    if (autoTTS) void speakText(data.reply, { userInitiated: true });
-    await refreshPending();
-  });
-  speak.disabled = modeToggle.disabled = false;
-  updateMode();
+  } });
 });
 
 phrase.addEventListener("keydown", event => {
@@ -958,6 +1080,7 @@ modeToggle.addEventListener("click", () => {
   updateMode();
 });
 updateMode();
+void syncVoiceConfig();
 
 function setDrawer(open) {
   drawer.hidden = !open;

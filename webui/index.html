@@ -6,33 +6,40 @@
   <title>Yui Core · 控制台</title>
   <style>
     :root {
-      --bg: #0b1020;
-      --sidebar: #11182c;
-      --card: #161f36;
-      --card-hover: #1c2744;
-      --border: #263252;
-      --text: #e6ecff;
-      --muted: #8b99bd;
-      --accent: #6c7bff;
-      --accent-hover: #5867f5;
+      color-scheme: dark;
+      --bg: #050812;
+      --sidebar: rgba(9,14,28,.82);
+      --card: rgba(13,19,36,.72);
+      --border: #24314b;
+      --text: #e8efff;
+      --muted: #9baac7;
+      --accent: #6574f0;
+      --accent-hover: #7583ff;
+      --cyan: #22d3ee;
+      --violet: #8b5cf6;
+      --mono: "Cascadia Mono", Consolas, monospace;
       --green: #22c55e;
       --red: #ef4444;
       --amber: #f59e0b;
       --radius: 12px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html { scrollbar-width: thin; scrollbar-color: #39496d #0b1020; }
+    html { scrollbar-width: thin; scrollbar-color: #39496d var(--bg); }
     .log-box, .chat-messages, .main, .sidebar {
       scrollbar-width: thin;
-      scrollbar-color: #39496d #0b1020;
+      scrollbar-color: #39496d var(--bg);
     }
-    :focus-visible { outline: 2px solid #a5b4fc; outline-offset: 3px; }
+    :focus-visible { outline: 2px solid #67e8f9; outline-offset: 3px; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
       background:
-        radial-gradient(ellipse at 74% 0%, rgba(80,98,195,.18), transparent 56%),
-        radial-gradient(ellipse at 100% 52%, rgba(29,125,155,.10), transparent 50%),
+        radial-gradient(ellipse at top left, rgba(34,211,238,.12), transparent 46%),
+        radial-gradient(ellipse at bottom right, rgba(139,92,246,.16), transparent 50%),
+        linear-gradient(rgba(148,163,184,.04) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(148,163,184,.04) 1px, transparent 1px),
         var(--bg);
+      background-size: auto, auto, 28px 28px, 28px 28px, auto;
+      background-attachment: fixed;
       color: var(--text);
       display: flex;
       min-height: 100vh;
@@ -41,6 +48,7 @@
     .sidebar {
       width: 232px;
       background: var(--sidebar);
+      backdrop-filter: blur(20px);
       border-right: 1px solid var(--border);
       padding: 20px 14px;
       display: flex;
@@ -58,13 +66,26 @@
     }
     .brand-logo {
       width: 34px; height: 34px; border-radius: 10px;
-      background: linear-gradient(135deg, #6c7bff, #a855f7);
+      position: relative; flex-shrink: 0;
+      background: linear-gradient(145deg, #13475b, #43317a);
+      border: 1px solid rgba(103,232,249,.42);
+      box-shadow: inset 0 1px rgba(255,255,255,.16), 0 0 16px rgba(34,211,238,.18);
       display: flex; align-items: center; justify-content: center;
       font-weight: 800; font-size: 16px; color: #fff;
     }
+    .brand-logo::after {
+      content: ""; position: absolute; inset: -4px; border-radius: 13px;
+      border: 1px solid rgba(103,232,249,.45); pointer-events: none;
+      animation: emblem-breathe 3.6s ease-in-out infinite;
+    }
+    @keyframes emblem-breathe {
+      0%, 100% { opacity: .35; box-shadow: 0 0 4px var(--cyan); }
+      50% { opacity: .75; box-shadow: 0 0 14px var(--cyan); }
+    }
     .brand h1 { font-size: 16px; font-weight: 700; }
-    .brand span { font-size: 11px; color: var(--muted); display: block; }
+    .brand span { display: block; margin-top: 3px; color: #a5c5de; font: 9px var(--mono); letter-spacing: .07em; }
     .nav-btn {
+      position: relative;
       display: flex; align-items: center; gap: 10px;
       width: 100%; padding: 11px 12px;
       background: transparent; border: none; border-radius: 10px;
@@ -72,13 +93,31 @@
       text-align: left; transition: all .15s;
     }
     .nav-btn:hover { background: var(--card); color: var(--text); }
-    .nav-btn.active { background: rgba(108,123,255,.16); color: #fff; font-weight: 600; }
+    .nav-btn.active {
+      background: linear-gradient(90deg, rgba(34,211,238,.13), rgba(139,92,246,.10));
+      color: #fff; font-weight: 600;
+      box-shadow: inset 0 0 0 1px rgba(103,232,249,.12);
+    }
+    .nav-btn.active::before {
+      content: ""; position: absolute; inset: 9px auto 9px 0; width: 2px;
+      border-radius: 2px; background: var(--cyan); box-shadow: 0 0 9px var(--cyan);
+    }
     .sidebar-foot {
       margin-top: auto; padding: 12px;
       background: var(--card); border: 1px solid var(--border);
       border-radius: 10px; font-size: 12px; color: var(--muted);
     }
     .sidebar-foot strong { color: var(--text); display: block; margin-top: 4px; font-size: 13px; }
+    .portal-link {
+      display: flex; align-items: center; gap: 7px; padding: 11px 10px;
+      border: 1px solid rgba(103,232,249,.31); border-radius: 10px;
+      background: linear-gradient(115deg, rgba(34,211,238,.14), rgba(139,92,246,.16));
+      color: #dbfaff; font-size: 12px; font-weight: 600; text-decoration: none;
+      box-shadow: 0 0 18px rgba(34,211,238,.09), inset 0 1px rgba(255,255,255,.08);
+      transition: border-color .2s, box-shadow .2s;
+    }
+    .portal-link:hover { border-color: #67e8f9; box-shadow: 0 0 20px rgba(34,211,238,.22); }
+    .portal-link span:last-child { margin-left: auto; color: #a5f3fc; }
 
     /* Main */
     .main { flex: 1; min-width: 0; padding: 26px 32px; max-width: 1220px; overflow-y: auto; }
@@ -89,9 +128,68 @@
     .page-head h2 { font-size: 22px; font-weight: 700; }
     .page-head p { color: var(--muted); font-size: 13px; margin-top: 4px; }
 
+    /* Dashboard HUD */
+    .hero-hud {
+      position: relative; isolation: isolate; overflow: hidden;
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(210px, .75fr);
+      align-items: center; gap: 24px;
+      min-height: 232px; margin-bottom: 20px; padding: clamp(20px, 3.3vw, 36px);
+      border: 1px solid rgba(103,232,249,.24); border-radius: var(--radius);
+      background:
+        radial-gradient(ellipse at 83% 56%, rgba(91,52,171,.32), transparent 54%),
+        radial-gradient(ellipse at top left, rgba(16,125,149,.24), transparent 55%),
+        rgba(9,14,29,.92);
+      box-shadow: inset 0 1px rgba(193,239,255,.12), 0 16px 42px rgba(0,0,0,.24);
+    }
+    .hero-hud::before {
+      content: ""; position: absolute; inset: 0; z-index: -1;
+      background: radial-gradient(circle, rgba(165,211,244,.28) 1px, transparent 1px) 0 0 / 14px 14px;
+      mask-image: linear-gradient(100deg, transparent 25%, #000);
+    }
+    .hero-content { min-width: 0; overflow-wrap: anywhere; }
+    .hero-link-status {
+      display: inline-flex; align-items: center; gap: 8px; padding: 5px 10px;
+      border: 1px solid rgba(103,232,249,.19); border-radius: 999px;
+      background: rgba(5,8,18,.48); color: #a5f3fc;
+      font: 600 10px var(--mono); letter-spacing: .1em;
+    }
+    .hero-link-status::before {
+      content: ""; width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
+      background: var(--amber);
+    }
+    .hero-link-status[data-online="true"]::before { background: #4ade80; box-shadow: 0 0 9px #4ade80; }
+    .hero-link-status[data-online="false"]::before { background: #fb7185; }
+    .hero-content h3 { margin-top: 12px; font-size: clamp(28px, 4vw, 46px); line-height: 1.12; letter-spacing: -.025em; }
+    .hero-content p { margin: 8px 0 20px; color: #b7c8e3; font-size: 14px; }
+    .hero-actions .portal-link { padding: 8px 12px; font-size: 13px; }
+    .hero-wave {
+      position: relative; display: flex; justify-content: center; align-items: center;
+      gap: clamp(4px, .7vw, 10px); height: 142px;
+    }
+    .hero-wave::before, .hero-wave::after {
+      content: ""; position: absolute; pointer-events: none; z-index: -1;
+    }
+    .hero-wave::before {
+      inset: -13% 0; border-radius: 50%;
+      background: repeating-radial-gradient(ellipse at center, transparent 0 21px, rgba(142,156,246,.16) 22px 23px, transparent 24px 32px);
+      mask-image: radial-gradient(ellipse, #000 12%, transparent 71%);
+    }
+    .hero-wave::after {
+      inset: 50% 0 auto; height: 1px;
+      background: linear-gradient(90deg, transparent, rgba(103,232,249,.34), rgba(196,181,253,.28), transparent);
+    }
+    .hero-wave span {
+      width: clamp(4px, .55vw, 8px); height: var(--bar-height); border-radius: 999px;
+      background: linear-gradient(#a5f3fc, var(--cyan) 44%, #a78bfa);
+      box-shadow: 0 0 15px rgba(103,232,249,.32);
+      animation: hero-wave 1.55s ease-in-out infinite alternate;
+      animation-delay: calc(var(--bar-index) * -140ms);
+    }
+    @keyframes hero-wave { from { transform: scaleY(.42); opacity: .62; } to { transform: scaleY(1); opacity: 1; } }
+
     /* Cards & Grid */
     .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 20px; }
-    .service-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 16px; margin-bottom: 20px; }
+    .service-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
     .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
     .card {
       background: var(--card);
@@ -99,29 +197,57 @@
       border-radius: var(--radius);
       padding: 18px 20px;
       margin-bottom: 18px;
-      box-shadow: inset 0 1px rgba(230,236,255,.05);
-      transition: border-color .2s ease;
+      backdrop-filter: blur(16px);
+      box-shadow: inset 0 1px rgba(230,236,255,.085), 0 10px 24px rgba(0,0,0,.16);
+      transition: border-color .2s ease, box-shadow .2s ease;
     }
-    .card:hover { border-color: rgba(139,153,189,.38); }
+    .card:hover {
+      border-color: rgba(103,232,249,.32);
+      box-shadow: inset 0 1px rgba(196,181,253,.16), 0 0 24px rgba(139,92,246,.12);
+    }
     .card h3 { font-size: 15px; margin-bottom: 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-    .service-grid .card { display: flex; flex-direction: column; min-width: 0; margin-bottom: 0; }
+    .service-grid .card { position: relative; display: flex; flex-direction: column; min-width: 0; margin-bottom: 0; }
+    .service-grid .card::before {
+      content: ""; position: absolute; inset: 0 14px auto; height: 2px; border-radius: 2px;
+      background: linear-gradient(90deg, transparent, var(--node-color), transparent);
+      filter: drop-shadow(0 0 5px var(--node-color)); pointer-events: none;
+    }
+    .node-brain { --node-color: #a78bfa; }
+    .node-probe { --node-color: #4ade80; }
+    .node-discord { --node-color: #818cf8; }
+    .node-ptt { --node-color: var(--cyan); }
     .service-grid h3 { margin-bottom: 0; }
     .service-grid .status-row { flex-wrap: wrap; }
     .service-grid .btn-row { margin-top: auto; gap: 6px 8px; }
 
     /* Status */
     .status-row { display: flex; align-items: center; gap: 8px; margin: 10px 0 14px; font-size: 13px; color: var(--muted); }
-    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; position: relative; }
     .dot.on { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,.7); }
+    .dot.on::after {
+      content: ""; position: absolute; inset: -2px; border-radius: inherit;
+      border: 1px solid #4ade80; animation: signal-pulse 2.4s ease-out infinite;
+    }
+    @keyframes signal-pulse { from { opacity: .7; transform: scale(.85); } to { opacity: 0; transform: scale(1.9); } }
     .dot.off { background: var(--red); }
     .metric-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 138px), 1fr)); gap: 10px; }
     .metric-list > div {
       min-width: 0; padding: 10px 12px; border-radius: 9px;
-      background: rgba(8,12,23,.55); border: 1px solid rgba(139,153,189,.15);
+      background: linear-gradient(145deg, rgba(14,24,44,.68), rgba(5,8,18,.84));
+      border: 1px solid rgba(139,153,189,.19); box-shadow: inset 0 0 16px rgba(0,0,0,.23);
       overflow-wrap: anywhere;
     }
     .metric-list dt, .inline-result { color: var(--muted); font-size: 13px; }
-    .metric-list dd { margin-top: 4px; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .metric-list dd {
+      margin-top: 4px; font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums;
+      color: #a5f3fc;
+    }
+    @supports (background-clip: text) {
+      .metric-list dd {
+        background: linear-gradient(110deg, #a5f3fc, #c4b5fd);
+        background-clip: text; color: transparent;
+      }
+    }
     .inline-result { margin-top: 8px; line-height: 1.5; overflow-wrap: anywhere; white-space: pre-line; }
     .inline-result:empty { display: none; }
     .budget-progress { display: grid; gap: 6px; margin: 14px 0; font-size: 13px; }
@@ -137,13 +263,17 @@
     .btn-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     button.btn {
       padding: 8px 14px; border-radius: 8px; border: 1px solid var(--border);
-      background: #1f2a47; color: var(--text); font-size: 13px; cursor: pointer;
+      background: rgba(23,35,63,.76); color: var(--text); font-size: 13px; cursor: pointer;
       transition: .15s;
     }
     button.btn:hover { background: #2a385d; }
     button.btn:disabled { opacity: .55; cursor: not-allowed; }
-    button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-    button.btn.primary:hover { background: var(--accent-hover); }
+    button.btn.primary {
+      background: linear-gradient(135deg, #10576d, #4b3b91);
+      border-color: rgba(144,184,255,.43); color: #fff; font-weight: 600;
+      box-shadow: inset 0 1px rgba(255,255,255,.13);
+    }
+    button.btn.primary:hover { background: linear-gradient(135deg, #166b83, #5946a6); }
     button.btn.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #fca5a5; }
     button.btn.danger:hover { background: rgba(239,68,68,.28); }
     button.btn.sm { padding: 5px 10px; font-size: 12px; }
@@ -182,10 +312,22 @@
     #pttHotkeyHint:empty { display: none; }
 
     /* Logs */
+    .log-terminal {
+      overflow: hidden; border: 1px solid #253852; border-radius: 10px;
+      background: #070b15; box-shadow: inset 0 0 28px rgba(0,0,0,.32);
+    }
+    .log-terminal-head {
+      display: flex; align-items: center; gap: 12px; padding: 9px 12px;
+      border-bottom: 1px solid #253852; background: linear-gradient(90deg, #142039, #10172b);
+      color: #a9bedb; font: 11px var(--mono); overflow-wrap: anywhere;
+    }
+    .terminal-lights { display: inline-flex; gap: 5px; flex-shrink: 0; }
+    .terminal-lights span { width: 7px; height: 7px; border-radius: 50%; background: #fb7185; }
+    .terminal-lights span:nth-child(2) { background: #fbbf24; }
+    .terminal-lights span:nth-child(3) { background: #34d399; }
     .log-box {
-      background: #080c17; border: 1px solid var(--border); border-radius: 10px;
       height: 360px; overflow-y: auto; padding: 12px 14px;
-      font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; line-height: 1.55;
+      font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
     }
     .log-line { margin-bottom: 3px; word-break: break-all; }
     .log-time { color: #64748b; margin-right: 8px; }
@@ -200,8 +342,10 @@
     .chat-shell {
       display: flex; flex-direction: column;
       height: calc(100vh - 155px); min-height: 460px;
-      background: var(--card); border: 1px solid var(--border);
+      background: radial-gradient(ellipse at top right, rgba(139,92,246,.12), transparent 60%), var(--card);
+      backdrop-filter: blur(16px); border: 1px solid var(--border);
       border-radius: var(--radius); overflow: hidden;
+      box-shadow: inset 0 1px rgba(230,236,255,.08), 0 16px 32px rgba(0,0,0,.2);
     }
     .chat-messages {
       flex: 1; overflow-y: auto; padding: 18px 20px;
@@ -218,14 +362,16 @@
       display: flex; align-items: center; gap: 6px;
     }
     .msg-bubble {
-      padding: 11px 14px; border-radius: 12px;
+      padding: 11px 14px; border: 1px solid transparent; border-radius: 14px;
+      box-shadow: inset 0 1px rgba(240,249,255,.07);
       font-size: 14px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
     }
     .msg-row.user .msg-bubble {
-      background: var(--accent); color: #fff; border-bottom-right-radius: 4px;
+      background: linear-gradient(135deg, rgba(20,101,123,.54), rgba(70,53,138,.62));
+      border-color: rgba(103,232,249,.23); color: #fff; border-bottom-right-radius: 4px;
     }
     .msg-row.assistant .msg-bubble {
-      background: #10172b; border: 1px solid var(--border); color: var(--text);
+      background: rgba(19,29,53,.77); border-color: var(--border); color: var(--text);
       border-bottom-left-radius: 4px;
     }
     .msg-actions { margin-top: 5px; display: flex; gap: 6px; }
@@ -234,17 +380,34 @@
       border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
     }
     .msg-play-btn:hover { color: var(--text); border-color: var(--accent); }
+    .chat-input-panel { border-top: 1px solid var(--border); background: rgba(10,16,31,.85); }
     .chat-composer {
-      border-top: 1px solid var(--border); background: #10172b;
       padding: 12px 16px; display: flex; gap: 10px; align-items: flex-end;
     }
     .chat-composer textarea {
-      flex: 1; background: #0b1020; border: 1px solid var(--border);
+      flex: 1; min-width: 0; background: rgba(5,8,18,.72); border: 1px solid var(--border);
       color: var(--text); border-radius: 10px; padding: 10px 12px;
       font-size: 14px; font-family: inherit; resize: none;
       min-height: 44px; max-height: 140px; line-height: 1.5;
     }
     .chat-composer textarea:focus { border-color: var(--accent); }
+    .chat-composer button { min-height: 44px; flex-shrink: 0; }
+    button.chat-mic {
+      position: relative; width: 44px; padding: 0; font-size: 18px;
+      border-color: rgba(103,232,249,.26); background: rgba(16,54,73,.55);
+    }
+    button.chat-mic:hover { background: rgba(22,85,110,.65); }
+    button.chat-mic[aria-pressed="true"] { border-color: var(--cyan); background: rgba(9,92,116,.68); }
+    .chat-mic[aria-pressed="true"]::after {
+      content: ""; position: absolute; inset: 0; border: 1px solid var(--cyan);
+      border-radius: inherit; pointer-events: none; animation: mic-pulse 1.6s ease-out infinite;
+    }
+    @keyframes mic-pulse { from { opacity: .8; transform: scale(1); } to { opacity: 0; transform: scale(1.28); } }
+    .chat-mic-status {
+      padding: 8px 16px 0; color: #a5f3fc; font-size: 12px;
+      max-height: 5em; overflow-y: auto; overflow-wrap: anywhere;
+    }
+    .chat-mic-status:empty { padding: 0; }
 
     /* Persona layout */
     .persona-layout { display: grid; grid-template-columns: 270px 1fr; gap: 18px; align-items: start; }
@@ -350,7 +513,13 @@
     }
     .toast.visible { opacity: 1; visibility: visible; transform: none; }
     @media (prefers-reduced-motion: reduce) {
+      .page, .brand-logo::after, .hero-wave span, .dot.on::after, .chat-mic[aria-pressed="true"]::after {
+        animation: none;
+      }
       .toast { transition: none; }
+    }
+    @media (max-width: 1180px) {
+      .service-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 900px) {
       body { flex-direction: column; }
@@ -365,6 +534,43 @@
       .sidebar > * { flex-shrink: 0; white-space: nowrap; }
       .sidebar-foot { margin: 0 0 0 auto; padding: 6px 10px; }
     }
+    @media (max-width: 640px) {
+      .hero-hud { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+      .hero-wave { height: 82px; }
+      .hero-wave span { height: calc(var(--bar-height) * .68); }
+      .chat-composer { padding-inline: 10px; gap: 6px; }
+      .msg-row { max-width: 90%; }
+    }
+    @media (max-width: 480px) {
+      .service-grid { grid-template-columns: minmax(0, 1fr); }
+    }
+    .voice-mode-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+      gap: 12px; margin-bottom: 16px;
+    }
+    .voice-mode {
+      display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: start; gap: 6px 8px;
+      padding: 12px; border: 1px solid var(--border); border-radius: 10px;
+      background: rgba(14,24,44,.68); cursor: pointer;
+    }
+    .voice-mode input { margin: 3px 0 0; align-self: start; accent-color: var(--cyan); }
+    .voice-mode strong { font-size: 13px; }
+    .voice-mode span { grid-column: 2; color: var(--muted); font-size: 12px; line-height: 1.5; }
+    .voice-mode:has(input:checked) {
+      border-color: var(--cyan); background: rgba(16,54,73,.55);
+      box-shadow: 0 0 16px rgba(103,232,249,.22), inset 0 0 12px rgba(103,232,249,.08);
+    }
+    .voice-mode:focus-within { outline: 2px solid var(--cyan); outline-offset: 3px; }
+    #ttsEdgeFields[hidden], #voiceCloudSimplePanel[hidden], #voiceCloudAdvanced[hidden] { display: none; }
+    #voiceCloudSimplePanel .input-group input, #voiceCloudAdvanced .input-group input { min-width: 0; }
+    #voiceCloudSimplePanel .input-group button, #voiceCloudAdvanced .input-group button { flex-shrink: 0; }
+    .voice-ptt-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; margin-bottom: 10px; }
+    .voice-ptt-row .field { flex: 0 1 220px; margin-bottom: 0; }
+    #testSttResult { margin: 0 0 10px; }
+    #testSttResult:empty { display: none; }
+    .adv-details { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .adv-details summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+    .adv-details[open] summary { margin-bottom: 12px; }
   </style>
 </head>
 <body>
@@ -373,17 +579,17 @@
       <div class="brand-logo">Y</div>
       <div>
         <h1>Yui Core</h1>
-        <span>Voice Companion UI</span>
+        <span>NEURAL COMPANION CORE</span>
       </div>
     </div>
     <button class="nav-btn active" onclick="switchTab('dashboard', this)">📊 控制台与日志</button>
     <button class="nav-btn" onclick="switchTab('chat', this)">💬 在线聊天</button>
     <button class="nav-btn" onclick="switchTab('memory', this)">🧩 长期记忆</button>
     <button class="nav-btn" onclick="switchTab('agent', this)">🖥️ 电脑控制 <span id="navAgentBadge" class="nav-badge">0</span></button>
-    <a class="nav-btn" style="text-decoration:none" href="/live2d-test">海边小屋</a>
     <button class="nav-btn" onclick="switchTab('persona', this)">🎭 人格工坊</button>
-    <button class="nav-btn" onclick="switchTab('model', this)">🧠 模型与语音</button>
+    <button id="navModelBtn" class="nav-btn" onclick="switchTab('model', this)">🧠 模型与语音</button>
     <button class="nav-btn" onclick="switchTab('platform', this)">🔌 平台与感知</button>
+    <a class="portal-link" href="/live2d-test">🌊 进入海边小屋 · Live2D <span aria-hidden="true">↗</span></a>
     <div class="sidebar-foot">
       当前激活人设
       <strong id="sidebarPersonaName">加载中...</strong>
@@ -401,15 +607,44 @@
         <button class="btn primary" onclick="refreshStatus()">刷新状态</button>
       </div>
 
+      <div class="hero-hud">
+        <div class="hero-content">
+          <span id="heroLinkStatus" class="hero-link-status">CONNECTING · NEURAL LINK</span>
+          <h3 id="heroPersonaName">加载人设中…</h3>
+          <p id="heroMoodText">等待生活状态…</p>
+          <div class="btn-row hero-actions">
+            <a class="portal-link" href="/live2d-test">🌊 打开海边小屋 <span aria-hidden="true">↗</span></a>
+            <button type="button" class="btn" onclick="testGreet()">✨ 测试问候</button>
+            <button type="button" class="btn" onclick="document.getElementById('navModelBtn').click()">🎙 语音测试</button>
+          </div>
+        </div>
+        <div class="hero-wave" aria-hidden="true">
+          <span style="--bar-index:0; --bar-height:14px"></span>
+          <span style="--bar-index:1; --bar-height:25px"></span>
+          <span style="--bar-index:2; --bar-height:40px"></span>
+          <span style="--bar-index:3; --bar-height:27px"></span>
+          <span style="--bar-index:4; --bar-height:64px"></span>
+          <span style="--bar-index:5; --bar-height:89px"></span>
+          <span style="--bar-index:6; --bar-height:58px"></span>
+          <span style="--bar-index:7; --bar-height:116px"></span>
+          <span style="--bar-index:8; --bar-height:78px"></span>
+          <span style="--bar-index:9; --bar-height:52px"></span>
+          <span style="--bar-index:10; --bar-height:68px"></span>
+          <span style="--bar-index:11; --bar-height:34px"></span>
+          <span style="--bar-index:12; --bar-height:22px"></span>
+          <span style="--bar-index:13; --bar-height:12px"></span>
+        </div>
+      </div>
+
       <div class="service-grid">
-        <div class="card">
+        <div class="card node-brain">
           <h3>Yui 大脑核心</h3>
           <div class="status-row"><span class="dot on"></span><span>运行中 · 127.0.0.1:8000</span></div>
           <div class="btn-row">
             <button class="btn sm" onclick="testGreet()">测试问候台词</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card node-probe">
           <h3>Windows 感知探针</h3>
           <div class="status-row"><span id="dot-probe" class="dot off"></span><span id="txt-probe">检测中...</span></div>
           <div class="btn-row">
@@ -418,7 +653,7 @@
             <button class="btn sm danger" onclick="svcAction('probe','stop')">停止</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card node-discord">
           <h3>Discord 语音端</h3>
           <div class="status-row"><span id="dot-discord" class="dot off"></span><span id="txt-discord">检测中...</span></div>
           <div class="btn-row">
@@ -427,7 +662,7 @@
             <button class="btn sm danger" onclick="svcAction('discord','stop')">停止</button>
           </div>
         </div>
-        <div class="card">
+        <div class="card node-ptt">
           <h3>全局热键语音 (PTT)</h3>
           <div class="status-row">
             <span id="dot-ptt" class="dot off"></span><span id="txt-ptt">检测中...</span>
@@ -516,7 +751,13 @@
             <button class="btn sm" onclick="clearLogs()">清空日志</button>
           </div>
         </h3>
-        <div id="logBox" class="log-box"></div>
+        <div class="log-terminal">
+          <div class="log-terminal-head">
+            <span class="terminal-lights" aria-hidden="true"><span></span><span></span><span></span></span>
+            <span>yui-core://telemetry.stream</span>
+          </div>
+          <div id="logBox" class="log-box"></div>
+        </div>
       </div>
     </section>
 
@@ -543,9 +784,13 @@
           <div class="chat-empty">还没有对话记录，发句话打个招呼吧。</div>
         </div>
         <audio id="chatAudioPlayer" style="display:none;"></audio>
-        <div class="chat-composer">
-          <textarea id="chatInput" rows="1" placeholder="说点什么...（Enter 发送，Shift+Enter 换行）" onkeydown="handleChatKey(event)"></textarea>
-          <button id="chatSendBtn" class="btn primary" onclick="sendChat()">发送</button>
+        <div class="chat-input-panel">
+          <div id="chatMicStatus" class="chat-mic-status" role="status"></div>
+          <div class="chat-composer">
+            <textarea id="chatInput" rows="1" placeholder="说点什么...（Enter 发送，Shift+Enter 换行）" onkeydown="handleChatKey(event)"></textarea>
+            <button id="chatMicBtn" type="button" class="btn chat-mic" aria-label="语音输入" aria-pressed="false" title="语音输入" onclick="toggleChatMic()">🎙</button>
+            <button id="chatSendBtn" class="btn primary" onclick="sendChat()">发送</button>
+          </div>
         </div>
       </div>
     </section>
@@ -716,7 +961,7 @@
         <div class="grid-2">
           <div class="field">
             <label for="ttsProvider">TTS 引擎</label>
-            <select id="ttsProvider">
+            <select id="ttsProvider" onchange="updateTTSProviderFields()">
               <option value="edge">Edge TTS</option>
               <option value="gemini">Gemini TTS</option>
             </select>
@@ -726,7 +971,7 @@
             <input id="ttsVolume" type="range" min="0" max="100" value="100" oninput="updateTTSVolume()" />
           </div>
         </div>
-        <div class="grid-2">
+        <div id="ttsEdgeFields" class="grid-2">
           <div class="field">
             <label for="ttsVoiceSelect">Edge 常用中文 / 日文音色</label>
             <select id="ttsVoiceSelect" onchange="document.getElementById('ttsVoice').value = this.value">
@@ -743,27 +988,29 @@
             <input id="ttsVoice" placeholder="zh-CN-XiaoyiNeural" />
           </div>
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="ttsGeminiVoice">Gemini 音色</label>
-            <select id="ttsGeminiVoice">
-              <option>Aoede</option>
-              <option>Kore</option>
-              <option>Puck</option>
-              <option>Fenrir</option>
-              <option>Charon</option>
-            </select>
+        <div id="ttsGeminiFields" hidden>
+          <div class="grid-2">
+            <div class="field">
+              <label for="ttsGeminiVoice">Gemini 音色</label>
+              <select id="ttsGeminiVoice">
+                <option>Aoede</option>
+                <option>Kore</option>
+                <option>Puck</option>
+                <option>Fenrir</option>
+                <option>Charon</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ttsGeminiModel">Gemini 模型名</label>
+              <input id="ttsGeminiModel" value="gemini-2.5-flash-preview-tts" />
+            </div>
           </div>
           <div class="field">
-            <label for="ttsGeminiModel">Gemini 模型名</label>
-            <input id="ttsGeminiModel" value="gemini-2.5-flash-preview-tts" />
-          </div>
-        </div>
-        <div class="field">
-          <label for="ttsGeminiApiKey">Gemini TTS Key</label>
-          <div class="input-group">
-            <input id="ttsGeminiApiKey" type="password" placeholder="留空自动复用上方 LLM Key" />
-            <button class="btn" onclick="toggleSecret('ttsGeminiApiKey')">显示</button>
+            <label for="ttsGeminiApiKey">Gemini TTS Key</label>
+            <div class="input-group">
+              <input id="ttsGeminiApiKey" type="password" placeholder="留空自动复用上方 LLM Key" />
+              <button type="button" class="btn" onclick="toggleSecret('ttsGeminiApiKey')">显示</button>
+            </div>
           </div>
         </div>
         <div class="field">
@@ -777,51 +1024,43 @@
       </div>
       <div class="card">
         <h3>语音输入（STT）与全局按住说话（PTT）</h3>
-        <div class="grid-2">
+        <div class="voice-mode-grid" role="group" aria-label="语音模式">
+          <label class="voice-mode" data-voice-mode="zero">
+            <input type="radio" name="voiceMode" value="zero" aria-labelledby="voiceModeZeroTitle" aria-describedby="voiceModeZeroDesc" onchange="selectVoiceMode(this.value)" checked />
+            <strong id="voiceModeZeroTitle">⚡ 免配置极速（推荐）</strong>
+            <span id="voiceModeZeroDesc">网页直接用浏览器实时识别（零 Key 带字幕）· 桌面按住说话自动走 Windows 本机离线引擎</span>
+          </label>
+          <label class="voice-mode" data-voice-mode="cloud">
+            <input type="radio" name="voiceMode" value="cloud" aria-labelledby="voiceModeCloudTitle" aria-describedby="voiceModeCloudDesc" onchange="selectVoiceMode(this.value)" />
+            <strong id="voiceModeCloudTitle">☁️ 云端高精度（只需填 1 个 Key）</strong>
+            <span id="voiceModeCloudDesc">选一个服务商，填入对应的 API Key。</span>
+          </label>
+          <label class="voice-mode" data-voice-mode="windows">
+            <input type="radio" name="voiceMode" value="windows" aria-labelledby="voiceModeWindowsTitle" aria-describedby="voiceModeWindowsDesc" onchange="selectVoiceMode(this.value)" />
+            <strong id="voiceModeWindowsTitle">💻 纯本机离线</strong>
+            <span id="voiceModeWindowsDesc">网页麦与桌面热键全部走 Windows 内置离线语音引擎，彻底离线无需联网和 Key</span>
+          </label>
+        </div>
+        <div id="voiceCloudSimplePanel" class="grid-2" hidden>
           <div class="field">
-            <label for="sttProvider">语音识别引擎</label>
-            <select id="sttProvider">
-              <option value="auto">自动：有 Gemini Key 用 Gemini，否则用 OpenAI 兼容</option>
+            <label for="sttCloudPreset">服务商</label>
+            <select id="sttCloudPreset" onchange="applySttCloudPreset(this.value)">
+              <option value="groq">Groq Whisper</option>
+              <option value="siliconflow">硅基流动 SenseVoice</option>
               <option value="gemini">Gemini 原生音频识别</option>
-              <option value="openai">OpenAI 兼容 Whisper</option>
+              <option value="openai">OpenAI Whisper</option>
+              <option value="custom" hidden>自定义（见高级参数）</option>
             </select>
           </div>
           <div class="field">
-            <label for="sttLanguage">识别语言</label>
-            <input id="sttLanguage" value="zh" />
-          </div>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="sttBaseUrl">OpenAI 兼容识别地址</label>
-            <input id="sttBaseUrl" placeholder="留空自动复用 LLM Base URL" />
-          </div>
-          <div class="field">
-            <label for="sttModel">OpenAI 兼容识别模型</label>
-            <input id="sttModel" value="whisper-1" />
-          </div>
-          <div class="field">
-            <label for="sttApiKey">OpenAI 兼容识别 Key</label>
+            <label for="sttUnifiedKey">API Key</label>
             <div class="input-group">
-              <input id="sttApiKey" type="password" placeholder="留空自动复用 LLM Key" />
-              <button class="btn" onclick="toggleSecret('sttApiKey')">显示</button>
+              <input id="sttUnifiedKey" type="password" autocomplete="off" placeholder="粘贴服务商的 API Key" oninput="sttCloudKeyField().value = this.value" />
+              <button type="button" class="btn" onclick="toggleSecret('sttUnifiedKey')">显示</button>
             </div>
           </div>
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="voiceGeminiModel">Gemini 识别模型</label>
-            <input id="voiceGeminiModel" value="gemini-2.5-flash" />
-          </div>
-          <div class="field">
-            <label for="voiceGeminiApiKey">Gemini 识别 Key</label>
-            <div class="input-group">
-              <input id="voiceGeminiApiKey" type="password" placeholder="留空自动复用上方 Gemini TTS Key" />
-              <button class="btn" onclick="toggleSecret('voiceGeminiApiKey')">显示</button>
-            </div>
-          </div>
-        </div>
-        <div class="grid-2">
+        <div class="voice-ptt-row">
           <div class="field">
             <label for="pttHotkey">全局按住说话热键</label>
             <select id="pttHotkey">
@@ -833,17 +1072,68 @@
               <option value="ctrl_shift_space">Ctrl + Shift + 空格</option>
             </select>
           </div>
+          <button type="button" class="btn" id="testSttBtn" onclick="testBrowserStt()">🎙 一键测试麦克风识别</button>
+        </div>
+        <p id="testSttResult" class="inline-result" role="status"></p>
+        <label class="checkbox-row">
+          <input id="pttPlayReply" type="checkbox" checked /> 用本地音箱播报回复
+        </label>
+        <label class="checkbox-row">
+          <input id="pttAutoStart" type="checkbox" /> 启动时自动开启桌面热键
+        </label>
+        <details class="adv-details">
+          <summary>⚙️ 高级参数（一般无需修改）</summary>
+          <label class="checkbox-row">
+            <input id="webBrowserStt" type="checkbox" onchange="syncVoiceMode()" checked /> 网页优先使用浏览器语音识别
+          </label>
+          <div class="grid-2">
+            <div class="field">
+              <label for="sttProvider">语音识别引擎</label>
+              <select id="sttProvider" onchange="syncVoiceMode()">
+                <option value="auto">自动</option>
+                <option value="windows">Windows 本机离线</option>
+                <option value="gemini">Gemini 原生音频识别</option>
+                <option value="openai">OpenAI 兼容识别</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sttLanguage">识别语言</label>
+              <input id="sttLanguage" value="zh" />
+            </div>
+          </div>
+          <div id="voiceCloudAdvanced" class="grid-2" hidden>
+            <div class="field">
+              <label for="sttBaseUrl">OpenAI 兼容识别地址</label>
+              <input id="sttBaseUrl" placeholder="留空自动复用 LLM Base URL" onchange="syncVoiceMode()" />
+            </div>
+            <div class="field">
+              <label for="sttModel">OpenAI 兼容识别模型</label>
+              <input id="sttModel" value="whisper-1" />
+            </div>
+            <div class="field">
+              <label for="sttApiKey">OpenAI 兼容识别 Key</label>
+              <div class="input-group">
+                <input id="sttApiKey" type="password" placeholder="留空自动复用 LLM Key" oninput="syncSttUnifiedKey()" />
+                <button type="button" class="btn" onclick="toggleSecret('sttApiKey')">显示</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="voiceGeminiModel">Gemini 识别模型</label>
+              <input id="voiceGeminiModel" value="gemini-2.5-flash" />
+            </div>
+            <div class="field">
+              <label for="voiceGeminiApiKey">Gemini 识别 Key</label>
+              <div class="input-group">
+                <input id="voiceGeminiApiKey" type="password" placeholder="留空自动复用上方 Gemini TTS Key" oninput="syncSttUnifiedKey()" />
+                <button type="button" class="btn" onclick="toggleSecret('voiceGeminiApiKey')">显示</button>
+              </div>
+            </div>
+          </div>
           <div class="field">
             <label for="pttSampleRate">采样率 (Hz)</label>
             <input id="pttSampleRate" type="number" min="8000" max="48000" value="16000" />
           </div>
-        </div>
-        <label class="checkbox-row">
-          <input id="pttPlayReply" type="checkbox" checked /> 识别并回复后直接从本地音箱播报 Yui 语音
-        </label>
-        <label class="checkbox-row">
-          <input id="pttAutoStart" type="checkbox" /> 启动主程序时自动开启全局热键语音（需要本机麦克风，需安装 pynput / sounddevice）
-        </label>
+        </details>
       </div>
     </section>
 
@@ -1260,8 +1550,16 @@
 
     async function refreshStatus() {
       const screenWatchRevision = state.screenWatchRevision;
+      const linkStatus = document.getElementById("heroLinkStatus");
       try {
         const data = await api("/api/status");
+        linkStatus.dataset.online = "true";
+        linkStatus.textContent = "ONLINE · NEURAL LINK";
+        const personaName = data.active_persona?.name;
+        const life = data.life?.state;
+        document.getElementById("heroPersonaName").textContent = personaName || "未激活人设";
+        document.getElementById("heroMoodText").textContent =
+          [life?.activity, life?.mood].filter(Boolean).join(" · ") || "尚未生成生活状态";
         if (typeof data.reminders_pending === "number") {
           const previousCount = state.remindersPending;
           state.remindersPending = data.reminders_pending;
@@ -1290,7 +1588,7 @@
             }
           }
         }
-        document.getElementById("sidebarPersonaName").textContent = data.active_persona?.name || "-";
+        document.getElementById("sidebarPersonaName").textContent = personaName || "-";
         for (const key of ["probe", "discord", "ptt"]) {
           const s = data.services[key] ?? { running: false, last_exit_code: null };
           const dot = document.getElementById("dot-" + key);
@@ -1310,7 +1608,10 @@
           badge.textContent = pendingCnt;
           badge.style.display = pendingCnt > 0 ? "inline-block" : "none";
         }
-      } catch (e) {}
+      } catch (e) {
+        linkStatus.dataset.online = "false";
+        linkStatus.textContent = "OFFLINE · NEURAL LINK";
+      }
     }
 
     async function loadReminders() {
@@ -1782,6 +2083,89 @@
       }
     }
 
+    let chatRecognition = null;
+
+    function toggleChatMic() {
+      const button = document.getElementById("chatMicBtn");
+      const status = document.getElementById("chatMicStatus");
+      const input = document.getElementById("chatInput");
+      if (chatRecognition) {
+        status.textContent = "正在整理识别结果…";
+        button.disabled = true;
+        chatRecognition.stop();
+        return;
+      }
+
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Recognition) {
+        toast("当前浏览器不支持语音识别，请试试 Chrome 或 Edge。");
+        return;
+      }
+
+      const recognition = new Recognition();
+      recognition.lang = "zh-CN";
+      recognition.interimResults = true;
+      let transcript = "";
+
+      const resetMic = () => {
+        chatRecognition = null;
+        button.disabled = false;
+        button.setAttribute("aria-pressed", "false");
+        button.title = "语音输入";
+      };
+
+      recognition.onstart = () => {
+        if (!button.disabled) status.textContent = "正在聆听，再点一次结束…";
+      };
+      recognition.onresult = ({ results }) => {
+        const preview = [];
+        const finalParts = [];
+        for (const result of results) {
+          preview.push(result[0].transcript);
+          if (result.isFinal) finalParts.push(result[0].transcript);
+        }
+        transcript = finalParts.join("").trim();
+        status.textContent = preview.join("").trim() || "正在聆听…";
+      };
+      recognition.onerror = ({ error }) => {
+        resetMic();
+        status.textContent = "";
+        const messages = {
+          "not-allowed": "请在浏览器中允许麦克风权限后重试。",
+          "service-not-allowed": "浏览器未允许使用语音识别服务，请检查权限后重试。",
+          "audio-capture": "无法访问麦克风，请检查设备是否接好并可用。",
+          "no-speech": "没有听到清晰的语音，请靠近麦克风再试一次。",
+          "network": "语音识别服务连接失败，请检查网络后重试。",
+        };
+        toast(messages[error] || "语音识别未能完成，请再试一次。");
+      };
+      recognition.onend = () => {
+        if (chatRecognition !== recognition) return;
+        resetMic();
+        if (!transcript) {
+          status.textContent = "";
+          toast("没有识别到文字，请再说一次。");
+          return;
+        }
+        const separator = input.value && !/\s$/.test(input.value) ? " " : "";
+        input.value += separator + transcript;
+        status.textContent = "已填入输入框，确认后即可发送。";
+        if (document.getElementById("tab-chat").classList.contains("active")) input.focus();
+      };
+
+      try {
+        recognition.start();
+        chatRecognition = recognition;
+        button.setAttribute("aria-pressed", "true");
+        button.title = "结束语音输入";
+        status.textContent = "正在启动麦克风…";
+      } catch (e) {
+        resetMic();
+        status.textContent = "";
+        toast("无法启动语音识别，请检查麦克风权限后重试。");
+      }
+    }
+
     async function sendChat() {
       if (state.sendingChat) return;
       const input = document.getElementById("chatInput");
@@ -1874,9 +2258,11 @@
       document.getElementById("ttsGeminiApiKey").value = cfg.tts?.gemini_api_key || "";
       document.getElementById("ttsVolume").value = cfg.tts?.volume ?? 100;
       updateTTSVolume();
+      updateTTSProviderFields();
 
       const voice = cfg.voice || {};
       document.getElementById("pttHotkeyHint").textContent = `热键：${formatPttHotkey(voice.ptt_hotkey)}`;
+      document.getElementById("webBrowserStt").checked = voice.web_browser_stt !== false;
       document.getElementById("sttProvider").value = voice.stt_provider || "auto";
       document.getElementById("sttLanguage").value = voice.stt_language || "zh";
       document.getElementById("sttBaseUrl").value = voice.stt_base_url || "";
@@ -1888,6 +2274,11 @@
       document.getElementById("pttSampleRate").value = voice.ptt_sample_rate ?? 16000;
       document.getElementById("pttPlayReply").checked = voice.ptt_play_reply !== false;
       document.getElementById("pttAutoStart").checked = voice.ptt_auto_start === true;
+      sttKeysByUrl.clear();
+      previousSttCloudSettings = null;
+      document.getElementById("sttUnifiedKey").type = "password";
+      document.getElementById("sttCloudPreset").value = findSttOpenAIPreset() || "groq";
+      syncVoiceMode();
 
       document.getElementById("dcToken").value = cfg.discord?.bot_token || "";
       document.getElementById("dcUserId").value = cfg.discord?.target_user_id || "";
@@ -2208,6 +2599,142 @@
       }
     }
 
+    function updateTTSProviderFields() {
+      const gemini = document.getElementById("ttsProvider").value === "gemini";
+      document.getElementById("ttsEdgeFields").hidden = gemini;
+      document.getElementById("ttsGeminiFields").hidden = !gemini;
+    }
+
+    const sttOpenAIPresets = {
+      groq: { url: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" },
+      siliconflow: { url: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/SenseVoiceSmall" },
+      openai: { url: "https://api.openai.com/v1", model: "whisper-1" },
+    };
+    const sttKeysByUrl = new Map();
+    let previousSttCloudSettings = null;
+
+    function currentSttBaseUrl() {
+      return document.getElementById("sttBaseUrl").value.trim().replace(/\/+$/, "");
+    }
+
+    function findSttOpenAIPreset() {
+      const url = currentSttBaseUrl();
+      return Object.keys(sttOpenAIPresets).find(preset => sttOpenAIPresets[preset].url === url);
+    }
+
+    function sttCloudKeyField() {
+      const gemini = document.getElementById("sttProvider").value === "gemini";
+      return document.getElementById(gemini ? "voiceGeminiApiKey" : "sttApiKey");
+    }
+
+    function syncSttUnifiedKey() {
+      document.getElementById("sttUnifiedKey").value = sttCloudKeyField().value;
+    }
+
+    function syncVoiceMode() {
+      const provider = document.getElementById("sttProvider").value;
+      const browserStt = document.getElementById("webBrowserStt").checked;
+      let mode = "cloud";
+      if (provider === "windows") mode = "windows";
+      if (provider === "auto" && browserStt) mode = "zero";
+
+      document.querySelector(`.voice-mode-grid input[value="${mode}"]`).checked = true;
+      const cloud = mode === "cloud";
+      document.getElementById("voiceCloudSimplePanel").hidden = !cloud;
+      document.getElementById("voiceCloudAdvanced").hidden = !cloud;
+      const preset = document.getElementById("sttCloudPreset");
+      if (cloud) {
+        previousSttCloudSettings = { provider, browserStt };
+        preset.value = provider === "gemini" ? "gemini" : findSttOpenAIPreset() || "custom";
+        syncSttUnifiedKey();
+      }
+      preset.querySelector('option[value="custom"]').hidden = preset.value !== "custom";
+    }
+
+    function applySttCloudPreset(preset) {
+      if (preset === "custom") return;
+      const provider = document.getElementById("sttProvider");
+      document.getElementById("webBrowserStt").checked = false;
+      document.getElementById("sttUnifiedKey").type = "password";
+      if (preset === "gemini") {
+        provider.value = "gemini";
+        document.getElementById("voiceGeminiModel").value = "gemini-2.5-flash";
+      } else {
+        provider.value = "openai";
+        const { url, model } = sttOpenAIPresets[preset];
+        const previousUrl = currentSttBaseUrl();
+        const key = document.getElementById("sttApiKey");
+        if (previousUrl !== url) {
+          sttKeysByUrl.set(previousUrl, key.value);
+          key.value = sttKeysByUrl.get(url) || "";
+        }
+        document.getElementById("sttBaseUrl").value = url;
+        document.getElementById("sttModel").value = model;
+      }
+      syncVoiceMode();
+    }
+
+    function selectVoiceMode(mode) {
+      const browserStt = document.getElementById("webBrowserStt");
+      const provider = document.getElementById("sttProvider");
+      if (mode === "cloud") {
+        if (!previousSttCloudSettings) {
+          applySttCloudPreset(document.getElementById("sttCloudPreset").value);
+          return;
+        }
+        browserStt.checked = previousSttCloudSettings.browserStt;
+        provider.value = previousSttCloudSettings.provider;
+      } else {
+        browserStt.checked = mode === "zero";
+        provider.value = mode === "zero" ? "auto" : "windows";
+      }
+      document.getElementById("sttUnifiedKey").type = "password";
+      syncVoiceMode();
+    }
+
+    function testBrowserStt() {
+      const button = document.getElementById("testSttBtn");
+      const status = document.getElementById("testSttResult");
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Recognition) {
+        status.textContent = "当前浏览器不支持语音识别，请试试 Chrome 或 Edge。";
+        return;
+      }
+
+      const recognition = new Recognition();
+      const language = document.getElementById("sttLanguage").value.trim();
+      recognition.lang = !language || language === "zh" ? "zh-CN" : language;
+      recognition.onstart = () => { status.textContent = "正在聆听，请说一句话…"; };
+      recognition.onresult = ({ results }) => {
+        const transcript = results[0][0].transcript.trim();
+        status.textContent = transcript ? `浏览器识别成功：${transcript}` : "没有识别到文字，请再试一次。";
+      };
+      recognition.onerror = ({ error }) => {
+        const messages = {
+          "not-allowed": "请允许浏览器访问麦克风后重试。",
+          "audio-capture": "无法访问麦克风，请检查录音设备。",
+          "no-speech": "没有听到语音，请再试一次。",
+          "network": "无法连接浏览器语音识别服务，请检查网络。",
+        };
+        status.textContent = messages[error] || "浏览器语音识别失败，请重试。";
+      };
+      recognition.onend = () => {
+        button.disabled = false;
+        if (status.textContent === "正在聆听，请说一句话…" || status.textContent === "正在启动麦克风…") {
+          status.textContent = "没有识别到文字，请再试一次。";
+        }
+      };
+
+      try {
+        status.textContent = "正在启动麦克风…";
+        button.disabled = true;
+        recognition.start();
+      } catch {
+        button.disabled = false;
+        status.textContent = "无法启动浏览器语音识别，请检查麦克风权限。";
+      }
+    }
+
     function readTTSSettings() {
       const model = document.getElementById("ttsGeminiModel");
       return {
@@ -2226,6 +2753,7 @@
       const geminiModel = document.getElementById("voiceGeminiModel");
       const sampleRate = document.getElementById("pttSampleRate");
       return {
+        web_browser_stt: document.getElementById("webBrowserStt").checked,
         stt_provider: document.getElementById("sttProvider").value,
         stt_language: language.value.trim() || language.defaultValue,
         stt_base_url: document.getElementById("sttBaseUrl").value.trim(),

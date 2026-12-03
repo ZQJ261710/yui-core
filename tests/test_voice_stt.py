@@ -1,11 +1,14 @@
 import base64
 import io
+import re
 import struct
+import subprocess
 import tempfile
 import unittest
 import wave
 from importlib.util import find_spec
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import FastAPI
@@ -18,29 +21,116 @@ from probe_pc import voice_ptt
 class SpeechToTextTests(unittest.IsolatedAsyncioTestCase):
     async def test_transcribe_audio_selects_provider(self):
         audio = b"test audio"
-        for voice, tts, expected in (
-            ({"stt_provider": "auto", "gemini_api_key": "test-key"}, {}, "gemini"),
-            ({"stt_provider": "auto"}, {"gemini_api_key": "test-key"}, "gemini"),
-            ({"stt_provider": "auto"}, {}, "openai"),
-            ({"stt_provider": "openai", "gemini_api_key": "test-key"}, {}, "openai"),
-            ({"stt_provider": "gemini"}, {}, "gemini"),
+        openai_llm = {"api_key": "test-key", "base_url": "https://api.openai.com/v1"}
+        deepseek_llm = {"api_key": "test-key", "base_url": "https://api.deepseek.com"}
+        other_llm = {"api_key": "test-key", "base_url": "https://example.test/deepseek.com"}
+        auto = {"stt_provider": "auto"}
+        for voice, tts, llm, platform, expected in (
+            ({**auto, "gemini_api_key": "test-key"}, {}, openai_llm, "nt", "gemini"),
+            (auto, {"gemini_api_key": "test-key"}, openai_llm, "nt", "gemini"),
+            ({**auto, "stt_api_key": "test-key"}, {}, deepseek_llm, "nt", "openai"),
+            (auto, {}, openai_llm, "nt", "openai"),
+            (auto, {}, other_llm, "nt", "openai"),
+            (auto, {}, deepseek_llm, "nt", "windows"),
+            (auto, {}, {}, "nt", "windows"),
+            (auto, {}, {}, "posix", "openai"),
+            ({"stt_provider": "openai", "gemini_api_key": "test-key"}, {}, {}, "nt", "openai"),
+            ({"stt_provider": "gemini"}, {}, {}, "nt", "gemini"),
+            ({"stt_provider": "windows", "gemini_api_key": "test-key"}, {}, openai_llm, "nt", "windows"),
         ):
             with (
-                self.subTest(voice=voice, tts=tts),
+                self.subTest(voice=voice, tts=tts, llm=llm, platform=platform),
+                patch.object(stt, "os", SimpleNamespace(name=platform)),
                 patch.object(stt, "transcribe_with_gemini", return_value="Gemini text") as gemini,
                 patch.object(stt, "transcribe_with_openai", return_value="OpenAI text") as openai,
+                patch.object(stt, "transcribe_with_windows_speech", return_value="Windows text") as windows,
             ):
-                result = await stt.transcribe_audio(audio, cfg={"voice": voice, "tts": tts})
+                result = await stt.transcribe_audio(audio, cfg={"voice": voice, "tts": tts, "llm": llm})
 
                 self.assertEqual(result["provider"], expected)
-                if expected == "gemini":
-                    self.assertEqual(result["text"], "Gemini text")
-                    gemini.assert_awaited_once()
-                    openai.assert_not_called()
+                for provider, transcribe in (("gemini", gemini), ("openai", openai), ("windows", windows)):
+                    if provider == expected:
+                        transcribe.assert_awaited_once()
+                        self.assertEqual(result["text"], transcribe.return_value)
+                    else:
+                        transcribe.assert_not_called()
+                if expected == "windows":
+                    self.assertEqual(result["model"], "windows-system-speech")
+                    windows.assert_awaited_once_with(audio, "audio/wav", "zh")
+
+    async def test_transcribe_with_windows_speech_reads_utf8_and_cleans_up_wav(self):
+        audio = b"RIFF test audio"
+        for stdout, returncode, expected in (
+            ("  你好，世界。  ", 0, "你好，世界。"),
+            (" （静音） ", 0, ""),
+            ("", 3, "Windows 未安装 System.Speech 语音识别器"),
+        ):
+            wav_paths = []
+
+            def run(args, **kwargs):
+                self.assertEqual(args[:3], ["powershell", "-NoProfile", "-Command"])
+                script = args[3]
+                self.assertIn("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8", script)
+                self.assertIn(".Culture.Name -eq 'zh-CN'", script)
+                self.assertEqual(kwargs, {
+                    "capture_output": True, "text": True, "encoding": "utf-8",
+                    "errors": "replace", "timeout": 30,
+                })
+                encoded_path = re.search(r"FromBase64String\('([^']+)'\)", script).group(1)
+                wav_path = Path(base64.b64decode(encoded_path).decode("utf-8"))
+                wav_paths.append(wav_path)
+                self.assertEqual(wav_path.read_bytes(), audio)
+                return subprocess.CompletedProcess(args, returncode, stdout, "")
+
+            with (
+                self.subTest(stdout=stdout, returncode=returncode),
+                patch.object(stt, "os", SimpleNamespace(name="nt")),
+                patch.object(stt.subprocess, "run", side_effect=run) as process,
+            ):
+                if returncode:
+                    with self.assertRaisesRegex(ValueError, re.escape(expected)):
+                        await stt.transcribe_with_windows_speech(audio)
                 else:
-                    self.assertEqual(result["text"], "OpenAI text")
-                    openai.assert_awaited_once()
-                    gemini.assert_not_called()
+                    self.assertEqual(await stt.transcribe_with_windows_speech(audio), expected)
+
+                process.assert_called_once()
+                [wav_path] = wav_paths
+                self.assertFalse(wav_path.exists())
+
+    async def test_transcribe_with_windows_speech_rejects_non_windows(self):
+        with (
+            patch.object(stt, "os", SimpleNamespace(name="posix")),
+            patch.object(stt.subprocess, "run") as process,
+        ):
+            with self.assertRaisesRegex(ValueError, "Windows 本机离线语音识别仅支持 Windows 系统"):
+                await stt.transcribe_with_windows_speech(b"RIFF test audio")
+        process.assert_not_called()
+
+    async def test_convert_to_wav_rewrites_ffmpeg_pipe_header(self):
+        frames = b"\x00\x00\x01\x00"
+        stream = io.BytesIO()
+        with wave.open(stream, "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            wav.writeframes(frames)
+        expected = stream.getvalue()
+        piped = bytearray(expected)
+        struct.pack_into("<I", piped, 4, 0xFFFFFFFF)
+        struct.pack_into("<I", piped, 40, 0xFFFFFFFF)
+
+        with (
+            patch.object(stt.shutil, "which", return_value="ffmpeg"),
+            patch.object(stt.subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["ffmpeg"], 0, bytes(piped), b"",
+            )) as process,
+        ):
+            result = await stt._convert_to_wav(b"test audio")
+
+        self.assertEqual(result, expected)
+        process.assert_called_once_with(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-f", "wav", "-ac", "1", "-ar", "16000", "pipe:1"],
+            input=b"test audio", capture_output=True, timeout=30,
+        )
 
     async def test_transcribe_with_gemini_uploads_inline_audio_and_filters_silence(self):
         audio = b"test audio"
@@ -116,6 +206,7 @@ class VoiceConfigTests(unittest.TestCase):
             "stt_api_key": "",
             "stt_model": "whisper-1",
             "stt_language": "zh",
+            "web_browser_stt": True,
             "gemini_api_key": "",
             "gemini_model": "gemini-2.5-flash",
             "ptt_enabled": False,
@@ -132,6 +223,7 @@ class VoiceConfigTests(unittest.TestCase):
             "stt_api_key": "test-openai-key",
             "stt_model": "test-whisper",
             "stt_language": "en",
+            "web_browser_stt": "off",
             "gemini_api_key": "test-gemini-key",
             "gemini_model": "test-gemini",
             "ptt_enabled": "yes",
@@ -150,6 +242,7 @@ class VoiceConfigTests(unittest.TestCase):
             "stt_api_key": "test-openai-key",
             "stt_model": "test-whisper",
             "stt_language": "en",
+            "web_browser_stt": False,
             "gemini_api_key": "test-gemini-key",
             "gemini_model": "test-gemini",
             "ptt_enabled": True,
@@ -166,6 +259,11 @@ class VoiceConfigTests(unittest.TestCase):
             "VOICE_PTT_PLAY_REPLY": "0",
             "VOICE_PTT_SAMPLE_RATE": "48000",
         })
+
+    def test_voice_config_persists_windows_provider(self):
+        webui_store.save_config({"voice": {"stt_provider": " Windows "}}, sync_env=False)
+
+        self.assertEqual(webui_store.get_voice_config()["stt_provider"], "windows")
 
     def test_voice_config_falls_back_to_auto_and_clamps_low_sample_rate(self):
         webui_store.save_config({"voice": {
