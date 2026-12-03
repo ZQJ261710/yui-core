@@ -500,8 +500,47 @@ def _build_history_messages(history: list[dict[str, Any]]) -> list[dict[str, str
                 {"role": "user", "content": f"{prefix}用户进入了语音频道（{channel_name}）。"}
             )
             raw_msgs.append({"role": "assistant", "content": content})
+        elif role == "assistant" and source in ("proactive", "screen_watch"):
+            window_title = str(meta.get("window_title") or "").strip()[:80]
+            topic_tag = str(meta.get("topic_tag") or "").strip()
+            has_shot = bool(meta.get("attachments"))
+            watched_screen = source == "screen_watch" or has_shot
+            label = "主动看屏搭话" if watched_screen else "主动搭话"
+            prefix = f"[{ts_label}{gap_tag} · {label}] " if ts_label or gap_tag else f"[{label}] "
+            context = "你刚才看过用户的屏幕画面" if watched_screen else "你注意到了用户当下的状态"
+            if has_shot:
+                context += "并附带发送了截图"
+            details = []
+            if window_title:
+                details.append(f"窗口：「{window_title}」")
+            if topic_tag:
+                details.append(f"主题：{topic_tag}")
+            if details:
+                context += f"（{'，'.join(details)}）"
+            raw_msgs.append(
+                {"role": "user", "content": f"{prefix}{context}，于是主动对用户说："}
+            )
+            raw_msgs.append({"role": "assistant", "content": content})
+        elif role == "assistant" and source == "reminder":
+            title = str(meta.get("title") or "").strip()
+            prefix = (
+                f"[{ts_label}{gap_tag} · 定时提醒触发] "
+                if ts_label or gap_tag else "[定时提醒触发] "
+            )
+            reminder = f"定时提醒「{title}」" if title else "定时提醒"
+            raw_msgs.append(
+                {"role": "user", "content": f"{prefix}{reminder}到点触发，你主动提醒用户："}
+            )
+            raw_msgs.append({"role": "assistant", "content": content})
         elif role == "user":
-            src_label = {"discord": "Discord", "webui": "WebUI"}.get(source, source or "对话")
+            src_label = {
+                "discord": "Discord",
+                "webui": "WebUI",
+                "live2d": "海边小屋",
+                "live2d_voice": "海边小屋语音",
+                "ptt": "桌面语音",
+                "voice_web": "网页语音",
+            }.get(source, source or "对话")
             if ts_label:
                 raw_msgs.append(
                     {"role": "user", "content": f"[{ts_label}{gap_tag} · {src_label}]\n{content}"}

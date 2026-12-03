@@ -9,3 +9,4 @@ psutil>=6.1.0
 pywin32>=308; sys_platform == "win32"
 discord.py[voice]>=2.4.0
 edge-tts>=6.1.12
+python-multipart>=0.0.12

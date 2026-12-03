@@ -5,6 +5,7 @@ const byId = id => document.getElementById(id);
 const form = byId("speech-form");
 const phrase = byId("phrase");
 const speak = byId("speak");
+const mic = byId("mic-btn");
 const action = byId("action");
 const autoToggle = byId("auto-tts-toggle");
 const modeToggle = byId("mode-toggle");
@@ -18,7 +19,7 @@ const watch = byId("watch-now-btn");
 const autoKey = "yui.live2d.autoTTS";
 const renderedIds = new Set();
 const sourceLabels = new Map(Object.entries({
-  live2d: "海边小屋", webui: "控制台", discord: "Discord",
+  live2d: "海边小屋", live2d_voice: "海边小屋语音", webui: "控制台", discord: "Discord",
   proactive: "主动搭话", screen_watch: "主动看屏", voice_greet: "语音连线",
   reminder: "定时提醒"
 }));
@@ -30,6 +31,7 @@ let isSleeping = false;
 let lastMessageId = 0;
 let lastReplyText = "";
 let pollInFlight = false;
+let voiceSession;
 
 function openMouth() {
   if (!analyser || player.paused || player.ended || player.muted || !player.volume) return 0;
@@ -52,13 +54,6 @@ function loadScript(name) {
   });
 }
 
-async function getModelInfo(url) {
-  const response = await fetch(url, { cache: "no-store" });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.detail || "无法读取模型信息");
-  return data;
-}
-
 function bindLipSync(model) {
   const internal = model.internalModel;
   const params = Array.from(internal.coreModel.getModel().parameters.ids);
@@ -73,26 +68,37 @@ function bindLipSync(model) {
   return true;
 }
 
-async function loadAvatar() {
-  const catalog = await getModelInfo("/api/live2d/models");
-  const picker = document.querySelector("#character");
-  for (const info of catalog.models) picker.add(new Option(info.name, info.id));
-  if (!picker.length) {
-    byId("import-help").hidden = false;
-    throw new Error("尚未导入模型");
+const picker = byId("character");
+const importHelp = byId("import-help");
+const diagnostics = byId("diagnostics");
+const storageKey = "yui.live2d.character";
+const frames = new Map(Object.entries({ "same-sister": [2.45, 0.46], kamiyahakuko: [1.9, 0.46], jian: [1.9, 0.46] }));
+const builtinSlots = new Map([["same-sister", "Same Sister"], ["kamiyahakuko", "Kamiyahakuko"], ["jian", "Jian"]]);
+const modelRevisions = new Map();
+const dispose = model => model.destroy({ texture: true, baseTexture: true });
+const catalogUrl = "/api/live2d/models";
+let models = [];
+let current;
+let avatar;
+let loadingCharacter = false;
+let selectionVersion = 0;
+const runtimeScripts = ["live2dcubismcore.min.js", "pixi.min.js", "cubism4.min.js"];
+let loadedScripts = 0;
+
+async function initAvatar() {
+  while (loadedScripts < runtimeScripts.length) {
+    await loadScript(runtimeScripts[loadedScripts]);
+    loadedScripts++;
   }
-  for (const name of ["live2dcubismcore.min.js", "pixi.min.js", "cubism4.min.js"]) {
-    await loadScript(name);
-  }
-  const view = document.querySelector("#avatar");
-  const viewport = document.querySelector("#viewport");
+  byId("runtime-help").hidden = true;
+  const view = byId("avatar");
+  const viewport = byId("viewport");
   if (!PIXI.utils.isWebGLSupported()) throw new Error("WebGL 不可用，请检查浏览器图形加速。");
   const app = new PIXI.Application({
     view, backgroundAlpha: 0, antialias: true, autoDensity: true,
     resolution: Math.min(devicePixelRatio, 2)
   });
-  let current;
-  const portrait = document.querySelector("#portrait");
+  const portrait = byId("portrait");
   function fit() {
     const { clientWidth: width, clientHeight: height } = viewport;
     app.renderer.resize(width, height);
@@ -107,69 +113,99 @@ async function loadAvatar() {
   const observer = new ResizeObserver(fit);
   observer.observe(viewport);
   observer.observe(portrait);
-  const diagnostics = document.querySelector("#diagnostics");
-  const storageKey = "yui.live2d.character";
-  const frames = { "same-sister": [2.45, 0.46], kamiyahakuko: [1.9, 0.46], jian: [1.9, 0.46] };
-  const dispose = model => model.destroy({ texture: true, baseTexture: true });
-  let loading = false;
-  async function selectCharacter() {
-    if (loading) return;
-    loading = true;
-    try {
-      while (true) {
-        const id = picker.value;
-        if (current?.id === id) {
-          modelStatus.textContent = current.status;
-          diagnostics.classList.toggle("ready", current.hasMouth);
-          break;
-        }
-        diagnostics.classList.remove("ready");
-        modelStatus.textContent = "正在加载角色…";
-        try {
-          const info = await getModelInfo("/api/live2d/model?id=" + encodeURIComponent(id));
-          if (picker.value !== id) continue;
-          const model = await PIXI.live2d.Live2DModel.from(info.url, { autoInteract: false });
-          if (picker.value !== id) { dispose(model); continue; }
-          model.anchor.set(0.5);
-          const hasMouth = bindLipSync(model);
-          const [zoom, offset] = frames[id];
-          const previous = current;
-          const status = hasMouth ? "模型已加载 · 口型可用" : "未找到嘴部开合参数，仍可试听。";
-          current = { id, model, height: model.getLocalBounds().height, zoom, offset, status, hasMouth };
-          currentModel = model;
-          app.stage.addChild(model);
-          fit();
-          if (previous) dispose(previous.model);
-          view.setAttribute("aria-label", info.name + " Live2D 角色");
-          const credit = document.createElement(info.link ? "a" : "span");
-          if (info.link) credit.href = info.link;
-          credit.textContent = "Live2D 模型：" + (info.author || info.name);
-          document.querySelector("#credit").replaceChildren(credit);
-          modelStatus.textContent = status;
-          diagnostics.classList.toggle("ready", hasMouth);
-          try { localStorage.setItem(storageKey, id); } catch { /* Storage is optional. */ }
-          break;
-        } catch (error) {
-          if (picker.value !== id) continue;
-          modelStatus.textContent = "模型加载失败 · " + error.message;
-          if (current) picker.value = current.id;
-          break;
-        }
-      }
-    } finally { loading = false; }
-  }
-  let saved;
-  try { saved = localStorage.getItem(storageKey); } catch { /* Storage is optional. */ }
-  picker.value = catalog.models.some(m => m.id === saved) ? saved : catalog.default;
-  if (!picker.value) picker.selectedIndex = 0;
-  picker.disabled = false;
-  picker.addEventListener("change", selectCharacter);
-  await selectCharacter();
+  return { app, fit, view };
 }
 
-loadAvatar().catch(error => {
-  modelStatus.textContent = "模型加载失败 · " + error.message;
-});
+function saveCharacter(id) {
+  try {
+    if (id) localStorage.setItem(storageKey, id);
+    else localStorage.removeItem(storageKey);
+  } catch { /* Storage is optional. */ }
+}
+
+function clearCharacter() {
+  if (current) dispose(current.model);
+  current = currentModel = null;
+  byId("credit").replaceChildren();
+  byId("avatar").setAttribute("aria-label", "Live2D 角色");
+}
+
+function showCredit(info) {
+  let link;
+  try { link = new URL(info.link); } catch { /* The author link is optional. */ }
+  const safeLink = link && ["http:", "https:"].includes(link.protocol);
+  const credit = element(safeLink ? "a" : "span", "Live2D 模型：" + (info.author || info.name));
+  if (safeLink) credit.href = link.href;
+  byId("credit").replaceChildren(credit);
+}
+
+async function selectCharacter() {
+  selectionVersion++;
+  updateDeleteButton();
+  if (loadingCharacter) return;
+  loadingCharacter = true;
+  try {
+    while (true) {
+      const version = selectionVersion;
+      const id = picker.value;
+      const revision = modelRevisions.get(id);
+      diagnostics.classList.remove("ready");
+      if (current && (!models.some(info => info.id === current.id) ||
+          (current.id === id && current.revision !== revision))) clearCharacter();
+      if (!id) {
+        modelStatus.textContent = "尚未导入模型";
+        break;
+      }
+      if (current?.id === id) {
+        modelStatus.textContent = current.status;
+        diagnostics.classList.toggle("ready", current.hasMouth);
+        saveCharacter(id);
+        break;
+      }
+      modelStatus.textContent = "正在加载角色…";
+      let model;
+      try {
+        avatar ??= await initAvatar();
+        if (version !== selectionVersion) continue;
+        const info = await apiJson("/api/live2d/model?id=" + encodeURIComponent(id));
+        if (version !== selectionVersion) continue;
+        const url = new URL(info.url, location.href);
+        if (revision) url.searchParams.set("_live2d_revision", revision);
+        model = await PIXI.live2d.Live2DModel.from(url.href, { autoInteract: false });
+        if (version !== selectionVersion) { dispose(model); continue; }
+        model.anchor.set(0.5);
+        const hasMouth = bindLipSync(model);
+        const [zoom, offset] = frames.get(id) || [1.9, 0.46];
+        const height = model.getLocalBounds().height;
+        const status = hasMouth ? "模型已加载 · 口型可用" : "未找到嘴部开合参数，仍可试听。";
+        clearCharacter();
+        current = { id, revision, model, height, zoom, offset, status, hasMouth };
+        currentModel = model;
+        avatar.app.stage.addChild(model);
+        avatar.fit();
+        avatar.view.setAttribute("aria-label", info.name + " Live2D 角色");
+        showCredit(info);
+        modelStatus.textContent = status;
+        diagnostics.classList.toggle("ready", hasMouth);
+        saveCharacter(id);
+        break;
+      } catch (error) {
+        if (model === current?.model && model) clearCharacter();
+        else if (model) dispose(model);
+        if (version !== selectionVersion) continue;
+        modelStatus.textContent = "模型加载失败 · " + error.message;
+        if (current) {
+          picker.value = current.id;
+          saveCharacter(current.id);
+        }
+        break;
+      }
+    }
+  } finally {
+    loadingCharacter = false;
+    updateDeleteButton();
+  }
+}
 
 async function apiJson(url, options = {}) {
   const response = await fetch(url, { cache: "no-store", ...options });
@@ -184,6 +220,191 @@ function postJson(body) {
   return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
+const importModal = byId("import-modal");
+const importForm = byId("import-form");
+const importFields = byId("import-fields");
+const importMode = byId("import-mode");
+const importSlot = byId("import-slot");
+const importName = byId("import-name");
+const importId = byId("import-id");
+const importFile = byId("import-file");
+const importDropzone = byId("import-dropzone");
+const importStatus = byId("import-status");
+const deleteModel = byId("delete-model-btn");
+let selectedFile;
+let importOpener;
+let modelBusy = false;
+
+function updateDeleteButton() {
+  const custom = models.some(info => info.id === picker.value && info.custom === true);
+  deleteModel.hidden = !custom;
+  deleteModel.disabled = !custom || modelBusy;
+}
+
+function updateImportMode() {
+  const overwrite = importMode.value === "overwrite";
+  byId("import-slot-field").hidden = !overwrite;
+  importSlot.disabled = !overwrite;
+  byId("import-id-field").hidden = overwrite;
+  importId.disabled = overwrite;
+  importName.required = !overwrite;
+  byId("import-name-label").textContent = overwrite ? "显示名称（可选）" : "显示名称（必填）";
+}
+
+function setModelBusy(busy) {
+  modelBusy = busy;
+  picker.disabled = busy || !models.length;
+  importFields.disabled = byId("import-submit").disabled = busy;
+  updateDeleteButton();
+}
+
+async function refreshCatalog(preferredId) {
+  const catalog = await apiJson(catalogUrl);
+  models = catalog.models;
+  picker.replaceChildren(...models.map(info => new Option(info.name, info.id)));
+  picker.value = models.some(info => info.id === preferredId) ? preferredId : catalog.default;
+  if (!picker.value && models.length) picker.selectedIndex = 0;
+  picker.disabled = modelBusy || !models.length;
+  importHelp.hidden = Boolean(models.length);
+  const slots = new Map(builtinSlots);
+  for (const info of models) slots.set(info.id, info.name);
+  importSlot.replaceChildren(...Array.from(slots, ([id, name]) => new Option(name + " · " + id, id)));
+  saveCharacter(picker.value);
+  void selectCharacter();
+}
+
+function openImport(event) {
+  importOpener = event.currentTarget;
+  importModal.hidden = false;
+  if (Array.from(importSlot.options).some(option => option.value === picker.value)) importSlot.value = picker.value;
+  importModal.showModal();
+}
+
+function selectImportFile(file) {
+  selectedFile = undefined;
+  byId("import-file-info").textContent = "尚未选择文件";
+  if (file && !/\.(zip|rar)$/i.test(file.name)) {
+    importFile.value = "";
+    importStatus.textContent = "请选择 .zip 或 .rar 压缩包。";
+    return;
+  }
+  selectedFile = file;
+  if (file) {
+    const size = file.size < 1024 ? file.size + " B" :
+      file.size < 1024 ** 2 ? (file.size / 1024).toFixed(1) + " KB" : (file.size / 1024 ** 2).toFixed(1) + " MB";
+    byId("import-file-info").textContent = file.name + " · " + size;
+  }
+  importStatus.textContent = "";
+}
+
+async function changeCatalog(request, { importing }) {
+  const action = importing ? "导入" : "删除";
+  setModelBusy(true);
+  importStatus.textContent = importing ? "正在上传并导入模型…" : "正在删除角色…";
+  try {
+    const data = await request();
+    const id = importing ? data.model.id : undefined;
+    if (importing) {
+      modelRevisions.set(id, String(Date.now()));
+      saveCharacter(id);
+      importForm.reset();
+      updateImportMode();
+      selectImportFile();
+    }
+    try {
+      await refreshCatalog(id);
+    } catch (error) {
+      diagnostics.classList.remove("ready");
+      if (!importing) clearCharacter();
+      modelStatus.textContent = action + "成功，但角色目录刷新失败 · " + error.message;
+      importStatus.textContent = modelStatus.textContent;
+      return;
+    }
+    importStatus.textContent = "";
+    if (importModal.open) importModal.close();
+  } catch (error) {
+    importStatus.textContent = action + "失败 · " + error.message;
+  } finally {
+    setModelBusy(false);
+  }
+}
+
+byId("import-modal-btn").addEventListener("click", openImport);
+byId("import-help-btn").addEventListener("click", openImport);
+byId("import-close").addEventListener("click", () => importModal.close());
+importModal.addEventListener("click", event => {
+  if (event.target === importModal) importModal.close();
+});
+importModal.addEventListener("close", () => {
+  importModal.hidden = true;
+  ((importOpener && !importOpener.closest("[hidden]")) ? importOpener : byId("import-modal-btn")).focus();
+});
+importMode.addEventListener("change", updateImportMode);
+importFile.addEventListener("change", () => selectImportFile(importFile.files[0]));
+importDropzone.addEventListener("dragover", event => {
+  event.preventDefault();
+  event.dataTransfer.dropEffect = modelBusy ? "none" : "copy";
+  if (!modelBusy) importDropzone.classList.add("dragging");
+});
+importDropzone.addEventListener("dragleave", event => {
+  if (!importDropzone.contains(event.relatedTarget)) importDropzone.classList.remove("dragging");
+});
+importDropzone.addEventListener("drop", event => {
+  event.preventDefault();
+  importDropzone.classList.remove("dragging");
+  if (modelBusy) return;
+  importFile.value = "";
+  if (event.dataTransfer.files.length !== 1) {
+    selectImportFile();
+    importStatus.textContent = "每次请选择一个压缩包。";
+    return;
+  }
+  selectImportFile(event.dataTransfer.files[0]);
+});
+importForm.addEventListener("submit", event => {
+  event.preventDefault();
+  if (modelBusy) return;
+  const overwrite = importMode.value === "overwrite";
+  const id = overwrite ? importSlot.value : importId.value;
+  const name = importName.value.trim();
+  if (!overwrite && !name) {
+    importStatus.textContent = "请输入显示名称。";
+    importName.focus();
+    return;
+  }
+  if (!overwrite && id && (builtinSlots.has(id) || models.some(info => info.id === id))) {
+    importStatus.textContent = "该角色 ID 已存在，请更换 ID 或选择覆盖已有角色槽位。";
+    importId.focus();
+    return;
+  }
+  if (!selectedFile) {
+    importStatus.textContent = "请先选择 ZIP 或 RAR 压缩包。";
+    importFile.focus();
+    return;
+  }
+  const body = new FormData();
+  body.append("file", selectedFile);
+  body.append("model_id", id);
+  body.append("name", name);
+  body.append("author", byId("import-author").value.trim());
+  body.append("link", byId("import-link").value.trim());
+  void changeCatalog(() => apiJson("/api/live2d/import", { method: "POST", body }), { importing: true });
+});
+deleteModel.addEventListener("click", () => {
+  const selected = models.find(info => info.id === picker.value && info.custom === true);
+  if (modelBusy || !selected || !window.confirm("确定删除自定义角色「" + selected.name + "」？")) return;
+  void changeCatalog(() => apiJson(catalogUrl + "/" + encodeURIComponent(selected.id), { method: "DELETE" }), { importing: false });
+});
+picker.addEventListener("change", selectCharacter);
+let savedCharacter;
+try { savedCharacter = localStorage.getItem(storageKey); } catch { /* Storage is optional. */ }
+setModelBusy(true);
+refreshCatalog(savedCharacter).catch(error => {
+  modelStatus.textContent = "角色目录加载失败 · " + error.message;
+  importHelp.hidden = false;
+  importSlot.replaceChildren(...Array.from(builtinSlots, ([id, name]) => new Option(name + " · " + id, id)));
+}).finally(() => setModelBusy(false));
+
 function reportError(error) {
   audioStatus.textContent = "请求失败 · " + error.message;
 }
@@ -192,47 +413,164 @@ function resumeAudio() {
   context?.resume().catch(() => {});
 }
 
+function prepareAudio() {
+  if (!context) {
+    context = new AudioContext();
+    analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    samples = new Float32Array(analyser.fftSize);
+    context.createMediaElementSource(player).connect(analyser);
+    analyser.connect(context.destination);
+  }
+  resumeAudio();
+}
+
 player.addEventListener("play", resumeAudio);
 
-async function speakText(text, { userInitiated = false } = {}) {
-  text = text?.trim();
-  if (!text) return;
-  ttsAbortController?.abort();
-  const controller = new AbortController();
-  ttsAbortController = controller;
+function playMicCue(kind) {
+  try {
+    prepareAudio();
+    const frequencies = { start: [587, 880], stop: [659, 440], error: [310] }[kind];
+    const duration = kind === "error" ? 0.09 : 0.055;
+    const start = context.currentTime;
+    frequencies.forEach((frequency, index) => {
+      const time = start + index * duration;
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      oscillator.frequency.value = frequency;
+      gain.gain.setValueAtTime(0, time);
+      gain.gain.linearRampToValueAtTime(0.055, time + 0.01);
+      gain.gain.linearRampToValueAtTime(0, time + duration);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(time);
+      oscillator.stop(time + duration);
+    });
+  } catch { /* Audio cues are optional. */ }
+}
+
+function splitSpeechSentences(text) {
+  const cleaned = text.replace(
+    /\*?(?:（(?:[^（）()\r\n]|（[^（）()\r\n]*）|\([^（）()\r\n]*\))*）|\((?:[^（）()\r\n]|（[^（）()\r\n]*）|\([^（）()\r\n]*\))*\))\*?/g,
+    group => !group.startsWith("*") && /[（(]/.test(group.slice(1)) ? group : ""
+  );
+  const parts = cleaned.match(/[^。！？!?；;\r\n]*[。！？!?；;]+|[^。！？!?；;\r\n]+/g) ?? [];
+  const sentences = [];
+  let fragment = "";
+  for (const part of parts) {
+    const sentence = part.trim();
+    if (!sentence) continue;
+    fragment = fragment ? fragment + " " + sentence : sentence;
+    if ([...fragment.replace(/[。！？!?；;\s]/g, "")].length < 8) continue;
+    sentences.push(fragment);
+    fragment = "";
+  }
+  if (fragment && sentences.length) sentences[sentences.length - 1] += " " + fragment;
+  else if (/[^。！？!?；;\s]/.test(fragment)) sentences.push(fragment);
+  return sentences;
+}
+
+async function fetchTtsBlob(sentence, signal) {
+  const response = await fetch("/api/tts/preview", { ...postJson({ text: sentence }), signal });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || "语音服务暂时不可用");
+  }
+  return response.blob();
+}
+
+function clearSpeechAudio() {
   player.pause();
   player.hidden = true;
   player.removeAttribute("src");
-  player.load();
   if (audioUrl) URL.revokeObjectURL(audioUrl);
   audioUrl = null;
+  player.load();
+}
+
+function stopSpeech() {
+  ttsAbortController?.abort();
+  ttsAbortController = null;
+  if (audioUrl) clearSpeechAudio();
+}
+
+async function speakText(text, { userInitiated = false } = {}) {
+  if (voiceSession) return;
+  stopSpeech();
+  const sentences = splitSpeechSentences(text ?? "");
+  if (!sentences.length) {
+    audioStatus.textContent = "没有可播报的文本。";
+    return;
+  }
+  const controller = new AbortController();
+  ttsAbortController = controller;
+  const { signal } = controller;
+  let index = 0;
+  let nextAudio;
+
+  function prefetch(sentence) {
+    // Keep a failed prefetch queued until the current sentence finishes.
+    return fetchTtsBlob(sentence, signal).then(blob => ({ blob }), error => ({ error }));
+  }
+
+  function playbackFailed(error) {
+    if (signal.aborted) return;
+    stopSpeech();
+    audioStatus.textContent = "语音播放失败 · " + error.message;
+  }
+
+  async function playNext() {
+    let clipUrl;
+    try {
+      const { blob, error } = await nextAudio;
+      if (signal.aborted) return;
+      if (error) throw error;
+      audioUrl = clipUrl = URL.createObjectURL(blob);
+      player.src = clipUrl;
+      player.hidden = false;
+      const playing = player.play();
+      const next = sentences[++index];
+      nextAudio = next ? prefetch(next) : null;
+      await playing;
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.name === "NotAllowedError" && clipUrl && audioUrl === clipUrl) {
+        if (player.paused) audioStatus.textContent = userInitiated
+          ? "浏览器阻止了自动播放，点击播放控件继续。"
+          : "语音已备好，点击播放控件后即可自动朗读。";
+        return;
+      }
+      if (error.name === "AbortError" && clipUrl && audioUrl === clipUrl && player.paused) {
+        audioStatus.textContent = "播报已暂停。";
+        return;
+      }
+      playbackFailed(error);
+    }
+  }
+
+  player.addEventListener("playing", () => {
+    if (audioUrl && !player.paused) audioStatus.textContent = "🔊 正在播报…";
+  }, { signal });
+  player.addEventListener("error", () => {
+    if (audioUrl && player.error) playbackFailed(new Error(player.error.message || "无法读取语音音频"));
+  }, { signal });
+  player.addEventListener("ended", () => {
+    if (!audioUrl || !player.ended) return;
+    clearSpeechAudio();
+    if (nextAudio) {
+      void playNext();
+    } else {
+      stopSpeech();
+      audioStatus.textContent = "播报完成。";
+    }
+  }, { signal });
+
   audioStatus.textContent = "正在合成语音…";
   try {
-    if (!context) {
-      context = new AudioContext();
-      analyser = context.createAnalyser();
-      analyser.fftSize = 1024;
-      samples = new Float32Array(analyser.fftSize);
-      context.createMediaElementSource(player).connect(analyser);
-      analyser.connect(context.destination);
-    }
-    resumeAudio();
-    const response = await fetch("/api/tts/preview", { ...postJson({ text }), signal: controller.signal });
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}));
-      throw new Error(error.detail || "语音服务暂时不可用");
-    }
-    const blob = await response.blob();
-    if (controller.signal.aborted) return;
-    audioUrl = URL.createObjectURL(blob);
-    player.src = audioUrl;
-    player.hidden = false;
-    await player.play();
-    if (!controller.signal.aborted) audioStatus.textContent = "合成完成，可暂停或重播。";
+    prepareAudio();
+    nextAudio = prefetch(sentences[0]);
+    await playNext();
   } catch (error) {
-    if (controller.signal.aborted) return;
-    audioStatus.textContent = !userInitiated && error.name === "NotAllowedError" && !player.hidden
-      ? "语音已备好，点击播放控件后即可自动朗读。" : "语音播放失败 · " + error.message;
+    playbackFailed(error);
   }
 }
 
@@ -248,8 +586,11 @@ function element(tag, text) {
   return node;
 }
 
-function renderReply({ text = "", source, toolTrace = [], attachments = [] }) {
+function renderReply({ text = "", source, toolTrace = [], attachments = [], transcript = "" }) {
   lastReplyText = text;
+  const voiceTranscript = byId("voice-transcript");
+  voiceTranscript.hidden = !transcript;
+  voiceTranscript.textContent = transcript ? "你说：" + transcript : "";
   byId("reply-text").textContent = text;
   replay.hidden = !text;
   const badge = byId("reply-source");
@@ -364,12 +705,15 @@ async function pollUpdates() {
   pollInFlight = true;
   try {
     await withHistory(async () => {
+      const previousCursor = lastMessageId;
       const latest = await readHistory();
       const speakNew = historyReady;
       historyReady = true;
       if (!latest) return;
-      showMessage(latest);
-      if (speakNew && autoTTS) void speakText(latest.content);
+      if (latest.id > previousCursor) {
+        showMessage(latest);
+        if (speakNew && autoTTS) void speakText(latest.content);
+      }
       await Promise.all([refreshPending(), refreshStatus()]);
     });
   } finally { pollInFlight = false; }
@@ -422,7 +766,153 @@ function updateMode() {
   modeToggle.setAttribute("aria-pressed", String(auditionMode));
   action.textContent = auditionMode ? "试听" : "发送";
   phrase.placeholder = auditionMode ? "输入要试听的台词…" : "和 Yui 聊聊…（Enter 发送，Shift+Enter 换行）";
+  updateMic();
 }
+
+function updateMic() {
+  const recording = voiceSession?.recorder?.state === "recording";
+  mic.disabled = auditionMode || (speak.disabled && !recording);
+  mic.setAttribute("aria-pressed", String(recording));
+  mic.title = auditionMode ? "纯试听模式不可使用麦克风" : "按一下开始说话，再按停止发送";
+  const seconds = recording ? Math.min(60, Math.floor((performance.now() - voiceSession.startedAt) / 1000)) : 0;
+  const clock = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
+  byId("mic-label").textContent = recording ? "⏹ " + clock : "🎙";
+}
+
+function stopVoiceCapture(session) {
+  clearTimeout(session.limit);
+  clearInterval(session.clock);
+  try {
+    if (session.recorder && session.recorder.state !== "inactive") session.recorder.stop();
+  } finally {
+    session.stream?.getTracks().forEach(track => track.stop());
+  }
+}
+
+function finishVoiceSession(session) {
+  if (voiceSession !== session) return;
+  voiceSession = null;
+  stopVoiceCapture(session);
+  speak.disabled = modeToggle.disabled = false;
+  updateMic();
+}
+
+function reportVoiceError(message) {
+  playMicCue("error");
+  audioStatus.textContent = message;
+}
+
+async function submitRecording(session) {
+  stopVoiceCapture(session);
+  if (voiceSession !== session) return;
+  playMicCue("stop");
+  audioStatus.textContent = "⏳ 正在识别并等待 Yui 回复…";
+  updateMic();
+  const type = session.chunks[0]?.type || session.recorder.mimeType || "audio/webm";
+  const subtype = type.split(";")[0].split("/")[1]?.toLowerCase();
+  const extensions = { mp4: "m4a", "x-m4a": "m4a", "x-wav": "wav", mpeg: "mp3" };
+  const filename = "voice." + (extensions[subtype] || subtype || "webm");
+  const blob = new Blob(session.chunks, { type });
+  if (!blob.size) {
+    finishVoiceSession(session);
+    reportVoiceError("未检测到清晰人声，请重试。");
+    return;
+  }
+  const body = new FormData();
+  body.append("file", blob, filename);
+  body.append("source", "live2d_voice");
+  body.append("language", "");
+  body.append("include_tts", "false");
+  await withHistory(async () => {
+    if (voiceSession !== session) return;
+    let data;
+    try {
+      data = await apiJson("/api/voice/chat", { method: "POST", body });
+    } catch (error) {
+      if (voiceSession === session) reportVoiceError("语音聊天失败 · " + error.message);
+      return;
+    } finally {
+      finishVoiceSession(session);
+    }
+    if (data.empty || data.transcript?.trim() === "") {
+      reportVoiceError("未检测到清晰人声，请重试。");
+      return;
+    }
+    appendLocalMessage(data.user_message);
+    appendLocalMessage(data.assistant_message);
+    renderReply({ text: data.reply, source: "live2d_voice", transcript: data.transcript,
+      toolTrace: data.tool_trace, attachments: data.attachments });
+    renderPendingActions(data.pending_actions ?? []);
+    void triggerSubtleExpression(currentModel, data.reply);
+    if (autoTTS) void speakText(data.reply, { userInitiated: true });
+    else audioStatus.textContent = "已识别语音，Yui 已回复。";
+  });
+}
+
+function requestVoiceStop(session) {
+  stopVoiceCapture(session);
+  updateMic();
+}
+
+mic.addEventListener("click", async () => {
+  if (auditionMode || mic.disabled) return;
+  if (voiceSession) {
+    requestVoiceStop(voiceSession);
+    return;
+  }
+  if (!window.isSecureContext) {
+    reportVoiceError("麦克风需要 HTTPS 或本机地址，请从安全页面打开海边小屋。");
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+    reportVoiceError("当前浏览器不支持麦克风录音。");
+    return;
+  }
+  const session = { chunks: [] };
+  voiceSession = session;
+  speak.disabled = modeToggle.disabled = true;
+  updateMic();
+  stopSpeech();
+  try { prepareAudio(); } catch { /* Recording can proceed without Web Audio. */ }
+  audioStatus.textContent = "正在请求麦克风权限…";
+  try {
+    session.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (voiceSession !== session) {
+      stopVoiceCapture(session);
+      return;
+    }
+    const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+      .find(type => window.MediaRecorder.isTypeSupported?.(type));
+    const recorder = new window.MediaRecorder(session.stream, mimeType ? { mimeType } : undefined);
+    session.recorder = recorder;
+    recorder.addEventListener("dataavailable", event => {
+      if (event.data.size) session.chunks.push(event.data);
+    });
+    recorder.addEventListener("stop", () => void submitRecording(session));
+    recorder.addEventListener("error", event => {
+      if (voiceSession !== session) return;
+      finishVoiceSession(session);
+      reportVoiceError("麦克风录音失败 · " + (event.error?.message || "请重试"));
+    });
+    recorder.start();
+    playMicCue("start");
+    session.startedAt = performance.now();
+    session.clock = setInterval(updateMic, 250);
+    session.limit = setTimeout(() => requestVoiceStop(session), 60_000);
+    updateMic();
+    audioStatus.textContent = "🎙 正在聆听，请说话…（再按停止）";
+  } catch (error) {
+    if (voiceSession !== session) return;
+    finishVoiceSession(session);
+    const messages = { NotAllowedError: "麦克风权限被拒绝，请在浏览器中允许麦克风访问后重试。",
+      NotFoundError: "未找到可用的麦克风。", NotReadableError: "无法读取麦克风，请检查设备是否被占用。" };
+    reportVoiceError(messages[error.name] || "无法开始录音 · " + error.message);
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  if (voiceSession) finishVoiceSession(voiceSession);
+});
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
@@ -434,6 +924,7 @@ form.addEventListener("submit", async event => {
     return;
   }
   speak.disabled = modeToggle.disabled = true;
+  updateMic();
   action.textContent = "思考中…";
   await withHistory(async () => {
     const data = await apiJson("/chat", postJson({ message: text, source: "live2d" }));
@@ -477,7 +968,7 @@ function setDrawer(open) {
 historyToggle.addEventListener("click", () => setDrawer(drawer.hidden));
 byId("history-close").addEventListener("click", () => setDrawer(false));
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && !drawer.hidden) setDrawer(false);
+  if (event.key === "Escape" && !importModal.open && !drawer.hidden) setDrawer(false);
 });
 
 sleepToggle.addEventListener("click", async () => {

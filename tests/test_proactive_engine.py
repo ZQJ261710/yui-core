@@ -9,6 +9,69 @@ from brain import chat_store, db, llm, main, pc_tools, proactive_engine, token_t
 from voice_discord import bot
 
 
+class ProactiveHistoryTests(unittest.TestCase):
+    def test_proactive_and_reminder_turns_keep_their_own_context(self):
+        for source in ("proactive", "screen_watch"):
+            with self.subTest(source=source):
+                history = [
+                    {"role": "user", "source": "live2d", "content": "早呀",
+                     "created_at": "2026-01-15 09:00:00"},
+                    {"role": "assistant", "source": "live2d", "content": "早上好",
+                     "created_at": "2026-01-15 09:01:00"},
+                    {"role": "assistant", "source": source, "content": "卡在哪个 Bug 啦？",
+                     "created_at": "2026-01-15 09:31:00",
+                     "meta": {"window_title": " main.py ", "topic_tag": " 写代码 ",
+                              "attachments": [{"type": "image"}]}},
+                    {"role": "assistant", "source": "reminder", "content": "该喝水啦",
+                     "created_at": "2026-01-15 09:32:00", "meta": {"title": " 喝水 "}},
+                    {"role": "user", "source": "discord", "content": "喝过了",
+                     "created_at": "2026-01-15 09:33:00"},
+                ]
+
+                self.assertEqual(llm._build_history_messages(history), [
+                    {"role": "user", "content": "[01-15 09:00 · 海边小屋]\n早呀"},
+                    {"role": "assistant", "content": "早上好"},
+                    {"role": "user",
+                     "content": "[01-15 09:31 | 距上条已过 30 分钟 · 主动看屏搭话] "
+                                "你刚才看过用户的屏幕画面并附带发送了截图"
+                                "（窗口：「main.py」，主题：写代码），于是主动对用户说："},
+                    {"role": "assistant", "content": "卡在哪个 Bug 啦？"},
+                    {"role": "user",
+                     "content": "[01-15 09:32 · 定时提醒触发] 定时提醒「喝水」到点触发，你主动提醒用户："},
+                    {"role": "assistant", "content": "该喝水啦"},
+                    {"role": "user", "content": "[01-15 09:33 · Discord]\n喝过了"},
+                ])
+
+    def test_proactive_history_without_optional_metadata(self):
+        for source, expected in (
+            ("proactive", "[主动搭话] 你注意到了用户当下的状态，于是主动对用户说："),
+            ("screen_watch", "[主动看屏搭话] 你刚才看过用户的屏幕画面，于是主动对用户说："),
+            ("reminder", "[定时提醒触发] 定时提醒到点触发，你主动提醒用户："),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(llm._build_history_messages([
+                    {"role": "assistant", "source": source, "content": "嘿"},
+                ]), [
+                    {"role": "user", "content": expected},
+                    {"role": "assistant", "content": "嘿"},
+                ])
+
+    def test_user_source_labels(self):
+        for source, label in (
+            ("discord", "Discord"),
+            ("webui", "WebUI"),
+            ("live2d", "海边小屋"),
+            ("live2d_voice", "海边小屋语音"),
+            ("ptt", "桌面语音"),
+            ("voice_web", "网页语音"),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(llm._build_history_messages([
+                    {"role": "user", "source": source, "content": "你好",
+                     "created_at": "2026-01-15 09:00:00"},
+                ]), [{"role": "user", "content": f"[01-15 09:00 · {label}]\n你好"}])
+
+
 class ProactiveEngineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

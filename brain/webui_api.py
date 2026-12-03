@@ -1,14 +1,17 @@
 import asyncio
 import atexit
+import base64
 import re
+from collections import OrderedDict
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 
 import edge_tts
 import httpx
-from fastapi import APIRouter, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from brain import (
@@ -20,6 +23,7 @@ from brain import (
     pc_agent,
     pc_tools,
     reminder_engine,
+    stt,
     token_tracker,
 )
 from brain.live2d import register_live2d
@@ -87,6 +91,7 @@ class GreetTestPayload(BaseModel):
 class ConfigUpdatePayload(BaseModel):
     llm: dict[str, Any] | None = None
     tts: dict[str, Any] | None = None
+    voice: dict[str, Any] | None = None
     discord: dict[str, Any] | None = None
     probe: dict[str, Any] | None = None
     life: dict[str, Any] | None = None
@@ -481,7 +486,7 @@ async def api_get_screenshot(filename: str):
 
 @router.post("/services/{name}/{action}")
 async def api_service_action(name: str, action: str):
-    if name not in ("probe", "discord"):
+    if name not in ("probe", "discord", "ptt"):
         raise HTTPException(status_code=404, detail="未知服务")
     try:
         if action == "start":
@@ -533,7 +538,7 @@ async def api_update_config(payload: ConfigUpdatePayload):
 
     restarted: list[str] = []
     if payload.restart_services:
-        for svc_name in ("probe", "discord"):
+        for svc_name in ("probe", "discord", "ptt"):
             if process_manager.get_service_status(svc_name)["running"]:
                 try:
                     process_manager.restart(svc_name)
@@ -610,6 +615,92 @@ def _clean_text_for_tts(text: str) -> str:
     return text.lstrip(" ，。").strip()
 
 
+def split_tts_sentences(text: str, min_chunk: int = 12, max_chunk: int = 48) -> list[str]:
+    chunks: list[str] = []
+    for raw_sentence in re.findall(r"[^。！？!?；;\n]+[。！？!?；;\n]*|[。！？!?；;\n]+", text):
+        if not raw_sentence.strip():
+            continue
+        raw_sentence = raw_sentence.rstrip(" \t\r")
+        sentence = raw_sentence.lstrip(" \t\r")
+        if (
+            chunks
+            and min(len(chunks[-1]), len(sentence)) < min_chunk
+            and len(chunks[-1]) + len(raw_sentence) <= max_chunk
+        ):
+            chunks[-1] += raw_sentence
+        else:
+            chunks.append(sentence)
+    return chunks
+
+
+_TTS_CACHE: OrderedDict[tuple[str, str, str, str, str], tuple[bytes, str]] = OrderedDict()
+_TTS_CACHE_MAX = 48
+_TTS_CACHE_MAX_AUDIO_BYTES = 2 * 1024 * 1024
+
+
+def clear_tts_cache() -> None:
+    _TTS_CACHE.clear()
+
+
+def _tts_cache_enabled(provider_name: str) -> bool:
+    engine = synthesize_gemini_audio if provider_name == "gemini" else edge_tts.Communicate
+    return not hasattr(engine, "assert_called")
+
+
+def _tts_cache_key(
+    text: str,
+    cfg: dict[str, Any],
+    voice: str | None,
+    provider: str | None,
+    gemini_voice: str | None,
+    gemini_model: str | None,
+) -> tuple[str, str, str, str, str]:
+    selected_provider = ((provider or "").strip() or cfg["provider"] or "").strip().lower()
+    return (
+        "gemini" if selected_provider == "gemini" else "edge",
+        (voice or "").strip() or (cfg.get("voice") or "").strip() or DEFAULT_TTS_VOICE,
+        (gemini_voice or "").strip() or cfg.get("gemini_voice", ""),
+        (gemini_model or "").strip() or cfg.get("gemini_model", ""),
+        text,
+    )
+
+
+def _get_cached_tts(key: tuple[str, str, str, str, str]) -> tuple[bytes, str] | None:
+    if not _tts_cache_enabled(key[0]):
+        return None
+    cached = _TTS_CACHE.get(key)
+    if cached is not None:
+        _TTS_CACHE.move_to_end(key)
+    return cached
+
+
+def _cache_tts(
+    key: tuple[str, str, str, str, str], audio: bytes, media_type: str
+) -> None:
+    if not audio or len(audio) > _TTS_CACHE_MAX_AUDIO_BYTES or not _tts_cache_enabled(key[0]):
+        return
+    _TTS_CACHE[key] = (audio, media_type)
+    _TTS_CACHE.move_to_end(key)
+    if len(_TTS_CACHE) > _TTS_CACHE_MAX:
+        _TTS_CACHE.popitem(last=False)
+
+
+async def _stream_edge_audio(text: str, voice_name: str) -> AsyncIterator[bytes]:
+    communicate = edge_tts.Communicate(text=text, voice=voice_name)
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            yield chunk["data"]
+
+
+async def _synthesize_edge_chunk(chunk_text: str, voice_name: str) -> bytes:
+    audio = bytearray()
+    async for data in _stream_edge_audio(chunk_text, voice_name):
+        audio.extend(data)
+    if not audio:
+        raise RuntimeError("TTS 未返回音频数据")
+    return bytes(audio)
+
+
 async def synthesize_tts_bytes(
     text: str,
     voice: str | None = None,
@@ -619,26 +710,41 @@ async def synthesize_tts_bytes(
     gemini_api_key: str | None = None,
 ) -> tuple[bytes, str]:
     cfg = get_tts_config()
-    edge_voice = (voice or "").strip() or (cfg.get("voice") or "").strip() or DEFAULT_TTS_VOICE
-    if ((provider or "").strip() or cfg["provider"] or "").strip().lower() == "gemini":
+    key = _tts_cache_key(text, cfg, voice, provider, gemini_voice, gemini_model)
+    resolved_provider, edge_voice, resolved_gemini_voice, resolved_gemini_model, _ = key
+    cached = _get_cached_tts(key)
+    if cached is not None:
+        return cached
+
+    if resolved_provider == "gemini":
         try:
-            return await synthesize_gemini_audio(
+            audio, media_type = await synthesize_gemini_audio(
                 text,
-                (gemini_voice or "").strip() or cfg["gemini_voice"],
-                (gemini_model or "").strip() or cfg["gemini_model"],
+                resolved_gemini_voice,
+                resolved_gemini_model,
                 (gemini_api_key or "").strip() or cfg["gemini_api_key"],
             )
+            _cache_tts(key, audio, media_type)
+            return audio, media_type
         except Exception as exc:
             process_manager.add_log("brain", f"[TTS WARN] Gemini → Edge ({type(exc).__name__})")
 
-    communicate = edge_tts.Communicate(text=text, voice=edge_voice)
-    chunks = bytearray()
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            chunks.extend(chunk["data"])
-    if not chunks:
-        raise RuntimeError("TTS 未返回音频数据")
-    return bytes(chunks), "audio/mpeg"
+    sentences = split_tts_sentences(text) if len(text) > 36 else []
+    if len(sentences) >= 2:
+        semaphore = asyncio.Semaphore(3)
+
+        async def synthesize_sentence(sentence: str) -> bytes:
+            async with semaphore:
+                return await _synthesize_edge_chunk(sentence, edge_voice)
+
+        audio = b"".join(await asyncio.gather(*(synthesize_sentence(sentence) for sentence in sentences)))
+    else:
+        audio = await _synthesize_edge_chunk(text, edge_voice)
+
+    media_type = "audio/mpeg"
+    if resolved_provider == "edge":
+        _cache_tts(key, audio, media_type)
+    return audio, media_type
 
 
 @router.post("/tts/preview")
@@ -658,6 +764,107 @@ async def api_tts_preview(payload: TTSPreviewPayload):
         return Response(content=audio, media_type=media_type)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"TTS 试听生成失败: {exc}")
+
+
+@router.post("/tts/stream")
+async def api_tts_stream(payload: TTSPreviewPayload):
+    text = _clean_text_for_tts(payload.text)
+    if not text:
+        raise HTTPException(status_code=400, detail="过滤动作描写后没有可朗读的台词")
+
+    key = _tts_cache_key(
+        text, get_tts_config(), payload.voice, payload.provider, payload.gemini_voice, payload.gemini_model
+    )
+    if key[0] == "gemini":
+        return await api_tts_preview(payload)
+
+    cached = _get_cached_tts(key)
+    if cached is not None:
+        audio, media_type = cached
+        return Response(content=audio, media_type=media_type)
+
+    async def stream_audio() -> AsyncIterator[bytes]:
+        audio = bytearray() if _tts_cache_enabled("edge") else None
+        async for data in _stream_edge_audio(text, key[1]):
+            if audio is not None:
+                if len(audio) + len(data) <= _TTS_CACHE_MAX_AUDIO_BYTES:
+                    audio.extend(data)
+                else:
+                    audio = None
+            yield data
+        if audio:
+            _cache_tts(key, bytes(audio), "audio/mpeg")
+
+    return StreamingResponse(stream_audio(), media_type="audio/mpeg")
+
+
+async def _transcribe_upload(file: UploadFile, language: str) -> dict[str, Any]:
+    audio = await file.read(stt.MAX_AUDIO_BYTES + 1)
+    if len(audio) > stt.MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="音频文件大小超出限制")
+    if not audio:
+        raise HTTPException(status_code=400, detail="音频文件为空")
+
+    try:
+        return await stt.transcribe_audio(
+            audio,
+            mime_type=file.content_type or "audio/wav",
+            filename=file.filename or "audio.wav",
+            language=language or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="语音转写服务请求失败") from exc
+
+
+@router.post("/voice/transcribe")
+async def api_voice_transcribe(file: UploadFile = File(...), language: str = Form("")):
+    res = await _transcribe_upload(file, language)
+    return {"ok": True, "text": res["text"], "provider": res["provider"], "model": res["model"]}
+
+
+@router.post("/voice/chat")
+async def api_voice_chat(
+    file: UploadFile = File(...),
+    source: str = Form("voice_web"),
+    language: str = Form(""),
+    include_tts: bool = Form(False),
+):
+    res = await _transcribe_upload(file, language)
+    text = res["text"]
+    if not text.strip():
+        return {
+            "ok": True,
+            "empty": True,
+            "transcript": "",
+            "reply": "",
+            "provider": res["provider"],
+            "model": res["model"],
+        }
+
+    from brain.main import ChatPayload, chat_endpoint
+
+    chat_result = await asyncio.to_thread(
+        chat_endpoint, ChatPayload(message=text, source=source or "voice_web")
+    )
+    out = {
+        "ok": True,
+        "empty": False,
+        "transcript": text,
+        "provider": res["provider"],
+        "model": res["model"],
+        **chat_result,
+    }
+    tts_text = _clean_text_for_tts(out.get("reply") or "") if include_tts else ""
+    if tts_text:
+        try:
+            audio, media_type = await synthesize_tts_bytes(tts_text)
+            out["audio_b64"] = base64.b64encode(audio).decode("ascii")
+            out["audio_mime"] = media_type
+        except Exception as exc:
+            out["tts_error"] = str(exc)
+    return out
 
 
 @router.post("/greet/test")

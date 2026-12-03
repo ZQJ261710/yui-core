@@ -36,6 +36,20 @@ TTS_DEFAULTS = {
     "volume": 100,
     "max_seconds": 25,
 }
+VOICE_DEFAULTS = {
+    "stt_provider": "auto",
+    "stt_base_url": "",
+    "stt_api_key": "",
+    "stt_model": "whisper-1",
+    "stt_language": "zh",
+    "gemini_api_key": "",
+    "gemini_model": "gemini-2.5-flash",
+    "ptt_enabled": False,
+    "ptt_auto_start": False,
+    "ptt_hotkey": "right_alt",
+    "ptt_play_reply": True,
+    "ptt_sample_rate": 16000,
+}
 SCREEN_WATCH_DEFAULTS = {
     "enabled": False,
     "cooldown_sec": 180,
@@ -83,6 +97,15 @@ def build_tts_env(cfg: dict[str, Any]) -> dict[str, str]:
     }
     env["TTS_VOICE"] = _normalize_tts_voice(tts.get("voice"))
     return env
+
+
+def build_voice_env(cfg: dict[str, Any]) -> dict[str, str]:
+    voice = _normalize_voice_config(cfg.get("voice"))
+    return {
+        "VOICE_PTT_HOTKEY": voice["ptt_hotkey"],
+        "VOICE_PTT_PLAY_REPLY": "1" if voice["ptt_play_reply"] else "0",
+        "VOICE_PTT_SAMPLE_RATE": str(voice["ptt_sample_rate"]),
+    }
 
 
 def build_proactive_env(cfg: dict[str, Any]) -> dict[str, str]:
@@ -174,6 +197,7 @@ def _default_config() -> dict[str, Any]:
             },
         },
         "tts": tts,
+        "voice": dict(VOICE_DEFAULTS),
         "discord": {
             "bot_token": pick("DISCORD_BOT_TOKEN", ""),
             "target_user_id": pick("TARGET_USER_ID", ""),
@@ -219,6 +243,34 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
         else:
             merged[k] = v
     return merged
+
+
+def _normalize_voice_config(saved: Any) -> dict[str, Any]:
+    voice = _deep_merge(VOICE_DEFAULTS, saved) if isinstance(saved, dict) else dict(VOICE_DEFAULTS)
+    for key, default in VOICE_DEFAULTS.items():
+        if isinstance(default, str):
+            value = voice[key]
+            voice[key] = value.strip() if isinstance(value, str) else default
+
+    provider = voice["stt_provider"].lower()
+    voice["stt_provider"] = provider if provider in ("auto", "gemini", "openai") else VOICE_DEFAULTS["stt_provider"]
+    voice["ptt_hotkey"] = voice["ptt_hotkey"] or VOICE_DEFAULTS["ptt_hotkey"]
+
+    for key in ("ptt_enabled", "ptt_auto_start", "ptt_play_reply"):
+        value = str(voice[key]).strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            voice[key] = True
+        elif value in ("0", "false", "no", "off"):
+            voice[key] = False
+        else:
+            voice[key] = VOICE_DEFAULTS[key]
+
+    try:
+        sample_rate = int(voice["ptt_sample_rate"])
+    except (TypeError, ValueError, OverflowError):
+        sample_rate = VOICE_DEFAULTS["ptt_sample_rate"]
+    voice["ptt_sample_rate"] = min(48000, max(8000, sample_rate))
+    return voice
 
 
 def _format_env_value(value: str) -> str:
@@ -283,6 +335,7 @@ def load_config() -> dict[str, Any]:
             # An omitted cooldown uses the frequency preset, even after merging defaults.
             proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
+        cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
         if not cfg.get("personas"):
             cfg["personas"] = defaults["personas"]
             cfg["active_persona_id"] = defaults["active_persona_id"]
@@ -292,6 +345,7 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
+    cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
     CONFIG_PATH.write_text(
         json.dumps(cfg, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -348,6 +402,10 @@ def get_tts_config() -> dict[str, Any]:
     tts = _deep_merge(TTS_DEFAULTS, saved) if isinstance(saved, dict) else dict(TTS_DEFAULTS)
     tts["voice"] = _normalize_tts_voice(tts["voice"])
     return tts
+
+
+def get_voice_config() -> dict[str, Any]:
+    return load_config()["voice"]
 
 
 def get_screen_watch_config() -> dict[str, Any]:

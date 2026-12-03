@@ -15,6 +15,7 @@
       <h1>海边小屋</h1>
       <div class="header-controls">
         <label class="picker">角色 <select id="character" disabled></select></label>
+        <button id="import-modal-btn" type="button" aria-haspopup="dialog" aria-controls="import-modal">导入模型</button>
         <button id="auto-tts-toggle" type="button" aria-pressed="true">自动朗读</button>
         <button id="history-toggle" type="button" aria-expanded="false" aria-controls="history-drawer">记录</button>
         <button id="sleep-toggle" type="button" aria-pressed="false">睡眠</button>
@@ -37,8 +38,8 @@
           <code>.\.venv\Scripts\python.exe -m brain.live2d --runtime-only</code>
         </div>
         <div id="import-help" hidden>
-          <p>从模型作者页面下载 <code>Same_Sister.zip</code>，放入 <code>data/live2d/</code>。在项目根目录运行以下命令，然后刷新页面。</p>
-          <code>.\.venv\Scripts\python.exe -m brain.live2d</code>
+          <p>请选择从模型作者处下载的 ZIP 或 RAR 压缩包。</p>
+          <button id="import-help-btn" type="button" aria-haspopup="dialog" aria-controls="import-modal">导入模型</button>
         </div>
       </div>
     </div>
@@ -50,6 +51,7 @@
         <button id="replay-btn" type="button" hidden>🔊 重听</button>
       </div>
       <div id="reply-area">
+        <p id="voice-transcript" hidden></p>
         <div id="reply-text"></div>
         <div id="reply-tools" hidden></div>
         <div id="reply-attachments" hidden></div>
@@ -58,6 +60,7 @@
       <form id="speech-form">
         <label class="visually-hidden" for="phrase">和 Yui 聊聊</label>
         <textarea id="phrase" rows="2" required spellcheck="false" placeholder="和 Yui 聊聊…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button id="mic-btn" type="button" aria-pressed="false" aria-label="麦克风" title="按一下开始说话，再按停止发送"><span id="mic-label" aria-hidden="true">🎙</span></button>
         <button id="speak" type="submit"><span aria-hidden="true">▶</span> <span id="action">发送</span></button>
       </form>
       <p id="audio-status" role="status"></p>
@@ -65,5 +68,47 @@
     </section>
     <footer id="credit"></footer>
   </main>
+  <dialog id="import-modal" hidden role="dialog" aria-labelledby="import-title">
+    <form id="import-form">
+      <div class="import-heading">
+        <h2 id="import-title">导入 Live2D 模型</h2>
+        <button id="import-close" type="button">关闭</button>
+      </div>
+      <fieldset id="import-fields">
+        <label>导入方式
+          <select id="import-mode" autofocus>
+            <option value="new">新增自定义角色</option>
+            <option value="overwrite">覆盖已有角色槽位</option>
+          </select>
+        </label>
+        <label id="import-slot-field" hidden>角色槽位
+          <select id="import-slot" disabled></select>
+        </label>
+        <label><span id="import-name-label">显示名称（必填）</span>
+          <input id="import-name" name="name" type="text" required>
+        </label>
+        <label id="import-id-field">自定义角色 ID（可选）
+          <input id="import-id" name="model_id" type="text" pattern="[a-z0-9_\-]+" placeholder="留空自动生成" aria-describedby="import-id-hint">
+          <span id="import-id-hint">仅限小写字母、数字、下划线和连字符</span>
+        </label>
+        <label>作者（可选）
+          <input id="import-author" name="author" type="text">
+        </label>
+        <label>作者主页链接（可选）
+          <input id="import-link" name="link" type="url">
+        </label>
+        <div id="import-dropzone">
+          <label for="import-file">选择或拖入 ZIP / RAR 压缩包</label>
+          <input id="import-file" type="file" accept=".zip,.rar" aria-describedby="import-file-info">
+          <span id="import-file-info">尚未选择文件</span>
+        </div>
+      </fieldset>
+      <p id="import-status" role="status"></p>
+      <div class="import-actions">
+        <button id="delete-model-btn" type="button" hidden>删除当前自定义角色</button>
+        <button id="import-submit" type="submit">上传并切换</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
