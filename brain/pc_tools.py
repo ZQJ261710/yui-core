@@ -5,6 +5,7 @@ import fnmatch
 import html
 import os
 import re
+import shutil
 import struct
 import subprocess
 import time
@@ -12,19 +13,23 @@ import uuid
 import webbrowser
 import zlib
 from html.parser import HTMLParser
+from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Optional
+from threading import Lock
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import psutil
 
 if os.name == "nt":
+    import winreg
     import win32clipboard
     import win32con
     import win32gui
     import win32process
 else:
+    winreg = None  # type: ignore[assignment]
     win32clipboard = None  # type: ignore[assignment]
     win32con = None  # type: ignore[assignment]
     win32gui = None  # type: ignore[assignment]
@@ -34,6 +39,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCREENSHOT_DIR = PROJECT_ROOT / "data" / "screenshots"
 SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_dpi_lock = Lock()
+_dpi_initialized = False
 
 PROTECTED_WRITE_ROOTS = {
     Path("C:/Windows").resolve(),
@@ -63,6 +70,37 @@ APP_ALIASES: dict[str, tuple[str, list[str]]] = {
     "code": ("code", []),
     "mspaint": ("mspaint.exe", []),
     "画图": ("mspaint.exe", []),
+    "微信": ("wechat.exe", []),
+    "wechat": ("wechat.exe", []),
+    "weixin": ("wechat.exe", []),
+    "qq": ("qq.exe", []),
+    "discord": ("discord.exe", []),
+    "steam": ("steam.exe", []),
+    "网易云": ("cloudmusic.exe", []),
+    "网易云音乐": ("cloudmusic.exe", []),
+    "cloudmusic": ("cloudmusic.exe", []),
+    "netease cloud music": ("cloudmusic.exe", []),
+    "spotify": ("spotify.exe", []),
+    "bilibili": ("bilibili.exe", []),
+    "哔哩哔哩": ("bilibili.exe", []),
+    "obs": ("obs64.exe", []),
+    "obs studio": ("obs64.exe", []),
+    "cursor": ("cursor.exe", []),
+    "antigravity": ("antigravity.exe", []),
+    "obsidian": ("obsidian.exe", []),
+    "钉钉": ("dingtalk.exe", []),
+    "dingtalk": ("dingtalk.exe", []),
+    "飞书": ("feishu.exe", []),
+    "feishu": ("feishu.exe", []),
+    "wegame": ("wegame.exe", []),
+    "原神": ("genshinimpact.exe", []),
+    "genshin": ("genshinimpact.exe", []),
+    "genshin impact": ("genshinimpact.exe", []),
+    "yuanshen": ("genshinimpact.exe", []),
+    "word": ("winword.exe", []),
+    "excel": ("excel.exe", []),
+    "ppt": ("powerpnt.exe", []),
+    "powerpoint": ("powerpnt.exe", []),
 }
 
 MEDIA_VK_MAP: dict[str, int] = {
@@ -117,6 +155,26 @@ KEY_VK_MAP: dict[str, int] = {
 # ---------------------------------------------------------------------------
 # Pure stdlib PNG encoder & Windows GDI screen capture
 # ---------------------------------------------------------------------------
+def _ensure_dpi_aware() -> None:
+    global _dpi_initialized
+    if os.name != "nt":
+        return
+    with _dpi_lock:
+        if _dpi_initialized:
+            return
+        _dpi_initialized = True
+        user32 = ctypes.windll.user32
+        try:
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        except (AttributeError, OSError):
+            pass
+        try:
+            user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     body = chunk_type + data
     crc = zlib.crc32(body) & 0xFFFFFFFF
@@ -159,12 +217,9 @@ def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]
     if os.name != "nt":
         raise RuntimeError("当前系统不是 Windows，无法截取桌面画面")
 
+    _ensure_dpi_aware()
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
-    try:
-        user32.SetProcessDPIAware()
-    except Exception:
-        pass
 
     left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
     top = user32.GetSystemMetrics(77)    # SM_YVIRTUALSCREEN
@@ -262,6 +317,10 @@ def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]
         "height": out_h,
         "orig_width": orig_w,
         "orig_height": orig_h,
+        "screen_width": orig_w,
+        "screen_height": orig_h,
+        "screen_left": left,
+        "screen_top": top,
         "size_kb": round(len(png_bytes) / 1024.0, 1),
     }
 
@@ -269,25 +328,67 @@ def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]
 # ---------------------------------------------------------------------------
 # Path safety & helpers
 # ---------------------------------------------------------------------------
+_KNOWN_FOLDERS = {
+    "Desktop": ("b4bfcc3a-db2c-424c-b029-7fe99a87c641", "桌面", "Escritorio"),
+    "Documents": ("fdd39ad0-238f-46af-adb4-6c85480369c7", "文档", "Documentos"),
+    "Downloads": ("374de290-123f-4565-9164-39c4925e467b", "下载", "Descargas"),
+    "Pictures": ("33e28130-4e1e-4676-835a-98395c3bc3bb", "图片", "Imágenes"),
+}
+_FOLDER_ALIASES = {
+    alias.casefold(): kind
+    for kind, (_, chinese, spanish) in _KNOWN_FOLDERS.items()
+    for alias in (kind, chinese, spanish)
+}
+
+
+def _get_known_folder(kind: str) -> Path:
+    kind = _FOLDER_ALIASES[kind.casefold()]
+    folder_id, chinese, spanish = _KNOWN_FOLDERS[kind]
+    home = Path.home()
+    if os.name == "nt":
+        try:
+            ole32 = ctypes.windll.ole32
+            status = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+            initialized = status in (0, 1)
+            if initialized or (status & 0xFFFFFFFF) == 0x80010106:  # Existing COM apartment
+                guid = (ctypes.c_uint32 * 4).from_buffer_copy(uuid.UUID(folder_id).bytes_le)
+                path = ctypes.c_wchar_p()
+                try:
+                    result = ctypes.windll.shell32.SHGetKnownFolderPath(
+                        ctypes.byref(guid), 0, None, ctypes.byref(path)
+                    )
+                    if result == 0 and path.value:
+                        return Path(path.value)
+                finally:
+                    try:
+                        if path:
+                            ole32.CoTaskMemFree(path)
+                    finally:
+                        if initialized:
+                            ole32.CoUninitialize()
+        except (AttributeError, OSError):
+            pass
+
+        one_drive_roots = [home / "OneDrive"]
+        for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+            if value := os.getenv(key):
+                one_drive_roots.append(Path(value))
+        for root in (home, *one_drive_roots):
+            for name in (kind, spanish, chinese):
+                candidate = root / name
+                if candidate.is_dir():
+                    return candidate
+    return home / kind
+
+
 def _expand_user_shortcuts(raw_path: str) -> Path:
     text = (raw_path or "").strip().strip('"').strip("'")
     if not text:
         raise ValueError("路径不能为空")
 
-    home = Path.home()
-    shortcuts = {
-        "desktop": home / "Desktop",
-        "桌面": home / "Desktop",
-        "documents": home / "Documents",
-        "文档": home / "Documents",
-        "downloads": home / "Downloads",
-        "下载": home / "Downloads",
-    }
-    norm_slash = text.replace("/", "\\")
-    first, _, rest = norm_slash.partition("\\")
-    if first.lower() in shortcuts:
-        base = shortcuts[first.lower()]
-        return (base / rest) if rest else base
+    first, _, rest = text.replace("\\", "/").partition("/")
+    if kind := _FOLDER_ALIASES.get(first.casefold()):
+        return _get_known_folder(kind) / rest.lstrip("/")
 
     return Path(os.path.expandvars(os.path.expanduser(text)))
 
@@ -332,47 +433,62 @@ class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [
         ("wVk", wintypes.WORD),
         ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_int32),
+        ("dy", ctypes.c_int32),
+        ("mouseData", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("time", ctypes.c_uint32),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", ctypes.c_uint32),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
 class _INPUT_UNION(ctypes.Union):
-    _fields_ = [("ki", _KEYBDINPUT)]
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT), ("hi", _HARDWAREINPUT)]
 
 
 class _INPUT(ctypes.Structure):
-    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+    _fields_ = [("type", ctypes.c_uint32), ("union", _INPUT_UNION)]
 
 
 def _send_unicode_text(text: str) -> None:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows")
-    user32 = ctypes.windll.user32
+    _ensure_dpi_aware()
+    INPUT_KEYBOARD = 1
     KEYEVENTF_UNICODE = 0x0004
     KEYEVENTF_KEYUP = 0x0002
 
-    for ch in text:
-        if ch == "\r":
-            continue
-        if ch == "\n":
-            user32.keybd_event(0x0D, 0, 0, 0)
-            user32.keybd_event(0x0D, 0, KEYEVENTF_KEYUP, 0)
-            continue
-        code = ord(ch)
-        if code > 0xFFFF:
-            # Surrogate pair for emoji / supplementary plane chars
-            val = code - 0x10000
-            units = [0xD800 + (val >> 10), 0xDC00 + (val & 0x3FF)]
+    utf16 = text.replace("\r", "").encode("utf-16-le", errors="surrogatepass")
+    events = (_INPUT * len(utf16))()
+    for i, (unit,) in enumerate(struct.iter_unpack("<H", utf16)):
+        if unit == ord("\n"):
+            vk, scan, flags = KEY_VK_MAP["enter"], 0, 0
         else:
-            units = [code]
-        for u in units:
-            inp_down = _INPUT(type=1, union=_INPUT_UNION(ki=_KEYBDINPUT(0, u, KEYEVENTF_UNICODE, 0, 0)))
-            inp_up = _INPUT(type=1, union=_INPUT_UNION(ki=_KEYBDINPUT(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)))
-            user32.SendInput(1, ctypes.byref(inp_down), ctypes.sizeof(_INPUT))
-            user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(_INPUT))
-        time.sleep(0.004)
+            vk, scan, flags = 0, unit, KEYEVENTF_UNICODE
+        for offset, event_flags in enumerate((flags, flags | KEYEVENTF_KEYUP)):
+            events[2 * i + offset] = _INPUT(
+                type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, event_flags))
+            )
+    if events:
+        sent = ctypes.windll.user32.SendInput(len(events), events, ctypes.sizeof(_INPUT))
+        if sent != len(events):
+            raise RuntimeError(f"Windows 未能输入全部文本（已发送 {sent}/{len(events)} 个键盘事件）")
 
 
 def _resolve_vk(key_name: str) -> int:
@@ -462,18 +578,92 @@ def _tool_open_url(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     return {"opened_url": url}
 
 
+def _iter_app_shortcuts() -> Iterator[tuple[str, Path]]:
+    extensions = {".lnk", ".url", ".exe"}
+    for key in ("APPDATA", "ProgramData"):
+        if not (base := os.getenv(key)):
+            continue
+        start_menu = Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        for directory, subdirs, filenames in os.walk(start_menu):
+            subdirs.sort(key=str.casefold)
+            for filename in sorted(filenames, key=str.casefold):
+                path = Path(directory) / filename
+                if path.suffix.casefold() in extensions:
+                    yield path.stem.casefold(), path
+
+    desktops = [_get_known_folder("Desktop")]
+    if public := os.getenv("PUBLIC"):
+        desktops.append(Path(public) / "Desktop")
+    for desktop in desktops:
+        try:
+            for path in sorted(desktop.iterdir(), key=lambda path: path.name.casefold()):
+                if path.suffix.casefold() in extensions and path.is_file():
+                    yield path.stem.casefold(), path
+        except OSError:
+            continue
+
+
+def _iter_app_paths() -> Iterator[tuple[str, Path]]:
+    if winreg is None:
+        return
+    app_paths = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, app_paths) as root:
+                for i in range(winreg.QueryInfoKey(root)[0]):
+                    try:
+                        name = winreg.EnumKey(root, i)
+                        with winreg.OpenKey(root, name) as key:
+                            value, _ = winreg.QueryValueEx(key, "")
+                    except OSError:
+                        continue
+                    if isinstance(value, str) and value.strip():
+                        path = Path(os.path.expandvars(value.strip().strip('"')))
+                        if path.is_file():
+                            yield Path(name).stem.casefold(), path
+        except OSError:
+            continue
+
+
+def _find_installed_app(target: str) -> str | None:
+    if os.name != "nt":
+        return None
+
+    name = target.strip().casefold()
+    if not name or Path(name).name != name:
+        return None
+    if Path(name).suffix in {".exe", ".lnk", ".url"}:
+        name = Path(name).stem
+    exe, _ = APP_ALIASES.get(name, (name, []))
+    aliases = {name, Path(exe).stem.casefold()}
+    aliases.update(alias for alias, (app, _) in APP_ALIASES.items() if app == exe)
+
+    partial_match = None
+    for stem, path in chain(_iter_app_shortcuts(), _iter_app_paths()):
+        if stem in aliases:
+            return str(path)
+        if partial_match is None and any(alias in stem for alias in aliases):
+            partial_match = path
+    return str(partial_match) if partial_match is not None else None
+
+
 def _tool_open_app(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    target = str(args.get("target") or "").strip()
+    target = str(args.get("target") or "").strip().strip('"').strip("'")
     if not target:
         raise ValueError("请提供要打开的应用名称或路径")
 
-    low = target.lower()
-    if low in APP_ALIASES:
-        exe, extra = APP_ALIASES[low]
-        subprocess.Popen([exe, *extra], creationflags=CREATE_NO_WINDOW)
-        return {"launched": target, "executable": exe}
-
+    alias = APP_ALIASES.get(target.casefold())
+    exe, extra = alias or (target, [])
+    on_path = shutil.which(exe) if Path(exe).name == exe else None
     candidate = _expand_user_shortcuts(target)
+    if on_path and (alias or not candidate.exists()):
+        try:
+            subprocess.Popen([on_path, *extra], creationflags=CREATE_NO_WINDOW)
+        except FileNotFoundError:
+            pass
+        else:
+            return {"launched": target, "executable": exe if alias else on_path}
+
     if candidate.exists():
         if os.name == "nt":
             os.startfile(str(candidate))  # type: ignore[attr-defined]
@@ -481,9 +671,25 @@ def _tool_open_app(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
             subprocess.Popen(["xdg-open", str(candidate)])
         return {"opened_path": str(candidate)}
 
-    raise ValueError(
-        f"未识别的应用或不存在的路径：{target}（支持常见应用名如 notepad/calc/chrome/edge/vscode/explorer，或具体文件/文件夹路径）"
-    )
+    if os.name == "nt":
+        if installed := _find_installed_app(target):
+            try:
+                os.startfile(installed)  # type: ignore[attr-defined]
+            except FileNotFoundError:
+                pass
+            else:
+                return {"launched": target, "executable": installed}
+        try:
+            # startfile uses ShellExecute and passes the name as a single argument.
+            os.startfile(exe)  # type: ignore[attr-defined]
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise RuntimeError(f"无法打开应用「{target}」：{exc}") from exc
+        else:
+            return {"launched": target, "executable": exe}
+
+    raise ValueError(f"未找到已安装的应用或本地路径：{target}。请检查名称或提供完整路径。")
 
 
 def _tool_media_control(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -676,6 +882,7 @@ def _tool_screenshot(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
 def _tool_gui_list_windows(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if win32gui is None:
         raise RuntimeError("仅支持 Windows 窗口枚举")
+    _ensure_dpi_aware()
     keyword = str(args.get("filter_title") or "").strip().lower()
     windows: list[dict[str, Any]] = []
 
@@ -715,6 +922,7 @@ def _tool_gui_focus_window(args: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     keyword = str(args.get("title_keyword") or "").strip().lower()
     if not keyword:
         raise ValueError("title_keyword 不能为空")
+    _ensure_dpi_aware()
 
     matched: list[tuple[int, str]] = []
 
@@ -731,15 +939,32 @@ def _tool_gui_focus_window(args: dict[str, Any], cfg: dict[str, Any]) -> dict[st
         raise RuntimeError(f"未找到标题包含「{args.get('title_keyword')}」的可见窗口")
 
     hwnd, title = matched[0]
+    foreground = win32gui.GetForegroundWindow()
+    foreground_thread, _ = win32process.GetWindowThreadProcessId(foreground) if foreground else (0, 0)
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    win32gui.SetForegroundWindow(hwnd)
+
+    user32 = ctypes.windll.user32
+    current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
+    attached = False
+    try:
+        if foreground_thread and foreground_thread != current_thread:
+            # Worker threads need a message queue before they can attach input.
+            msg = wintypes.MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            attached = bool(user32.AttachThreadInput(current_thread, foreground_thread, True))
+        win32gui.BringWindowToTop(hwnd)
+        win32gui.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(current_thread, foreground_thread, False)
     return {"focused_title": title, "hwnd": hwnd}
 
 
 def _tool_gui_mouse_click(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows 鼠标操作")
+    _ensure_dpi_aware()
     x = int(args["x"])
     y = int(args["y"])
     button = str(args.get("button") or "left").strip().lower()
@@ -768,17 +993,14 @@ def _tool_gui_type_text(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, 
     if not text:
         raise ValueError("text 不能为空")
     press_enter = bool(args.get("press_enter", False))
-    _send_unicode_text(text)
-    if press_enter:
-        u32 = ctypes.windll.user32
-        u32.keybd_event(0x0D, 0, 0, 0)
-        u32.keybd_event(0x0D, 0, 0x0002, 0)
+    _send_unicode_text(text + ("\n" if press_enter else ""))
     return {"typed_length": len(text), "press_enter": press_enter}
 
 
 def _tool_gui_hotkey(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows 快捷键")
+    _ensure_dpi_aware()
     keys = args.get("keys")
     if not isinstance(keys, list) or not keys:
         raise ValueError("keys 必须是非空按键名数组，例如 [\"ctrl\", \"c\"]")
@@ -796,6 +1018,7 @@ def _tool_gui_hotkey(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
 def _tool_gui_scroll(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows 滚轮")
+    _ensure_dpi_aware()
     clicks = int(args.get("clicks") or -3)
     u32 = ctypes.windll.user32
     if args.get("x") is not None and args.get("y") is not None:

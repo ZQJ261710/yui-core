@@ -230,11 +230,35 @@ _REMINDER_TOOLS: dict[str, dict[str, Any]] = {
 }
 
 
+_PC_TOOL_DESCRIPTIONS = {
+    "pc_open_app": (
+        "启动 Windows 应用或打开本地文件/文件夹。支持中英文应用别名，例如微信/WeChat、QQ、"
+        "网易云音乐/NetEase Cloud Music、Chrome、记事本/Notepad、计算器/Calc。"
+        "可按名称自动从 Windows 开始菜单快捷方式和注册表 App Paths 查找已安装的应用。"
+    ),
+    "pc_screenshot": (
+        "截取当前桌面画面，可发送给用户或在开启识图时分析。gui_mouse_click 使用物理屏幕像素坐标。"
+        "从缩略图定位时，先把坐标从 width × height 缩放到 orig_width × orig_height，"
+        "再分别加上 screen_left 和 screen_top。"
+    ),
+    "gui_type_text": (
+        "通过 Win32 SendInput 向当前聚焦的窗口直接输入中文和其他 Unicode 文本，可选输入后按回车。"
+    ),
+    "gui_focus_window": (
+        "按标题关键词匹配桌面窗口，若该窗口已最小化则先还原，再将其切换到前台。"
+    ),
+}
+
+
 def get_active_tools() -> list[dict[str, Any]]:
     cfg = get_agent_config()
     if not cfg["enabled"]:
         return []
     schemas = pc_tools.get_openai_tool_schemas(cfg["groups"])
+    for schema in schemas:
+        function = schema["function"]
+        if description := _PC_TOOL_DESCRIPTIONS.get(function["name"]):
+            function["description"] = description
     for spec in _REMINDER_TOOLS.values():
         if cfg["groups"].get(spec["group"], False):
             schemas.append(

@@ -125,28 +125,44 @@ def _create_completion_no_tools(
     tools: Optional[list[dict[str, Any]]] = None,
     temperature: float = 0.8,
     source: str = "chat",
+    *,
+    allow_fallback: bool = True,
 ) -> Any:
     """Request a plain-text completion, keeping tools + tool_choice='none' when supported."""
     if tools:
         try:
-            return _tracked_completion(
+            resp, _ = _tracked_completion_with_model(
                 client, model, source,
+                allow_fallback=allow_fallback,
                 temperature=temperature,
                 max_tokens=2048,
                 messages=messages,
                 tools=tools,
                 tool_choice="none",
             )
+            return resp
         except Exception as exc:
             err_low = str(exc).lower()
             if not any(k in err_low for k in ("tool", "function", "400", "unsupported", "none")):
                 raise
-    return _tracked_completion(
+    plain_messages = []
+    for message in messages:
+        if message["role"] == "tool":
+            continue
+        if "tool_calls" in message:
+            if message.get("content"):
+                plain_messages.append({"role": "assistant", "content": message["content"]})
+        else:
+            plain_messages.append(message)
+
+    resp, _ = _tracked_completion_with_model(
         client, model, source,
+        allow_fallback=allow_fallback,
         temperature=temperature,
         max_tokens=2048,
-        messages=messages,
+        messages=plain_messages,
     )
+    return resp
 
 
 def _sanitize_or_recover_text(
@@ -158,6 +174,8 @@ def _sanitize_or_recover_text(
     temperature: float = 0.8,
     warn_fn: Optional[Callable[[str], None]] = None,
     source: str = "chat",
+    *,
+    allow_fallback: bool = True,
 ) -> str:
     """Strip DSML markup, and trigger one no-tool text recovery pass if only DSML was output."""
     had_dsml = _contains_dsml(raw_content)
@@ -172,7 +190,8 @@ def _sanitize_or_recover_text(
             }
         )
         recovery_resp = _create_completion_no_tools(
-            client, model, messages, tools=tools, temperature=temperature, source=source
+            client, model, messages, tools=tools, temperature=temperature, source=source,
+            allow_fallback=allow_fallback,
         )
         text = _strip_dsml_markup(recovery_resp.choices[0].message.content or "")
     return text
@@ -188,11 +207,34 @@ _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 _last_active_model: str = ""
 
 DEFAULT_GEMINI_FALLBACK_LADDER = (
+    "gemini-4-hydrogen",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-argon",
     "gemini-3.1-pro-preview",
     "gemini-3-pro-preview",
-    "gemini-2.5-pro",
-    "gemini-2.5-pro-preview",
+    "gemini-pro-latest",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-pro",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+)
+
+_GEMINI_STABLE_FALLBACKS = (
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-pro",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
@@ -304,28 +346,20 @@ def get_fallback_candidates(
         return candidates
 
     if bare.startswith("gemini-"):
-        ladder_lower = [m.lower() for m in DEFAULT_GEMINI_FALLBACK_LADDER]
-        if bare in ladder_lower:
-            idx = ladder_lower.index(bare)
+        prefix = "models/" if primary.lower().startswith("models/") else ""
+        if bare in DEFAULT_GEMINI_FALLBACK_LADDER:
+            idx = DEFAULT_GEMINI_FALLBACK_LADDER.index(bare)
             tail = DEFAULT_GEMINI_FALLBACK_LADDER[idx + 1 :]
         elif "lite" in bare:
-            tail = ("gemini-2.5-flash-lite", "gemini-2.0-flash-lite")
+            tail = tuple(item for item in _GEMINI_STABLE_FALLBACKS if item.endswith("-lite"))
         elif "flash" in bare:
-            tail = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+            tail = tuple(item for item in _GEMINI_STABLE_FALLBACKS if "-flash" in item)
         else:
-            # Newer/experimental Gemini tiers (e.g. models/gemini-4-hydrogen) fall back cleanly across stable tiers.
-            tail = (
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
-                "gemini-2.5-flash-lite",
-                "gemini-2.0-flash",
-                "gemini-2.0-flash-lite",
-            )
+            tail = _GEMINI_STABLE_FALLBACKS
         for item in tail:
-            item_bare = item.lower()
-            if item_bare not in seen_bare:
-                seen_bare.add(item_bare)
-                candidates.append(item)
+            if item not in seen_bare:
+                seen_bare.add(item)
+                candidates.append(prefix + item)
     return candidates
 
 
@@ -365,6 +399,13 @@ def _is_fallback_trigger_error(exc: Exception) -> tuple[bool, bool, str, int]:
 
     if status_code == 404 or "not found" in msg or "does not exist" in msg:
         return True, True, "not_found_404", 0
+
+    if (
+        isinstance(exc, (TimeoutError, httpx.TimeoutException))
+        or "timed out" in msg
+        or "timeout" in type(exc).__name__.lower()
+    ):
+        return True, True, "timeout", 0
 
     return False, False, type(exc).__name__, 0
 
@@ -412,13 +453,20 @@ def _record_llm_usage(source: str, model: str, resp: Any) -> None:
 
 
 def _tracked_completion(client: Any, model: str, source: str, **kwargs: Any) -> Any:
+    resp, _ = _tracked_completion_with_model(client, model, source, **kwargs)
+    return resp
+
+
+def _tracked_completion_with_model(
+    client: Any, model: str, source: str, *, allow_fallback: bool = True, **kwargs: Any
+) -> tuple[Any, str]:
     global _last_active_model
     try:
         fallback_cfg = webui_store.get_llm_fallback_config()
     except Exception:
         fallback_cfg = {"auto_fallback": True, "fallback_models": [], "fallback_cooldown_sec": 300}
 
-    candidates = get_fallback_candidates(model, fallback_cfg) or [model]
+    candidates = (get_fallback_candidates(model, fallback_cfg) or [model]) if allow_fallback else [model]
     now = time.monotonic()
     with _runtime_lock:
         active_candidates = [m for m in candidates if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
@@ -453,7 +501,7 @@ def _tracked_completion(client: Any, model: str, source: str, **kwargs: Any) -> 
             _last_active_model = candidate
             _MODEL_COOLDOWN_UNTIL.pop(candidate, None)
         _record_llm_usage(source, candidate, resp)
-        return resp
+        return resp, candidate
 
     if last_exc is not None:
         raise last_exc
@@ -1026,6 +1074,38 @@ def generate_proactive_chime(
     }
 
 
+def _dump_message_model(value: Any) -> dict[str, Any]:
+    dump = getattr(value, "model_dump", None)
+    return dump(exclude_none=True) if callable(dump) else {}
+
+
+def _get_provider_field(value: Any, dumped: dict[str, Any], name: str) -> Any:
+    field = getattr(value, name, None)
+    if field is not None:
+        return field
+    extra = getattr(value, "model_extra", None) or {}
+    return extra.get(name, dumped.get(name))
+
+
+def _serialize_assistant_tool_call(tc: Any) -> dict[str, Any]:
+    dumped = _dump_message_model(tc)
+    function: dict[str, Any] = {
+        "name": tc.function.name,
+        "arguments": tc.function.arguments or "{}",
+    }
+    serialized: dict[str, Any] = {"id": tc.id, "type": "function", "function": function}
+    for name in ("extra_content", "thought_signature"):
+        field = _get_provider_field(tc, dumped, name)
+        if field is not None:
+            serialized[name] = field
+
+    function_dump = dumped.get("function") or _dump_message_model(tc.function)
+    signature = _get_provider_field(tc.function, function_dump, "thought_signature")
+    if signature is not None:
+        function["thought_signature"] = signature
+    return serialized
+
+
 def generate_chat_reply_with_tools(
     user_message: str,
     history: list[dict[str, Any]],
@@ -1037,10 +1117,10 @@ def generate_chat_reply_with_tools(
     memory_context: str = "",
     tools: Optional[list[dict[str, Any]]] = None,
     tool_executor: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
-    max_steps: int = 3,
-    max_total_calls: int = 4,
+    max_steps: int = 6,
+    max_total_calls: int = 8,
     max_calls_per_step: int = 2,
-    max_tool_budget_sec: float = 35.0,
+    max_tool_budget_sec: float = 55.0,
     emotion_context: str = "",
     user_images: Optional[list[dict[str, str]]] = None,
     weather_context: str = "",
@@ -1111,6 +1191,7 @@ def generate_chat_reply_with_tools(
     text = ""
     client = _get_client()
     model = _get_model()
+    active_model: str | None = None
     image_pending = bool(user_images)
 
     def complete(completion: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1144,20 +1225,21 @@ def generate_chat_reply_with_tools(
         image_pending = False
         return response
 
-    turn_start = time.monotonic()
+    turn_start: Optional[float] = None
     total_calls = 0
     seen_calls: set[tuple[str, str]] = set()
 
-    for _ in range(max_steps if use_tools else 1):
-        budget_ok = (
-            total_calls < max_total_calls
-            and (time.monotonic() - turn_start) < max_tool_budget_sec
+    for step_idx in range(max_steps if use_tools else 1):
+        budget_ok = total_calls < max_total_calls and (
+            turn_start is None or (time.monotonic() - turn_start) < max_tool_budget_sec
         )
         if use_tools and budget_ok:
             try:
-                resp = complete(
-                    _tracked_completion,
-                    client, model, source,
+                # Tool-call signatures must go back to the model that issued them.
+                resp, active_model = complete(
+                    _tracked_completion_with_model,
+                    client, active_model or model, source,
+                    allow_fallback=active_model is None,
                     temperature=0.8,
                     max_tokens=2048,
                     messages=messages,
@@ -1172,11 +1254,14 @@ def generate_chat_reply_with_tools(
                     )
                     use_tools = False
                     resp = complete(
-                        _tracked_completion,
-                        client, model, source,
+                        _create_completion_no_tools,
+                        client,
+                        active_model or model,
+                        messages,
+                        tools=None,
                         temperature=0.8,
-                        max_tokens=2048,
-                        messages=messages,
+                        source=source,
+                        allow_fallback=active_model is None,
                     )
                 else:
                     raise
@@ -1184,15 +1269,19 @@ def generate_chat_reply_with_tools(
             resp = complete(
                 _create_completion_no_tools,
                 client,
-                model,
+                active_model or model,
                 messages,
                 tools=tools if use_tools else None,
                 temperature=0.8,
                 source=source,
+                allow_fallback=active_model is None,
             )
 
         choice = resp.choices[0]
         msg = choice.message
+        if turn_start is None:
+            # Exclude initial model fallback/routing latency from tool-execution budget.
+            turn_start = time.monotonic()
         tool_calls = getattr(msg, "tool_calls", None) or []
         assistant_content = msg.content or ""
 
@@ -1207,23 +1296,15 @@ def generate_chat_reply_with_tools(
                 )
 
         if use_tools and budget_ok and tool_calls and tool_executor is not None:
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": _strip_dsml_markup(assistant_content) if _contains_dsml(assistant_content) else assistant_content,
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments or "{}",
-                            },
-                        }
-                        for tc in tool_calls
-                    ],
-                }
-            )
+            assistant_turn: dict[str, Any] = {
+                "role": "assistant",
+                "content": _strip_dsml_markup(assistant_content) if _contains_dsml(assistant_content) else assistant_content,
+                "tool_calls": [_serialize_assistant_tool_call(tc) for tc in tool_calls],
+            }
+            extra_content = _get_provider_field(msg, _dump_message_model(msg), "extra_content")
+            if extra_content is not None:
+                assistant_turn["extra_content"] = extra_content
+            messages.append(assistant_turn)
 
             parsed_items: list[tuple[Any, str, dict[str, Any], str]] = []
             for tc in tool_calls:
@@ -1315,13 +1396,14 @@ def generate_chat_reply_with_tools(
 
         text = _sanitize_or_recover_text(
             client,
-            model,
+            active_model or model,
             messages,
             assistant_content,
             tools=tools if use_tools else None,
             temperature=0.8,
             warn_fn=lambda m: process_manager.add_log("brain", m),
             source=source,
+            allow_fallback=active_model is None,
         )
         print(f"[LLM CHAT] source={source} | finish_reason={choice.finish_reason} | text={text!r}")
         break
@@ -1329,21 +1411,23 @@ def generate_chat_reply_with_tools(
         resp = complete(
             _create_completion_no_tools,
             client,
-            model,
+            active_model or model,
             messages,
             tools=tools if use_tools else None,
             temperature=0.8,
             source=source,
+            allow_fallback=active_model is None,
         )
         text = _sanitize_or_recover_text(
             client,
-            model,
+            active_model or model,
             messages,
             resp.choices[0].message.content or "",
             tools=tools if use_tools else None,
             temperature=0.8,
             warn_fn=lambda m: process_manager.add_log("brain", m),
             source=source,
+            allow_fallback=active_model is None,
         )
 
     return {
