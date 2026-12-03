@@ -412,6 +412,46 @@
     .sync-guide-tabs [aria-pressed="true"] { border-color: var(--selection-border); background: var(--selection); color: #c7d2fe; }
     #syncGuideText { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-inset); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
     #syncSnapshotFile { max-width: 100%; }
+
+    .cu-hero { border-color: var(--selection-border); background: linear-gradient(140deg, var(--selection), transparent 55%), var(--surface); }
+    .cu-head, .cu-panel h4, .cu-step-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+    .cu-head, .cu-panel h4 { justify-content: space-between; }
+    .cu-head { margin-bottom: 14px; }
+    .cu-hero .cu-head h3 { margin: 0; font-size: 19px; letter-spacing: -.025em; }
+    .cu-goal-fields, .cu-bento { display: grid; gap: 12px; }
+    .cu-goal-fields { grid-template-columns: minmax(0, 1fr) 108px; }
+    .cu-hero .checkbox-row { margin-bottom: 0; }
+    .cu-controls { justify-content: space-between; gap: 10px; }
+    .cu-controls .btn { min-height: 38px; }
+    .cu-hero .cu-stop { border-color: #ef4444; background: #991b1b; color: #fff; font-weight: 650; }
+    .cu-hero .cu-stop:hover { background: #b91c1c; }
+    .cu-safety { margin: 12px 0; border-color: rgba(245,158,11,.35); border-radius: 7px; color: #fde68a; }
+    .cu-confirm { margin-bottom: 12px; padding: 10px 12px; border: 1px solid rgba(245,158,11,.48); border-radius: 8px; background: rgba(245,158,11,.10); overflow-wrap: anywhere; }
+    .cu-confirm strong { color: #fde68a; }
+    .cu-confirm p { margin: 4px 0 8px; color: var(--text-secondary); }
+    .cu-bento { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); }
+    .cu-panel { min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-inset); }
+    .cu-panel h4 { margin-bottom: 8px; font-size: 13px; }
+    .cu-shot { display: grid; place-items: center; min-height: 150px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); text-align: center; }
+    .cu-shot a { display: block; width: 100%; cursor: zoom-in; }
+    .cu-shot a[hidden] { display: none; }
+    .cu-shot img { display: block; width: 100%; max-height: 420px; object-fit: contain; }
+    .cu-steps { max-height: 300px; overflow-y: auto; list-style: none; scrollbar-width: thin; }
+    .cu-step { padding: 7px 4px; overflow-wrap: anywhere; }
+    .cu-step + .cu-step { border-top: 1px solid var(--border); }
+    .cu-step-head > :last-child { margin-left: auto; }
+    .cu-step-number { color: #a5b4fc; font: 600 12px var(--mono); }
+    .cu-step p { margin-top: 4px; }
+    .cu-hero [data-status="running"] { border-color: var(--selection-border); color: #c7d2fe; }
+    .cu-hero [data-status="awaiting_confirmation"] { border-color: rgba(245,158,11,.35); color: #fde68a; }
+    .cu-hero [data-status="completed"] { color: #6ee7b7; }
+    .cu-hero [data-status="aborted"], .cu-hero [data-status="failed"], .cu-error { color: #fca5a5; }
+    @media (max-width: 760px) {
+      .cu-bento { grid-template-columns: minmax(0, 1fr); }
+    }
+    @media (max-width: 480px) {
+      .cu-goal-fields { grid-template-columns: minmax(0, 1fr); }
+    }
   </style>
 </head>
 <body>
@@ -1424,6 +1464,63 @@
         </div>
       </div>
 
+      <section id="view-agent" class="card cu-hero" aria-labelledby="cuHeading">
+        <div class="cu-head">
+          <h3 id="cuHeading">桌面自主接管 (Computer Use)</h3>
+          <span id="cuStatusBadge" class="status-pill" role="status">空闲</span>
+        </div>
+        <form id="cuForm">
+          <div class="cu-goal-fields">
+            <div class="field">
+              <label for="cuGoalInput">接管目标</label>
+              <input id="cuGoalInput" placeholder="例如：打开网易云音乐搜索《晴天》并播放，或打开浏览器查今日金价并截屏" required />
+            </div>
+            <div class="field">
+              <label for="cuMaxSteps">最大步数</label>
+              <select id="cuMaxSteps">
+                <option value="8">8 步</option>
+                <option value="12" selected>12 步</option>
+                <option value="18">18 步</option>
+              </select>
+            </div>
+          </div>
+          <div class="btn-row cu-controls">
+            <label class="checkbox-row"><input id="cuConfirmRisky" type="checkbox" checked /> 遇到付款/删除/改系统前暂停确认</label>
+            <div class="btn-row">
+              <button id="cuStartBtn" type="submit" class="btn primary">🚀 启动自主接管</button>
+              <button id="cuStopBtn" type="button" class="btn danger cu-stop">🛑 紧急停止</button>
+            </div>
+          </div>
+        </form>
+        <p class="chip cu-safety">物理急停：按 Esc 或把鼠标快速甩到屏幕左上角 (0, 0) 可随时夺回控制权</p>
+        <div id="cuConfirmBox" class="cu-confirm" role="group" aria-labelledby="cuConfirmSummary" hidden>
+          <strong id="cuConfirmSummary"></strong>
+          <p id="cuConfirmReason"></p>
+          <div class="btn-row">
+            <button id="cuApproveBtn" type="button" class="btn primary sm">✅ 批准继续</button>
+            <button id="cuRejectBtn" type="button" class="btn danger sm">❌ 拒绝并终止</button>
+          </div>
+        </div>
+        <div class="cu-bento">
+          <div class="cu-panel">
+            <h4>实时截屏 <span class="chip">Set-of-Mark · 0–1000 网格</span></h4>
+            <div class="cu-shot">
+              <p id="cuScreenshotEmpty" class="service-meta">暂无截屏</p>
+              <a id="cuScreenshotLink" target="_blank" rel="noopener noreferrer" aria-label="在新标签页打开完整截屏" hidden>
+                <img id="cuScreenshotImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="桌面截屏，含元素编号和坐标网格" />
+              </a>
+            </div>
+          </div>
+          <div class="cu-panel">
+            <h4 id="cuStepsHeading">步骤时间线</h4>
+            <ol id="cuStepsList" class="cu-steps" tabindex="0" aria-labelledby="cuStepsHeading"><li class="cu-step service-meta">暂无操作步骤</li></ol>
+          </div>
+        </div>
+        <p id="cuTaskMessage" class="inline-result" role="status"></p>
+        <p id="cuRequestError" class="inline-result cu-error" role="status"></p>
+        <p id="cuStatusError" class="inline-result cu-error" role="status"></p>
+      </section>
+
       <div class="card">
         <h3>权限模式与安全边界</h3>
         <div class="grid-2">
@@ -1671,7 +1768,10 @@
       if (id === "chat") loadChatHistory();
       if (id === "model") loadTokenStats();
       if (id === "memory") loadMemories();
-      if (id === "agent") loadAgentActions();
+      if (id === "agent") {
+        void loadAgentActions();
+        void loadComputerUseStatus();
+      }
       if (id === "sync") {
         void requestSyncTunnel();
         if (!syncState.info) void loadSyncInfo();
@@ -3594,6 +3694,160 @@
       }
     }
 
+    const cuField = id => document.getElementById(id);
+    const cuStatusLabels = {
+      idle: "空闲",
+      running: "执行中",
+      awaiting_confirmation: "等待确认",
+      completed: "已完成",
+      aborted: "已中止",
+      failed: "失败",
+    };
+    const cuPending = new Set();
+    let cuTask = null;
+    let cuStepsMarkup = "";
+    let cuRevision = 0;
+    let cuStreamConnected = false;
+    let cuPollTimer = null;
+
+    function updateComputerUseControls() {
+      const awaiting = cuTask?.status === "awaiting_confirmation";
+      const running = cuTask?.status === "running";
+      cuField("cuStartBtn").disabled = running || awaiting || cuPending.has("start") || cuPending.has("stop");
+      cuField("cuStopBtn").disabled = Boolean(cuTask?.stop_requested && (running || awaiting)) || cuPending.has("stop");
+      cuField("cuApproveBtn").disabled = cuField("cuRejectBtn").disabled =
+        !awaiting || !cuTask.pending_confirmation || cuPending.has("confirm") || cuPending.has("stop");
+    }
+
+    function renderComputerUseTask(task) {
+      cuTask = task;
+      cuRevision++;
+      cuField("cuStatusError").textContent = "";
+      const status = task?.status || "idle";
+      const running = status === "running";
+      const awaiting = status === "awaiting_confirmation";
+      const badge = cuField("cuStatusBadge");
+      const label = running ? `执行中 第 ${task.step ?? 0}/${task.max_steps} 步` : cuStatusLabels[status];
+      badge.dataset.status = status;
+      if (badge.textContent !== label) badge.textContent = label;
+
+      const pending = awaiting ? task.pending_confirmation : null;
+      cuField("cuConfirmSummary").textContent = pending?.summary || pending?.action || "待确认操作";
+      cuField("cuConfirmReason").textContent = pending?.risk_reason || pending?.reason || pending?.thought ||
+        (task?.stop_requested ? "已请求停止，正在等待任务退出。" : "此操作触发了风险确认。");
+      cuField("cuConfirmBox").hidden = !awaiting;
+      updateComputerUseControls();
+
+      const steps = task?.steps || [];
+      const latest = steps[steps.length - 1];
+      const shotPath = pending?.click_preview_url || latest?.click_preview_url || task?.screenshot_url;
+      const shot = typeof shotPath === "string" && /^\/api\/agent\/screenshots\/[\w.-]+$/.test(shotPath) ? shotPath : "";
+      const image = cuField("cuScreenshotImg");
+      const link = cuField("cuScreenshotLink");
+      if (shot) {
+        if (image.getAttribute("src") !== shot) image.src = shot;
+        link.href = shot;
+      } else {
+        link.removeAttribute("href");
+      }
+      link.hidden = !shot;
+      cuField("cuScreenshotEmpty").hidden = Boolean(shot);
+
+      const timeline = cuField("cuStepsList");
+      const html = steps.map(item => {
+        const finished = item !== latest || item.result != null || status === "completed";
+        const stepStatus = finished ? "completed" : status;
+        const stepLabel = finished ? "已执行" : cuStatusLabels[stepStatus];
+        const summary = escapeHtml(item.summary || item.thought || "");
+        const thought = item.summary && item.thought !== item.summary ? escapeHtml(item.thought || "") : "";
+        return `<li class="cu-step">
+          <div class="cu-step-head">
+            <span class="cu-step-number">第 ${escapeHtml(item.step)} 步</span>
+            <span class="tool-badge">${escapeHtml(item.action || "观察桌面")}</span>
+            <span class="status-pill" data-status="${escapeHtml(stepStatus)}">${escapeHtml(stepLabel)}</span>
+          </div>
+          ${summary ? `<p>${summary}</p>` : ""}
+          ${thought ? `<p class="service-meta">${thought}</p>` : ""}
+        </li>`;
+      }).join("") || '<li class="cu-step service-meta">暂无操作步骤</li>';
+      if (cuStepsMarkup !== html) {
+        const atEnd = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 12;
+        timeline.innerHTML = html;
+        cuStepsMarkup = html;
+        if (atEnd) timeline.scrollTop = timeline.scrollHeight;
+      }
+      cuField("cuTaskMessage").textContent = task?.error || task?.final_summary ||
+        (task?.stop_requested ? "已请求紧急停止，正在等待任务退出。" : "");
+      scheduleComputerUsePoll();
+    }
+
+    function scheduleComputerUsePoll() {
+      if (cuStreamConnected || cuTask?.status !== "running") {
+        clearTimeout(cuPollTimer);
+        cuPollTimer = null;
+      } else if (cuPollTimer === null) {
+        cuPollTimer = setTimeout(async () => {
+          cuPollTimer = null;
+          await loadComputerUseStatus();
+          scheduleComputerUsePoll();
+        }, 2500);
+      }
+    }
+
+    async function loadComputerUseStatus() {
+      const revision = ++cuRevision;
+      try {
+        const data = await api("/api/computer_use/status", { cache: "no-store" });
+        if (revision !== cuRevision) return;
+        renderComputerUseTask(data.active_task ?? data.recent_tasks?.[0] ?? null);
+      } catch (error) {
+        if (revision === cuRevision) cuField("cuStatusError").textContent = "读取接管状态失败 · " + error.message;
+      }
+    }
+
+    async function requestComputerUse(action, payload) {
+      if (cuPending.has(action)) return;
+      const revision = ++cuRevision;
+      const feedback = cuField("cuRequestError");
+      cuPending.add(action);
+      updateComputerUseControls();
+      feedback.textContent = "";
+      try {
+        const data = await api("/api/computer_use/" + action, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (revision === cuRevision) renderComputerUseTask(data.task);
+        else void loadComputerUseStatus();
+      } catch (error) {
+        feedback.textContent = error.message;
+        void loadComputerUseStatus();
+      } finally {
+        cuPending.delete(action);
+        updateComputerUseControls();
+      }
+    }
+
+    cuField("cuForm").addEventListener("submit", event => {
+      event.preventDefault();
+      if (cuField("cuStartBtn").disabled) return;
+      const input = cuField("cuGoalInput");
+      const goal = input.value.trim();
+      if (!goal) {
+        cuField("cuRequestError").textContent = "请输入接管目标。";
+        input.focus();
+        return;
+      }
+      void requestComputerUse("start", {
+        goal,
+        max_steps: Number(cuField("cuMaxSteps").value),
+        confirm_risky: cuField("cuConfirmRisky").checked,
+      });
+    });
+    cuField("cuStopBtn").addEventListener("click", () => requestComputerUse("stop", {}));
+    cuField("cuApproveBtn").addEventListener("click", () => requestComputerUse("confirm", { task_id: cuTask.task_id, approve: true }));
+    cuField("cuRejectBtn").addEventListener("click", () => requestComputerUse("confirm", { task_id: cuTask.task_id, approve: false }));
+
     const syncField = id => document.getElementById(id);
     const syncViewActive = () => syncField("view-sync").classList.contains("active");
     const syncState = { info: null, pairing: null, guide: "desktop", devicesReady: false };
@@ -4163,14 +4417,24 @@
           connected = true;
           delay = 2000;
           scheduleSyncDevices();
+          cuStreamConnected = true;
+          scheduleComputerUsePoll();
+          if (cuTask || cuField("tab-agent").classList.contains("active")) void loadComputerUseStatus();
         };
         stream.onerror = () => {
+          cuStreamConnected = false;
+          scheduleComputerUsePoll();
           stream.close();
           setTimeout(connect, delay);
           delay = Math.min(delay * 2, 60000);
         };
         stream.addEventListener("chat_message", scheduleSyncChat);
         stream.addEventListener("device_update", scheduleSyncDevices);
+        stream.addEventListener("computer_use_update", event => {
+          const data = JSON.parse(event.data);
+          const task = data.payload?.task ?? data.task;
+          if (task) renderComputerUseTask(task);
+        });
         stream.addEventListener("emotion_update", () => {
           if (syncField("tab-dashboard").classList.contains("active")) void refreshStatus();
         });

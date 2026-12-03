@@ -4,6 +4,7 @@ from datetime import timedelta
 from typing import Any, Optional
 
 from brain import db, llm, pc_tools, reminder_engine, time_utils, webui_store
+from brain.computer_use import computer_use_engine
 from brain.process_manager import process_manager
 from brain.webui_store import get_agent_config
 
@@ -171,7 +172,55 @@ def _cancel_reminder(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, An
     return {"ok": True, "reminder": row}
 
 
-_REMINDER_TOOLS: dict[str, dict[str, Any]] = {
+def _start_computer_use(
+    args: dict[str, Any], _cfg: dict[str, Any], *, source: str = "webui"
+) -> dict[str, Any]:
+    task = computer_use_engine.start_task(
+        str(args["goal"]), source=source, max_steps=int(args.get("max_steps", 12)), wait_seconds=20.0
+    )
+    attachments = []
+    if screenshot_url := task.get("screenshot_url"):
+        filename = screenshot_url.rsplit("/", 1)[-1]
+        attachments.append(
+            {
+                "type": "image",
+                "path": str(pc_tools.SCREENSHOT_DIR / filename),
+                "filename": filename,
+                "url": screenshot_url,
+            }
+        )
+    return {
+        "ok": task["status"] in ("completed", "running", "awaiting_confirmation"),
+        "task": task,
+        "summary": task.get("final_summary") or f"桌面自主任务状态：{task.get('status')}",
+        "attachments": attachments,
+    }
+
+
+def _double_click(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    return pc_tools.gui_double_click(int(args["x"]), int(args["y"]), str(args.get("button", "left")))
+
+
+def _move_mouse(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    return pc_tools.gui_mouse_move(int(args["x"]), int(args["y"]))
+
+
+def _drag_mouse(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    return pc_tools.gui_mouse_drag(
+        int(args["x1"]),
+        int(args["y1"]),
+        int(args["x2"]),
+        int(args["y2"]),
+        str(args.get("button", "left")),
+        int(args.get("duration_ms", 260)),
+    )
+
+
+def _wait_for_gui(args: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+    return pc_tools.gui_wait(float(args.get("seconds", 1.0)))
+
+
+_AGENT_TOOLS: dict[str, dict[str, Any]] = {
     "yui_create_reminder": {
         "name": "yui_create_reminder",
         "group": "system",
@@ -227,6 +276,85 @@ _REMINDER_TOOLS: dict[str, dict[str, Any]] = {
         },
         "handler": _cancel_reminder,
     },
+    "pc_computer_use": {
+        "name": "pc_computer_use",
+        "group": "gui",
+        "risk": "medium",
+        "label": "执行桌面自主任务",
+        "description": "观察桌面画面并自主完成需要多步操作的任务。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "清楚说明要在桌面完成的任务及预期结果"},
+                "max_steps": {"type": "integer", "default": 12},
+            },
+            "required": ["goal"],
+        },
+        "handler": _start_computer_use,
+    },
+    "gui_double_click": {
+        "name": "gui_double_click",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "鼠标双击屏幕坐标",
+        "description": "在指定物理屏幕像素坐标双击鼠标。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer"},
+                "y": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+            },
+            "required": ["x", "y"],
+        },
+        "handler": _double_click,
+    },
+    "gui_mouse_move": {
+        "name": "gui_mouse_move",
+        "group": "gui",
+        "risk": "safe",
+        "label": "移动鼠标指针",
+        "description": "将鼠标指针移到指定物理屏幕像素坐标。",
+        "parameters": {
+            "type": "object",
+            "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+            "required": ["x", "y"],
+        },
+        "handler": _move_mouse,
+    },
+    "gui_mouse_drag": {
+        "name": "gui_mouse_drag",
+        "group": "gui",
+        "risk": "confirm",
+        "label": "拖动鼠标",
+        "description": "按住鼠标按键，从 (x1, y1) 拖到 (x2, y2) 后松开，使用物理屏幕像素坐标。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x1": {"type": "integer"},
+                "y1": {"type": "integer"},
+                "x2": {"type": "integer"},
+                "y2": {"type": "integer"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "duration_ms": {"type": "integer", "default": 260},
+            },
+            "required": ["x1", "y1", "x2", "y2"],
+        },
+        "handler": _drag_mouse,
+    },
+    "gui_wait": {
+        "name": "gui_wait",
+        "group": "gui",
+        "risk": "safe",
+        "label": "等待界面变化",
+        "description": "等待指定秒数，让桌面界面完成加载或更新。",
+        "parameters": {
+            "type": "object",
+            "properties": {"seconds": {"type": "number", "default": 1.0}},
+            "required": [],
+        },
+        "handler": _wait_for_gui,
+    },
 }
 
 
@@ -259,7 +387,7 @@ def get_active_tools() -> list[dict[str, Any]]:
         function = schema["function"]
         if description := _PC_TOOL_DESCRIPTIONS.get(function["name"]):
             function["description"] = description
-    for spec in _REMINDER_TOOLS.values():
+    for spec in _AGENT_TOOLS.values():
         if cfg["groups"].get(spec["group"], False):
             schemas.append(
                 {
@@ -275,8 +403,13 @@ def get_active_tools() -> list[dict[str, Any]]:
 
 
 def _run_tool_now(
-    spec: dict[str, Any], args: dict[str, Any], cfg: dict[str, Any]
+    spec: dict[str, Any], args: dict[str, Any], cfg: dict[str, Any], *, source: str = "webui"
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if spec["name"] == "pc_computer_use":
+        result = spec["handler"](args, cfg, source=source)
+        attachments = result.pop("attachments")
+        return result, attachments
+
     raw_res = spec["handler"](args, cfg)
     res = dict(raw_res) if isinstance(raw_res, dict) else {"value": raw_res}
 
@@ -380,8 +513,8 @@ def handle_tool_call(
             "attachments": [],
         }
 
-    reminder_spec = _REMINDER_TOOLS.get(tool_name)
-    spec = reminder_spec or pc_tools.get_tool_spec(tool_name)
+    agent_spec = _AGENT_TOOLS.get(tool_name)
+    spec = agent_spec or pc_tools.get_tool_spec(tool_name)
     if spec is None:
         return {
             "ok": False,
@@ -402,7 +535,7 @@ def handle_tool_call(
     clean_args = args if isinstance(args, dict) else {}
     if tool_name == "yui_create_reminder":
         summary = f"设置提醒：{clean_args.get('title', '')}"
-    elif reminder_spec:
+    elif agent_spec:
         summary = spec["label"]
     else:
         summary = pc_tools.summarize_action(tool_name, clean_args)
@@ -439,21 +572,27 @@ def handle_tool_call(
         }
 
     try:
-        result, attachments = _run_tool_now(spec, clean_args, cfg)
+        result, attachments = _run_tool_now(spec, clean_args, cfg, source=source)
+        ok = True
+        if tool_name == "pc_computer_use":
+            ok = result["ok"]
+            summary = result["summary"]
+        status = "executed" if ok else "error"
         action_row = _insert_action(
             tool_name=tool_name,
             tool_group=group,
             risk=risk,
             summary=summary,
             args=clean_args,
-            status="executed",
+            status=status,
             result=result,
             source=source,
         )
-        process_manager.add_log("brain", f"[AGENT #{action_row['id']}] {summary} -> 成功")
+        outcome = "成功" if ok else "失败"
+        process_manager.add_log("brain", f"[AGENT #{action_row['id']}] {summary} -> {outcome}")
         return {
-            "ok": True,
-            "status": "executed",
+            "ok": ok,
+            "status": status,
             "action_id": action_row["id"],
             "summary": summary,
             "result": result,
@@ -492,7 +631,7 @@ def approve_action(action_id: int) -> dict[str, Any]:
     if action["status"] != "pending":
         raise ValueError(f"该操作当前状态为「{action['status']}」，无法重复批准")
 
-    spec = pc_tools.get_tool_spec(action["tool_name"])
+    spec = _AGENT_TOOLS.get(action["tool_name"]) or pc_tools.get_tool_spec(action["tool_name"])
     if spec is None:
         updated = _update_action_status(action_id, "error", {"error": "工具已不存在"})
         return {"ok": False, "action": updated, "result": {"error": "工具已不存在"}, "attachments": []}

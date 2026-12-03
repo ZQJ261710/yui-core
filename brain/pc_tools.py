@@ -3,6 +3,7 @@ import ctypes
 import ctypes.wintypes as wintypes
 import fnmatch
 import html
+import json
 import os
 import re
 import shutil
@@ -197,6 +198,12 @@ def encode_rgb_png(rgb_rows: list[bytes], width: int, height: int) -> bytes:
     )
 
 
+def _encode_png(width: int, height: int, rgb: bytes) -> bytes:
+    stride = width * 3
+    rows = [rgb[y * stride : (y + 1) * stride] for y in range(height)]
+    return encode_rgb_png(rows, width, height)
+
+
 class _BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [
         ("biSize", wintypes.DWORD),
@@ -213,74 +220,127 @@ class _BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
-def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]:
+def _get_screen_bounds(*, virtual: bool = False) -> tuple[int, int, int, int]:
     if os.name != "nt":
         raise RuntimeError("当前系统不是 Windows，无法截取桌面画面")
 
     _ensure_dpi_aware()
     user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-
-    left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
-    top = user32.GetSystemMetrics(77)    # SM_YVIRTUALSCREEN
-    orig_w = user32.GetSystemMetrics(78) # SM_CXVIRTUALSCREEN
-    orig_h = user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
-    if orig_w <= 0 or orig_h <= 0:
-        left, top = 0, 0
-        orig_w = user32.GetSystemMetrics(0)
-        orig_h = user32.GetSystemMetrics(1)
-    if orig_w <= 0 or orig_h <= 0:
+    if virtual:
+        width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+        height = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
+        if width > 0 and height > 0:
+            left = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+            top = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+            return left, top, width, height
+    width = user32.GetSystemMetrics(0)
+    height = user32.GetSystemMetrics(1)
+    if width <= 0 or height <= 0:
         raise RuntimeError("无法获取桌面分辨率（当前可能处于无图形会话状态）")
+    return 0, 0, width, height
 
-    hdesktop = user32.GetDesktopWindow()
-    desktop_dc = user32.GetWindowDC(hdesktop)
+
+def _capture_screen_bgr(left: int, top: int, width: int, height: int) -> tuple[bytes, int]:
+    user32 = ctypes.windll.user32
+    gdi32 = ctypes.windll.gdi32
+    user32.GetDC.argtypes = [wintypes.HWND]
+    user32.GetDC.restype = wintypes.HDC
+    user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    gdi32.BitBlt.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
+    ]
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+        ctypes.c_void_p, ctypes.POINTER(_BITMAPINFOHEADER), wintypes.UINT,
+    ]
+    gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+    desktop_dc = user32.GetDC(None)
     if not desktop_dc:
         raise RuntimeError("获取桌面 DC 失败")
 
-    mem_dc = gdi32.CreateCompatibleDC(desktop_dc)
-    bmp = gdi32.CreateCompatibleBitmap(desktop_dc, orig_w, orig_h)
-    old_obj = None
+    mem_dc = bmp = old_obj = None
     try:
+        mem_dc = gdi32.CreateCompatibleDC(desktop_dc)
+        bmp = gdi32.CreateCompatibleBitmap(desktop_dc, width, height)
         if not mem_dc or not bmp:
             raise RuntimeError("创建屏幕位图缓冲失败")
         old_obj = gdi32.SelectObject(mem_dc, bmp)
+        if not old_obj:
+            raise RuntimeError("选择屏幕位图缓冲失败")
         # SRCCOPY (0x00CC0020) | CAPTUREBLT (0x40000000)
-        ok = gdi32.BitBlt(mem_dc, 0, 0, orig_w, orig_h, desktop_dc, left, top, 0x40CC0020)
+        ok = gdi32.BitBlt(mem_dc, 0, 0, width, height, desktop_dc, left, top, 0x40CC0020)
         if not ok:
             raise RuntimeError("桌面画面拷贝失败（可能是锁屏或安全桌面状态）")
 
+        # GetDIBits requires the bitmap to be deselected from the DC.
+        if not gdi32.SelectObject(mem_dc, old_obj):
+            raise RuntimeError("解除屏幕位图选择失败")
+        old_obj = None
         bmi = _BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
-        bmi.biWidth = orig_w
-        bmi.biHeight = -orig_h  # top-down DIB
+        bmi.biWidth = width
+        bmi.biHeight = -height  # top-down DIB
         bmi.biPlanes = 1
         bmi.biBitCount = 24
         bmi.biCompression = 0  # BI_RGB
 
-        stride = ((orig_w * 3 + 3) // 4) * 4
-        buf_size = stride * orig_h
-        buf = ctypes.create_string_buffer(buf_size)
-        lines = gdi32.GetDIBits(mem_dc, bmp, 0, orig_h, buf, ctypes.byref(bmi), 0)
-        if lines == 0:
+        stride = (width * 3 + 3) & ~3
+        buf = ctypes.create_string_buffer(stride * height)
+        lines = gdi32.GetDIBits(desktop_dc, bmp, 0, height, buf, ctypes.byref(bmi), 0)
+        if lines != height:
             raise RuntimeError("读取屏幕像素数据失败")
-
-        raw_bytes = buf.raw
+        return buf.raw, stride
     finally:
         if old_obj:
             gdi32.SelectObject(mem_dc, old_obj)
-        if bmp:
-            gdi32.DeleteObject(bmp)
         if mem_dc:
             gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(hdesktop, desktop_dc)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        user32.ReleaseDC(None, desktop_dc)
 
-    if orig_w > max_width:
-        scale = max_width / float(orig_w)
-        out_w = max_width
-        out_h = max(1, int(orig_h * scale))
-    else:
-        out_w = orig_w
-        out_h = orig_h
+
+def _screen_output_size(width: int, height: int, max_width: int) -> tuple[int, int]:
+    out_width = min(width, max(1, max_width))
+    return out_width, max(1, height * out_width // width)
+
+
+def capture_screen_rgb(max_width: int = 1440) -> tuple[Any, int, int, int, int]:
+    """Capture the primary display as an RGB uint8 array with physical origin (0, 0)."""
+    left, top, orig_width, orig_height = _get_screen_bounds()
+    import numpy as np
+
+    raw, stride = _capture_screen_bgr(left, top, orig_width, orig_height)
+    width, height = _screen_output_size(orig_width, orig_height, max_width)
+    rows = np.frombuffer(raw, dtype=np.uint8).reshape(orig_height, stride)
+    bgr = rows[:, :orig_width * 3].reshape(orig_height, orig_width, 3)
+    if width != orig_width:
+        y_indices = np.arange(height) * orig_height // height
+        x_indices = np.arange(width) * orig_width // width
+        bgr = bgr[y_indices[:, None], x_indices]
+    rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+    return rgb, width, height, orig_width, orig_height
+
+
+def norm_to_screen_coords(nx: float, ny: float, screen_width: int, screen_height: int) -> tuple[int, int]:
+    x = round(max(0.0, min(nx, 1000.0)) * max(0, screen_width - 1) / 1000.0)
+    y = round(max(0.0, min(ny, 1000.0)) * max(0, screen_height - 1) / 1000.0)
+    return x, y
+
+
+def _capture_screen_png(out_path: Path, max_width: int = 1600) -> dict[str, Any]:
+    left, top, orig_w, orig_h = _get_screen_bounds(virtual=True)
+    raw_bytes, stride = _capture_screen_bgr(left, top, orig_w, orig_h)
+    out_w, out_h = _screen_output_size(orig_w, orig_h, max_width)
 
     x_indices = [int(x * orig_w / out_w) * 3 for x in range(out_w)] if out_w != orig_w else None
     rgb_rows: list[bytes] = []
@@ -569,6 +629,10 @@ def _tool_list_processes(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str,
     return {"count": len(rows), "processes": rows[:limit]}
 
 
+def open_url(url: str) -> dict[str, Any]:
+    return _tool_open_url({"url": url}, {})
+
+
 def _tool_open_url(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     url = str(args.get("url") or "").strip()
     parsed = urlparse(url)
@@ -645,6 +709,10 @@ def _find_installed_app(target: str) -> str | None:
         if partial_match is None and any(alias in stem for alias in aliases):
             partial_match = path
     return str(partial_match) if partial_match is not None else None
+
+
+def open_app(target: str) -> dict[str, Any]:
+    return _tool_open_app({"target": target}, {})
 
 
 def _tool_open_app(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -916,6 +984,10 @@ def _tool_gui_list_windows(args: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     return {"count": len(windows), "windows": windows[:25]}
 
 
+def gui_focus_window(title_keyword: str) -> dict[str, Any]:
+    return _tool_gui_focus_window({"title_keyword": title_keyword}, {})
+
+
 def _tool_gui_focus_window(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if win32gui is None:
         raise RuntimeError("仅支持 Windows 窗口聚焦")
@@ -961,31 +1033,118 @@ def _tool_gui_focus_window(args: dict[str, Any], cfg: dict[str, Any]) -> dict[st
     return {"focused_title": title, "hwnd": hwnd}
 
 
-def _tool_gui_mouse_click(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+def _gui_user32() -> Any:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows 鼠标操作")
     _ensure_dpi_aware()
+    return ctypes.windll.user32
+
+
+_MOUSE_BUTTON_FLAGS = {
+    "left": (0x0002, 0x0004),
+    "right": (0x0008, 0x0010),
+    "middle": (0x0020, 0x0040),
+}
+
+
+def _set_cursor_position(user32: Any, x: int, y: int) -> None:
+    if not user32.SetCursorPos(x, y):
+        raise RuntimeError("无法移动鼠标指针")
+
+
+def _mouse_button_flags(button: str) -> tuple[int, int]:
+    try:
+        return _MOUSE_BUTTON_FLAGS[button]
+    except KeyError:
+        raise ValueError(f"不支持的鼠标按键：{button}") from None
+
+
+def gui_double_click(x: int, y: int, button: str = "left") -> dict[str, Any]:
+    user32 = _gui_user32()
+    button = button.strip().lower()
+    down, up = _mouse_button_flags(button)
+    _set_cursor_position(user32, x, y)
+    time.sleep(0.03)
+    user32.mouse_event(down, 0, 0, 0, 0)
+    user32.mouse_event(up, 0, 0, 0, 0)
+    time.sleep(0.05)
+    user32.mouse_event(down, 0, 0, 0, 0)
+    user32.mouse_event(up, 0, 0, 0, 0)
+    return {"x": x, "y": y, "button": button}
+
+
+def gui_mouse_move(x: int, y: int) -> dict[str, Any]:
+    _set_cursor_position(_gui_user32(), x, y)
+    return {"x": x, "y": y}
+
+
+def gui_mouse_drag(
+    x1: int, y1: int, x2: int, y2: int, button: str = "left", duration_ms: int = 260,
+) -> dict[str, Any]:
+    user32 = _gui_user32()
+    button = button.strip().lower()
+    down, up = _mouse_button_flags(button)
+    duration_ms = max(0, duration_ms)
+    steps = 16
+    step_delay = duration_ms / (1000.0 * steps)
+    _set_cursor_position(user32, x1, y1)
+    user32.mouse_event(down, 0, 0, 0, 0)
+    try:
+        for step in range(1, steps + 1):
+            time.sleep(step_delay)
+            x = x1 + round((x2 - x1) * step / steps)
+            y = y1 + round((y2 - y1) * step / steps)
+            _set_cursor_position(user32, x, y)
+    finally:
+        user32.mouse_event(up, 0, 0, 0, 0)
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "button": button, "duration_ms": duration_ms}
+
+
+def gui_wait(seconds: float = 1.0) -> dict[str, Any]:
+    seconds = float(max(0.1, min(seconds, 10.0)))
+    time.sleep(seconds)
+    return {"seconds": seconds}
+
+
+def gui_get_cursor_pos() -> tuple[int, int]:
+    point = wintypes.POINT()
+    if not _gui_user32().GetCursorPos(ctypes.byref(point)):
+        raise RuntimeError("无法获取鼠标指针位置")
+    return point.x, point.y
+
+
+def gui_is_key_down(vk: int) -> bool:
+    get_async_key_state = _gui_user32().GetAsyncKeyState
+    get_async_key_state.argtypes = [ctypes.c_int]
+    get_async_key_state.restype = ctypes.c_short
+    return bool(get_async_key_state(vk) & 0x8000)
+
+
+def gui_mouse_click(x: int, y: int, button: str = "left") -> dict[str, Any]:
+    return _tool_gui_mouse_click({"x": x, "y": y, "button": button}, {})
+
+
+def _tool_gui_mouse_click(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     x = int(args["x"])
     y = int(args["y"])
     button = str(args.get("button") or "left").strip().lower()
-    u32 = ctypes.windll.user32
+    if button == "double":
+        result = gui_double_click(x, y)
+        time.sleep(0.05)
+        return {**result, "button": "double"}
+
+    u32 = _gui_user32()
     u32.SetCursorPos(x, y)
     time.sleep(0.03)
-
-    if button == "right":
-        u32.mouse_event(0x0008, 0, 0, 0, 0)  # RIGHTDOWN
-        u32.mouse_event(0x0010, 0, 0, 0, 0)  # RIGHTUP
-    elif button == "double":
-        for _ in range(2):
-            u32.mouse_event(0x0002, 0, 0, 0, 0)
-            u32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(0.05)
-    else:
-        button = "left"
-        u32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
-        u32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
-
+    button = "right" if button == "right" else "left"
+    down, up = _MOUSE_BUTTON_FLAGS[button]
+    u32.mouse_event(down, 0, 0, 0, 0)
+    u32.mouse_event(up, 0, 0, 0, 0)
     return {"x": x, "y": y, "button": button}
+
+
+def gui_type_text(text: str, press_enter: bool = False) -> dict[str, Any]:
+    return _tool_gui_type_text({"text": text, "press_enter": press_enter}, {})
 
 
 def _tool_gui_type_text(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -995,6 +1154,10 @@ def _tool_gui_type_text(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, 
     press_enter = bool(args.get("press_enter", False))
     _send_unicode_text(text + ("\n" if press_enter else ""))
     return {"typed_length": len(text), "press_enter": press_enter}
+
+
+def gui_hotkey(keys: list[str] | Any) -> dict[str, Any]:
+    return _tool_gui_hotkey({"keys": keys}, {})
 
 
 def _tool_gui_hotkey(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1015,6 +1178,10 @@ def _tool_gui_hotkey(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     return {"keys": [str(k) for k in keys]}
 
 
+def gui_scroll(clicks: int, x: int | None = None, y: int | None = None) -> dict[str, Any]:
+    return _tool_gui_scroll({"clicks": clicks, "x": x, "y": y}, {})
+
+
 def _tool_gui_scroll(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     if os.name != "nt":
         raise RuntimeError("仅支持 Windows 滚轮")
@@ -1026,6 +1193,94 @@ def _tool_gui_scroll(args: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
         time.sleep(0.02)
     u32.mouse_event(0x0800, 0, 0, clicks * 120, 0)  # MOUSEEVENTF_WHEEL
     return {"clicks": clicks}
+
+
+_INSPECT_UI_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+$typeProperty = [System.Windows.Automation.AutomationElement]::ControlTypeProperty
+$offscreenProperty = [System.Windows.Automation.AutomationElement]::IsOffscreenProperty
+$types = @(
+    [System.Windows.Automation.ControlType]::Button
+    [System.Windows.Automation.ControlType]::Edit
+    [System.Windows.Automation.ControlType]::CheckBox
+    [System.Windows.Automation.ControlType]::RadioButton
+    [System.Windows.Automation.ControlType]::ComboBox
+    [System.Windows.Automation.ControlType]::MenuItem
+    [System.Windows.Automation.ControlType]::TabItem
+    [System.Windows.Automation.ControlType]::ListItem
+    [System.Windows.Automation.ControlType]::TreeItem
+    [System.Windows.Automation.ControlType]::Hyperlink
+    [System.Windows.Automation.ControlType]::Document
+)
+$conditions = [System.Windows.Automation.Condition[]]@(
+    foreach ($type in $types) {
+        [System.Windows.Automation.PropertyCondition]::new($typeProperty, $type)
+    }
+)
+$interactive = [System.Windows.Automation.OrCondition]::new($conditions)
+$visible = [System.Windows.Automation.PropertyCondition]::new($offscreenProperty, $false)
+$filter = [System.Windows.Automation.AndCondition]::new($interactive, $visible)
+$items = [System.Collections.Generic.List[object]]::new()
+foreach ($element in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $filter)) {
+    $current = $element.Current
+    $bounds = $current.BoundingRectangle
+    if ($bounds.IsEmpty -or $bounds.Width -lt 6 -or $bounds.Height -lt 6) { continue }
+    $left = [Math]::Max(0, [Math]::Floor($bounds.Left))
+    $top = [Math]::Max(0, [Math]::Floor($bounds.Top))
+    $right = [Math]::Min($width, [Math]::Ceiling($bounds.Right))
+    $bottom = [Math]::Min($height, [Math]::Ceiling($bounds.Bottom))
+    if (($right - $left) -lt 6 -or ($bottom - $top) -lt 6) { continue }
+    $cx = [int][Math]::Floor(($left + $right) / 2)
+    $cy = [int][Math]::Floor(($top + $bottom) / 2)
+    $nx = [int][Math]::Round($cx * 1000 / [Math]::Max(1, $width - 1))
+    $ny = [int][Math]::Round($cy * 1000 / [Math]::Max(1, $height - 1))
+    $items.Add(@{
+        id = $items.Count + 1
+        name = $current.Name
+        control_type = $current.ControlType.ProgrammaticName.Split('.')[-1]
+        rect = @([int]$left, [int]$top, [int]$right, [int]$bottom)
+        center = @($cx, $cy)
+        norm_center = @($nx, $ny)
+    })
+    if ($items.Count -ge $limit) { break }
+}
+ConvertTo-Json -InputObject ($items.ToArray()) -Depth 4 -Compress
+"""
+
+
+def inspect_foreground_ui_elements(
+    max_elements: int = 40, timeout_sec: float = 2.5,
+) -> list[dict[str, Any]]:
+    """Read visible interactive controls in the foreground window on the primary display."""
+    if os.name != "nt" or max_elements <= 0 or win32gui is None:
+        return []
+    try:
+        _, _, width, height = _get_screen_bounds()
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return []
+        script = f"$hwnd = {int(hwnd)}; $width = {width}; $height = {height}; $limit = {int(max_elements)}\n"
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script + _INSPECT_UI_SCRIPT],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout_sec,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            return []
+        items = json.loads(proc.stdout.lstrip("\ufeff"))
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            return []
+        return items[:max_elements]
+    except Exception:
+        return []
 
 
 # ---------------------------------------------------------------------------

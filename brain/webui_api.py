@@ -36,6 +36,7 @@ from brain import (
     token_tracker,
     weather_engine,
 )
+from brain.computer_use import computer_use_engine
 from brain.live2d import register_live2d
 from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
@@ -223,6 +224,22 @@ class ReminderCreatePayload(BaseModel):
     due_at: str = ""
     repeat_rule: str = "none"
     note: str = ""
+
+
+class ComputerUseStartPayload(BaseModel):
+    goal: str
+    max_steps: int = 12
+    confirm_risky: bool = True
+
+
+class ComputerUseStopPayload(BaseModel):
+    task_id: str | None = None
+    reason: str = "用户手动中止"
+
+
+class ComputerUseConfirmPayload(BaseModel):
+    task_id: str
+    approve: bool
 
 
 router = APIRouter(prefix="/api", tags=["webui"])
@@ -951,6 +968,60 @@ async def api_agent_actions(limit: int = 40, status: str = "all"):
         "config": get_agent_config(),
         "actions": pc_agent.list_actions(limit=limit, status=status),
     }
+
+
+@router.get("/computer_use/status")
+def api_computer_use_status(request: Request):
+    _require_sync_admin(request)
+    return computer_use_engine.get_status()
+
+
+@router.post("/computer_use/start")
+def api_computer_use_start(payload: ComputerUseStartPayload, request: Request):
+    _require_sync_admin(request)
+    if not _is_local_request(request) and not get_sync_config()["allow_remote_pc_tools"]:
+        raise HTTPException(status_code=403, detail="远程电脑控制未开启")
+    cfg = get_agent_config()
+    if not cfg["enabled"] or not cfg["groups"].get("gui", False):
+        raise HTTPException(status_code=403, detail="电脑控制或 GUI 能力组未开启")
+    try:
+        task = computer_use_engine.start_task(
+            payload.goal, max_steps=payload.max_steps, confirm_risky=payload.confirm_risky
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "task": task}
+
+
+@router.post("/computer_use/stop")
+def api_computer_use_stop(payload: ComputerUseStopPayload, request: Request):
+    _require_sync_admin(request)
+    try:
+        task = computer_use_engine.stop_task(payload.task_id, reason=payload.reason)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "task": task}
+
+
+@router.post("/computer_use/confirm")
+def api_computer_use_confirm(payload: ComputerUseConfirmPayload, request: Request):
+    _require_sync_admin(request)
+    try:
+        task = computer_use_engine.confirm_task(payload.task_id, payload.approve)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "task": task}
+
+
+@router.get("/computer_use/tasks/{task_id}")
+def api_computer_use_task(task_id: str, request: Request):
+    _require_sync_admin(request)
+    task = computer_use_engine.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="未找到指定桌面接管任务")
+    return {"ok": True, "task": task}
 
 
 @router.post("/agent/actions/{action_id}/approve")
