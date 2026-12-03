@@ -34,6 +34,7 @@ from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import screen_watcher
 from brain.webui_api import (
+    _is_local_request,
     authenticate_sync_token,
     publish_chat_by_id,
     publish_saved_chat,
@@ -136,7 +137,7 @@ register_webui(app)
 
 @app.middleware("http")
 async def enforce_cross_device_auth(request: Request, call_next):
-    remote = not device_hub.is_loopback_host(request.client.host if request.client else None)
+    remote = not _is_local_request(request)
     device = None
     if remote:
         path = request.url.path
@@ -564,7 +565,7 @@ def chat_endpoint(payload: ChatPayload):
             persona_id=active_persona["id"],
             top_k=mem_cfg["recall_top_k"],
             share_across_personas=mem_cfg["share_across_personas"],
-            include_core=False,
+            include_core=True,
             reinforce=True,
             now=now_loc,
         )
@@ -608,7 +609,10 @@ def chat_endpoint(payload: ChatPayload):
     fx_cfg = get_companion_fx_config()
     if not attachments and fx_cfg["stickers_enabled"]:
         sticker = companion_fx.maybe_pick_sticker(action, emotion_state)
-        if sticker:
+        if sticker and (
+            payload.source != "discord"
+            or Path(sticker.get("path") or "").suffix.casefold() in {".png", ".jpg", ".gif", ".webp"}
+        ):
             attachments = [sticker]
     pending_actions = gen_res.get("pending_actions") or []
     tool_trace = gen_res.get("tool_trace") or []

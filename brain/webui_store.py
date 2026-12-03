@@ -25,6 +25,11 @@ LLM_KEY_CANDIDATES = {
     "base_url": ("LLM_BASE_URL", "OPENAI_BASE_URL", "BASE_URL"),
     "model": ("LLM_MODEL", "OPENAI_MODEL", "MODEL"),
 }
+AUX_LLM_DEFAULTS = {
+    "aux_model": "",
+    "aux_base_url": "",
+    "aux_api_key": "",
+}
 LLM_PRICING_DEFAULTS = {
     "currency": "CNY",
     "input_per_1m": 2.0,
@@ -269,6 +274,7 @@ def _default_config() -> dict[str, Any]:
             "base_url": pick(base_url_name, "https://api.openai.com/v1"),
             "api_key": pick(api_key_name, ""),
             "model": pick(model_name, "gpt-4o-mini"),
+            **AUX_LLM_DEFAULTS,
             "timeout_sec": 45,
             "pricing": dict(LLM_PRICING_DEFAULTS),
             "env_keys": {
@@ -485,6 +491,7 @@ def _load_config() -> dict[str, Any]:
             # An omitted cooldown uses the frequency preset, even after merging defaults.
             proactive.setdefault("min_cooldown_sec", 0)
         cfg = _deep_merge(defaults, saved)
+        cfg["llm"] = _normalize_config_section(AUX_LLM_DEFAULTS, cfg.get("llm"))
         cfg["tts"] = _normalize_tts_config(cfg.get("tts"))
         cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
         cfg["voice"] = _normalize_voice_config(cfg.get("voice"))
@@ -503,6 +510,8 @@ def _load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any], sync_env: bool = True) -> dict[str, Any]:
+    if "llm" in cfg:
+        cfg["llm"] = _normalize_config_section(AUX_LLM_DEFAULTS, cfg["llm"])
     if "tts" in cfg:
         cfg["tts"] = _normalize_tts_config(cfg["tts"])
     cfg["smart_voice"] = _normalize_smart_voice_config(cfg.get("smart_voice"))
@@ -571,6 +580,18 @@ def get_llm_timeout(fallback: float = 45.0) -> float:
     if not math.isfinite(timeout):
         timeout = fallback
     return min(300.0, max(10.0, timeout))
+
+
+def get_aux_llm_config() -> dict[str, str]:
+    llm = load_config()["llm"]
+    return {
+        "aux_model": llm["aux_model"],
+        "aux_base_url": (
+            llm["aux_base_url"] or llm.get("base_url") or os.getenv("LLM_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).strip(),
+        "aux_api_key": (llm["aux_api_key"] or llm.get("api_key") or os.getenv("LLM_API_KEY") or "").strip(),
+    }
 
 
 def get_llm_pricing() -> dict[str, Any]:

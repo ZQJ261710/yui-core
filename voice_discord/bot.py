@@ -16,7 +16,7 @@ from contextlib import ExitStack, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import discord
 import discord.opus as discord_opus
@@ -490,6 +490,24 @@ def get_smart_voice_reply(data: dict) -> tuple[str, bool]:
     return spoken_text, voice_info.get("dual_output", True)
 
 
+def _filter_discord_image_files(attachments: list[Any]) -> list[Path]:
+    """Keep local raster images that Discord can display inline."""
+    paths = []
+    for attachment in attachments:
+        if not isinstance(attachment, dict):
+            continue
+        path_value = attachment.get("path")
+        if not isinstance(path_value, (str, Path)) or not path_value:
+            continue
+        path = Path(path_value)
+        try:
+            if path.suffix.lower() in _IMAGE_EXT_TO_MIME and path.is_file():
+                paths.append(path)
+        except (OSError, ValueError):
+            continue
+    return paths
+
+
 async def extract_image_attachments(attachments) -> list[dict[str, str]]:
     images: list[dict[str, str]] = []
     for att in attachments or ():
@@ -698,18 +716,13 @@ async def deliver_proactive_message(msg: dict) -> bool:
             channel = await _resolve_proactive_text_channel()
             if channel is not None:
                 attachments = (msg.get("meta") or {}).get("attachments") or []
-                for attachment in attachments:
-                    if not isinstance(attachment, dict):
-                        continue
-                    path_value = attachment.get("path")
-                    if not isinstance(path_value, str) or not path_value:
-                        continue
+                for path in _filter_discord_image_files(attachments):
                     try:
-                        path = Path(path_value).absolute()
+                        path = path.absolute()
                         if path.parent != SCREENSHOT_DIR:
                             continue
                         path = path.resolve()
-                        if path.parent == SCREENSHOT_DIR and path.suffix.lower() == ".png" and path.is_file():
+                        if path.parent == SCREENSHOT_DIR and path.suffix.lower() in _IMAGE_EXT_TO_MIME:
                             files.append(discord.File(path))
                     except (OSError, RuntimeError, ValueError) as exc:
                         print(f"[PROACTIVE WARN] Screenshot attachment skipped: {exc}")
@@ -841,13 +854,13 @@ async def on_message(message: discord.Message):
         for p in pending_actions
     )
 
-    files: list[discord.File] = []
-    for att in attachments:
-        p_str = att.get("path")
-        if p_str and Path(p_str).exists():
-            files.append(discord.File(p_str))
-
     with ExitStack() as stack:
+        files: list[discord.File] = []
+        for path in _filter_discord_image_files(attachments):
+            image_file = discord.File(path)
+            stack.callback(image_file.close)
+            files.append(image_file)
+
         display_text = reply
         if spoken_text:
             try:
@@ -866,7 +879,7 @@ async def on_message(message: discord.Message):
 
         if hints:
             display_text = f"{display_text}\n{hints}".strip()
-        if not display_text and not files and spoken_text:
+        if not display_text and not files:
             return
         send_kwargs = {"files": files} if files else {}
         if is_dm or is_dedicated_channel:

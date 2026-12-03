@@ -103,6 +103,11 @@
     [data-state="waiting"] .dot, [data-state="idle"] .dot { background: #fbbf24; }
     .top-nav { display: flex; justify-content: space-between; gap: 3px; }
     .top-nav .button { min-width: 0; padding-inline: clamp(4px, 2vw, 10px); font-size: 12px; white-space: nowrap; }
+    .probe-pill { min-height: 34px; border-radius: 999px; cursor: pointer; }
+    .probe-pill[data-mic="blocked"] #mic-status { color: #fbbf24; }
+    .quick-tags { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+    .quick-tags .tag { min-height: 36px; padding: 3px 0; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+    #activity-notice { margin-top: 4px; }
     .thread {
       display: flex; flex: 1; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto;
       overscroll-behavior-y: contain; padding: 18px var(--gutter); background: linear-gradient(180deg, #0d1119, var(--bg) 110px);
@@ -152,7 +157,6 @@
     .probe-details div { padding: 8px 10px; background: var(--bg); }
     .probe-details dt { font-size: 11px; color: var(--text-secondary); }
     .probe-details dd { margin: 2px 0 0; overflow-wrap: anywhere; }
-    .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
     #probe-notice { margin-top: 8px; }
   </style>
 </head>
@@ -197,14 +201,24 @@
       <div class="companion">
         <span class="chip emotion" id="emotion">心情待同步</span>
         <span class="chip weather" id="weather">天气待同步</span>
-        <span class="chip" id="probe-indicator"><span class="dot" aria-hidden="true"></span><span id="probe-indicator-text">探针待连接</span></span>
+        <button class="chip probe-pill" id="open-probe" type="button" aria-haspopup="dialog" aria-controls="probe-drawer">
+          <span class="dot" aria-hidden="true"></span><span id="probe-indicator-text">探针待连接</span>
+          <span aria-hidden="true">·</span><span id="mic-status"></span>
+        </button>
       </div>
       <nav class="top-nav" aria-label="快捷操作">
         <a class="button quiet" href="/live2d">Live2D</a>
         <a class="button quiet" href="/">桌面台</a>
-        <button class="button quiet" id="open-probe" type="button" aria-haspopup="dialog">探针面板</button>
         <button class="button quiet" id="logout" type="button">退出配对</button>
       </nav>
+      <div class="quick-tags" id="probe-tags" role="group" aria-label="快捷情境">
+        <button class="button quiet tag" type="button" aria-pressed="false" data-tag="外面">外面</button>
+        <button class="button quiet tag" type="button" aria-pressed="false" data-tag="通勤">通勤</button>
+        <button class="button quiet tag" type="button" aria-pressed="false" data-tag="工作中">工作中</button>
+        <button class="button quiet tag" type="button" aria-pressed="false" data-tag="摸鱼">摸鱼</button>
+        <button class="button quiet tag" type="button" aria-pressed="false" data-tag="休息">休息</button>
+      </div>
+      <p class="notice" id="activity-notice" role="status"></p>
     </header>
 
     <section class="thread" id="thread" role="log" aria-label="聊天消息" tabindex="0">
@@ -242,16 +256,7 @@
         <div><dt>页面</dt><dd id="visibility">前台</dd></div>
         <div><dt>平台</dt><dd id="platform">未知</dd></div>
       </dl>
-      <h2>当前情境</h2>
-      <div class="tags" id="probe-tags" aria-label="情境标签">
-        <button class="button tag" type="button" aria-pressed="false" data-tag="通勤路上">通勤路上</button>
-        <button class="button tag" type="button" aria-pressed="false" data-tag="在外面">在外面</button>
-        <button class="button tag" type="button" aria-pressed="false" data-tag="工作中">工作中</button>
-        <button class="button tag" type="button" aria-pressed="false" data-tag="摸鱼中">摸鱼中</button>
-        <button class="button tag" type="button" aria-pressed="false" data-tag="准备睡觉">准备睡觉</button>
-        <button class="button tag" type="button" aria-pressed="false" data-tag="custom">自定义…</button>
-      </div>
-      <form class="field" id="custom-context" hidden>
+      <form class="field" id="custom-context">
         <label for="context-input">自定义情境</label><input class="input" id="context-input" maxlength="80" placeholder="输入当前情境">
         <button class="button" type="submit">应用</button>
       </form>
@@ -266,6 +271,14 @@
 
     const $ = id => document.getElementById(id);
     const capabilities = ['chat', 'voice', 'probe'];
+    const url = new URL(window.location.href);
+    const hasDirectLink = url.searchParams.has('t') || url.searchParams.has('token');
+    let directToken = url.searchParams.get('t')?.trim() || url.searchParams.get('token')?.trim() || '';
+    if (hasDirectLink) {
+      url.searchParams.delete('t');
+      url.searchParams.delete('token');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
     const client = {
       id: localStorage.getItem('yui_mobile_device_id') || '',
       token: localStorage.getItem('yui_mobile_token') || '',
@@ -276,8 +289,9 @@
     const model = /iPhone/i.test(userAgent) ? 'iPhone'
       : /iPad/i.test(userAgent) || (platform === 'MacIntel' && navigator.maxTouchPoints > 1) ? 'iPad'
       : /Android/i.test(userAgent) ? 'Android' : '手机';
-    const defaultName = `${model} · 浏览器`;
-    const url = new URL(location.href);
+    function guessDeviceName() {
+      return `${model} · 浏览器`;
+    }
     const linkCode = (url.searchParams.get('pair') || '').trim().toUpperCase();
     let active = false;
     let session = 0;
@@ -292,14 +306,14 @@
 
     function saveDevice(device, token) {
       client.id = device.device_id || client.id;
-      client.name = device.name || client.name || defaultName;
+      client.name = device.name || client.name || guessDeviceName();
       client.token = token ?? client.token;
       localStorage.setItem('yui_mobile_device_id', client.id);
       localStorage.setItem('yui_mobile_device_name', client.name);
       localStorage.setItem('yui_mobile_token', client.token);
     }
 
-    async function request(path, { method = 'GET', json, body, raw, keepalive, signal } = {}) {
+    async function request(path, { method = 'GET', json, body, raw, keepalive, signal, showDetail } = {}) {
       const headers = new Headers();
       if (client.token) headers.set('Authorization', `Bearer ${client.token}`);
       if (json !== undefined) {
@@ -308,9 +322,10 @@
       }
       const response = await fetch(path, { method, headers, body, keepalive, signal, credentials: 'same-origin', cache: 'no-store' });
       if (!response.ok) {
+        const detail = (await response.json().catch(() => null))?.detail;
+        if (showDetail && typeof detail === 'string' && detail.trim()) throw new HttpError(response.status, detail);
         if (response.status === 401) throw new HttpError(401, '身份验证失败，请检查配对码或重新配对。');
         if (response.status === 403) throw new HttpError(403, '服务器拒绝了访问，请检查同步设置或权限。');
-        const detail = (await response.json().catch(() => null))?.detail;
         const message = typeof detail === 'string' && /[\u3400-\u9fff]/u.test(detail) ? detail : `请求失败（${response.status}）。`;
         throw new HttpError(response.status, message);
       }
@@ -334,6 +349,18 @@
       if (!url.searchParams.has('pair')) return;
       url.searchParams.delete('pair');
       history.replaceState(history.state, '', url.pathname + url.search + url.hash);
+    }
+
+    async function pairDevice(details, signal) {
+      const data = await request('/api/sync/pair', { method: 'POST', json: {
+        device_type: 'mobile_web', capabilities, ...details
+      }, signal, showDetail: true });
+      if (!data.ok || !data.device_id || !data.device_token) throw new HttpError(400, '配对未完成，请检查桌面台的同步设置。');
+      saveDevice({ device_id: data.device_id, name: data.device?.name || details.name }, data.device_token);
+      sessionStorage.removeItem('yui_mobile_logged_out');
+      $('master-token').value = '';
+      forgetPairLink(details.code);
+      openApp();
     }
 
     function selectAuthMode(mode, focus = false) {
@@ -370,7 +397,7 @@
       $('auth-loading').hidden = true;
       $('pair-card').hidden = false;
       $('keep-session').hidden = !canKeepSession;
-      $('pair-name').value = client.name || defaultName;
+      $('pair-name').value = client.name || guessDeviceName();
       $('pair-code').value = url.searchParams.has('pair') && /^[A-Z0-9]{6}$/.test(linkCode) ? linkCode : '';
       $('master-token').value = '';
       selectAuthMode('code');
@@ -392,6 +419,7 @@
       clearAttachment();
       notice('chat-notice');
       notice('probe-notice');
+      notice('activity-notice');
       $('persona-name').textContent = 'Yui';
       $('persona-avatar').textContent = 'Y';
       $('emotion').textContent = '心情待同步';
@@ -423,7 +451,7 @@
       const mode = authMode;
       const code = mode === 'code' ? $('pair-code').value.trim().toUpperCase() : '';
       const masterToken = mode === 'master' ? $('master-token').value.trim() : '';
-      const name = $('pair-name').value.trim() || defaultName;
+      const name = $('pair-name').value.trim() || guessDeviceName();
       if (mode === 'code' && !/^[A-Z0-9]{6}$/.test(code)) {
         notice('pair-notice', '请输入 6 位字母或数字组成的配对码。', true);
         return;
@@ -435,22 +463,9 @@
       for (const id of ['pair-submit', 'keep-session', 'code-tab', 'master-tab']) $(id).disabled = true;
       notice('pair-notice', '正在连接设备…');
       try {
-        const data = await request('/api/sync/pair', { method: 'POST', json: {
-          code, master_token: masterToken, name, device_type: 'mobile_web', platform,
-          device_id: client.id || null, capabilities
-        } });
-        if (!data.ok || !data.device_id || !data.device_token) throw new HttpError(400, '配对未完成，请检查桌面台的同步设置。');
-        saveDevice({ ...data.device, device_id: data.device_id, name: data.device?.name || name }, data.device_token);
-        sessionStorage.removeItem('yui_mobile_logged_out');
-        $('master-token').value = '';
-        forgetPairLink(code);
-        openApp();
+        await pairDevice({ code, master_token: masterToken, name, platform, device_id: client.id || null });
       } catch (error) {
-        const message = error.status === 401 || error.status === 403
-          ? (mode === 'code' ? '配对码无效、已过期或同步尚未启用。请在桌面台检查同步设置并生成新码。'
-                             : '主访问令牌无效或同步尚未启用。请在桌面台检查同步设置和令牌。')
-          : networkMessage(error);
-        notice('pair-notice', message, true);
+        notice('pair-notice', networkMessage(error), true);
       } finally {
         for (const id of ['pair-submit', 'keep-session', 'code-tab', 'master-tab']) $(id).disabled = false;
       }
@@ -480,6 +495,28 @@
     });
 
     async function initialize() {
+      if (hasDirectLink) {
+        if (!directToken) {
+          showGate('连接链接缺少主访问令牌。', true);
+          return;
+        }
+        $('auth-loading').textContent = '正在通过链接连接设备…';
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 8000);
+        try {
+          await pairDevice({
+            master_token: directToken, name: guessDeviceName(), platform: navigator.platform || ''
+          }, controller.signal);
+        } catch (error) {
+          const reason = error.name === 'AbortError' ? '连接超时，请重新打开连接链接。' : networkMessage(error);
+          showGate(`链接连接失败：${reason}`, true);
+        } finally {
+          clearTimeout(timeout);
+          directToken = '';
+        }
+        return;
+      }
+
       try {
         const data = await request('/api/sync/auth/status', { signal: AbortSignal.timeout?.(8000) });
         canKeepSession = Boolean(data.authenticated) && !sessionStorage.getItem('yui_mobile_logged_out');
@@ -981,67 +1018,74 @@
 
     const probe = $('probe-enabled');
     probe.checked = localStorage.getItem('yui_mobile_probe_enabled') !== 'false';
+    const micAvailable = window.isSecureContext && Boolean(navigator.mediaDevices?.getUserMedia);
+    $('open-probe').dataset.mic = micAvailable ? 'available' : 'blocked';
+    $('mic-status').textContent = micAvailable
+      ? (url.protocol === 'https:' ? 'HTTPS 麦克风可用' : '麦克风可用')
+      : (window.isSecureContext ? '麦克风不可用' : '麦克风需 HTTPS');
     const network = navigator.connection;
     let battery = null;
     let locationHint = '';
+    let pendingHeartbeat = Promise.resolve();
 
     function updateProbe() {
-      const state = navigator.onLine ? (document.hidden ? 'idle' : 'active') : 'offline';
+      const state = !probe.checked || !navigator.onLine ? 'offline' : document.hidden ? 'idle' : 'active';
       $('battery').textContent = battery ? `${Math.round(battery.level * 100)}%` : '未知';
       $('network').textContent = navigator.onLine ? (network?.type || network?.effectiveType || '在线') : '离线';
       $('visibility').textContent = document.hidden ? '后台' : '前台';
       $('platform').textContent = platform || model;
-      $('probe-indicator').dataset.state = probe.checked ? state : 'offline';
-      $('probe-indicator-text').textContent = probe.checked ? '探针已启用' : '探针已停用';
+      $('open-probe').dataset.state = state;
+      $('probe-indicator-text').textContent = probe.checked
+        ? { active: '探针活跃', idle: '探针后台', offline: '探针离线' }[state]
+        : '探针已停用';
     }
 
-    async function heartbeat(force = false) {
-      if (!active || !client.id || (!force && !probe.checked)) return;
+    function heartbeat(feedback) {
+      if (!active || !client.id || (!feedback && !probe.checked)) return;
       const current = session;
-      try {
-        await request('/api/devices/heartbeat', { method: 'POST', json: {
-          device_id: client.id, name: client.name, device_type: 'mobile_web', platform, capabilities,
-          status: document.hidden ? 'idle' : 'active', current_app: 'Yui 随身小屋',
-          battery_pct: battery ? Math.round(battery.level * 100) : null,
-          charging: battery?.charging, network: network?.type || network?.effectiveType || '',
-          location_hint: locationHint
-        } });
-        if (current === session && force) notice('probe-notice', '设备状态已上报。');
-      } catch (error) {
-        if (current !== session) return;
-        if (error.status === 401) expireSession();
-        else if (force) notice('probe-notice', networkMessage(error), true);
-      }
+      const json = {
+        device_id: client.id, name: client.name, device_type: 'mobile_web', platform, capabilities,
+        status: document.hidden ? 'idle' : 'active', current_app: 'Yui 随身小屋',
+        battery_pct: battery ? Math.round(battery.level * 100) : null,
+        charging: battery?.charging, network: network?.type || network?.effectiveType || '',
+        location_hint: locationHint
+      };
+      pendingHeartbeat = pendingHeartbeat.then(async () => {
+        if (current !== session || (!feedback && !probe.checked)) return;
+        try {
+          await request('/api/devices/heartbeat', { method: 'POST', json, signal: AbortSignal.timeout?.(8000) });
+          if (current === session && feedback) notice(feedback, feedback === 'probe-notice' ? '设备状态已上报。' : '');
+        } catch (error) {
+          if (current !== session) return;
+          if (error.status === 401) expireSession();
+          else if (feedback) notice(feedback, networkMessage(error), true);
+        }
+      });
     }
 
     $('open-probe').addEventListener('click', () => $('probe-drawer').showModal());
-    $('report-now').addEventListener('click', () => void heartbeat(true));
+    $('report-now').addEventListener('click', () => heartbeat('probe-notice'));
     probe.addEventListener('change', () => {
       localStorage.setItem('yui_mobile_probe_enabled', String(probe.checked));
       updateProbe();
       void heartbeat();
     });
-    $('probe-tags').addEventListener('click', event => {
-      const tag = event.target.closest('[data-tag]');
-      if (!tag) return;
-      $('custom-context').hidden = tag.dataset.tag !== 'custom';
-      if (tag.dataset.tag === 'custom') {
-        $('context-input').focus();
-        return;
-      }
-      locationHint = locationHint === tag.dataset.tag ? '' : tag.dataset.tag;
+    function setLocationHint(value, feedback) {
+      locationHint = value;
       for (const button of $('probe-tags').children) {
         button.setAttribute('aria-pressed', String(button.dataset.tag === locationHint));
       }
-      void heartbeat();
+      notice(feedback);
+      heartbeat(feedback);
+    }
+
+    $('probe-tags').addEventListener('click', event => {
+      const tag = event.target.closest('[data-tag]')?.dataset.tag;
+      if (tag) setLocationHint(locationHint === tag ? '' : tag, 'activity-notice');
     });
     $('custom-context').addEventListener('submit', event => {
       event.preventDefault();
-      locationHint = $('context-input').value.trim();
-      for (const button of $('probe-tags').children) {
-        button.setAttribute('aria-pressed', String(button.dataset.tag === 'custom' && Boolean(locationHint)));
-      }
-      void heartbeat();
+      setLocationHint($('context-input').value.trim(), 'probe-notice');
     });
     window.addEventListener('online', updateProbe);
     window.addEventListener('offline', updateProbe);

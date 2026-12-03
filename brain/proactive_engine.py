@@ -7,7 +7,7 @@ from datetime import time as clock_time
 from pathlib import Path
 from typing import Any
 
-from brain import chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
+from brain import activity_digest, chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
 from brain import screen_watcher, time_utils, webui_store
 from brain.process_manager import process_manager
 
@@ -283,16 +283,19 @@ class ProactiveEngine:
             state = db.get_user_state()
             latest_mem = db.get_latest_short_term_memory(minutes=120)
             recent_logs = db.get_recent_activities(minutes=45)
-            activity_summary = latest_mem["content"] if latest_mem else llm._format_logs_natural(recent_logs, limit=4)
+            activity_summary = latest_mem["content"] if latest_mem else ""
+            recent_activity = activity_digest.format_activity_digest(recent_logs)
+            if not (activity_summary or recent_activity):
+                recent_activity = llm._format_logs_natural(recent_logs, limit=4)
             life_state, life_events = life_engine.ensure_life_up_to_date(False, history[-8:], state)
             time_context = time_utils.build_time_awareness_block(
                 now_loc, state, history[-1] if history else None, latest_mem,
             )
             life_context = life_engine.format_life_context_block(life_state, life_events, now_loc)
-            memory_context = self._recall_memory(f"{title} {activity_summary}", now_loc)
+            memory_context = self._recall_memory(f"{title} {recent_activity or activity_summary}", now_loc)
             emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
 
-            activity_details = [activity_summary]
+            activity_details = [activity_summary, recent_activity]
             if shift:
                 activity_details.append(
                     f"刚从 {shift['from_scene']}（{shift['from_title']}，停留 "
@@ -326,6 +329,7 @@ class ProactiveEngine:
                 emotion_context=emotion_context,
                 image_path=image_path,
                 force=force,
+                persona=active_persona,
             )
             attachments = []
             if image_path is not None and result["should_speak"]:

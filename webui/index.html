@@ -298,6 +298,9 @@
     .adv-details { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
     .adv-details summary { color: var(--text-secondary); font-size: 13px; cursor: pointer; }
     .adv-details[open] summary { margin-bottom: 10px; }
+    #llmAuxTip { margin-top: 5px; }
+    .llm-aux-details { margin-bottom: 12px; }
+    .llm-aux-details .grid-2 { margin-bottom: 0; }
     .toast {
       position: fixed; right: 20px; bottom: 20px; z-index: 99;
       max-width: min(420px, calc(100% - 40px)); padding: 9px 13px;
@@ -384,13 +387,21 @@
     .vital-strip .vital-reset { margin-inline-start: auto; min-height: 22px; font-size: 11px; }
     /* Cross-device sharing */
     #navSyncBadge { background: var(--selection); color: #c7d2fe; }
+    .sync-tunnel { border-color: var(--selection-border); }
+    .sync-tunnel .status-row { flex-wrap: wrap; }
+    .sync-tunnel .hero-actions .btn { min-height: 42px; padding-inline: 16px; }
+    .sync-tunnel-links .field { margin-bottom: 0; }
+    .sync-tunnel-links .field + .field { margin-top: 12px; }
+    .sync-tunnel-links .input-group { flex-wrap: wrap; }
+    .sync-tunnel-links .input-group input { flex-basis: 185px; }
+    .sync-tunnel-links .service-meta { margin-top: 6px; }
     .sync-switches { display: grid; gap: 8px; margin-bottom: 12px; }
     .sync-switches label { display: flex; align-items: center; gap: 9px; color: var(--text-secondary); cursor: pointer; }
     .sync-note { margin: 0 0 12px; border-radius: 7px; }
     .sync-pair-body { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 14px; margin-top: 12px; }
     .sync-pair-body[hidden] { display: none; }
     .sync-pair-body > div { flex: 1 1 200px; min-width: 0; }
-    #syncQr { width: 156px; max-width: 100%; height: auto; border-radius: 5px; image-rendering: pixelated; }
+    .sync-qr { width: 156px; max-width: 100%; height: auto; border-radius: 5px; image-rendering: pixelated; }
     #syncPairCode { display: block; color: #c7d2fe; font: 700 24px/1.3 var(--mono); letter-spacing: .12em; }
     #syncMobileLink:not([href]) { opacity: .5; pointer-events: none; }
     .sync-device { align-items: flex-start; flex-wrap: wrap; padding: 10px 0; }
@@ -748,7 +759,28 @@
             <label for="llmTimeoutSec">请求超时（秒）</label>
             <input id="llmTimeoutSec" type="number" min="10" max="300" step="any" value="45" required />
           </div>
+          <div class="field">
+            <label for="llm-aux-model">辅助小模型 (可选，省 Token + 提智商)</label>
+            <input id="llm-aux-model" list="llmModelList" aria-describedby="llmAuxTip" placeholder="可选：如 deepseek-flash / qwen-flash；留空则全用主模型" />
+            <p id="llmAuxTip" class="service-meta">建议主模型用更强的旗舰模型（如 deepseek-chat / reasoner / claude / gemini-2.5-pro），这里填快又便宜的小模型跑后台记忆与主动推演，既聪明又省钱。</p>
+          </div>
         </div>
+        <details class="adv-details llm-aux-details">
+          <summary>辅助小模型使用其他服务商</summary>
+          <div class="grid-2">
+            <div class="field">
+              <label for="llm-aux-base-url">辅助模型 API Base URL</label>
+              <input id="llm-aux-base-url" type="url" placeholder="留空则复用主模型地址" />
+            </div>
+            <div class="field">
+              <label for="llm-aux-api-key">辅助模型 API Key</label>
+              <div class="input-group">
+                <input id="llm-aux-api-key" type="password" placeholder="留空则复用主模型 Key" />
+                <button type="button" class="btn" onclick="toggleSecret('llm-aux-api-key')">显示</button>
+              </div>
+            </div>
+          </div>
+        </details>
         <div class="btn-row">
           <button id="llmModelsBtn" class="btn sm" onclick="refreshLLMModels()">🔄 刷新模型列表</button>
           <button id="llmBalanceBtn" class="btn sm" onclick="queryLLMBalance()">💰 查询余额</button>
@@ -1427,6 +1459,41 @@
     </section>
     <section id="view-sync" class="page" aria-labelledby="syncHeading">
       <div class="page-head"><h2 id="syncHeading">跨设备共享</h2></div>
+      <div class="card sync-tunnel">
+        <div class="hero-content">
+          <h3>一键手机直连（免配置 HTTPS 链接）</h3>
+          <div class="status-row" role="status">
+            <span id="syncTunnelBadge" class="status-pill">未启动</span>
+            <span id="syncTunnelCloudflared" class="chip">正在检测 cloudflared…</span>
+          </div>
+          <p>用 iPhone 或 Android 相机扫码，无需配对码即可打开 Yui，并在授权后使用麦克风。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="syncTunnelToggle" type="button" class="btn primary" onclick="toggleSyncTunnel()" disabled>一键开启手机直连</button>
+        </div>
+        <div id="syncTunnelLinks" class="sync-pair-body sync-tunnel-links" hidden>
+          <div>
+            <div id="syncTunnelMagicField" class="field" hidden>
+              <label for="syncTunnelMagicUrl">直连 Magic Link</label>
+              <div class="input-group">
+                <input id="syncTunnelMagicUrl" readonly />
+                <a id="syncTunnelOpen" class="btn sm" target="_blank" rel="noopener noreferrer">打开</a>
+                <button type="button" class="btn sm" onclick="copySyncText('syncTunnelMagicUrl')">复制链接</button>
+              </div>
+            </div>
+            <div id="syncTunnelShortcutField" class="field" hidden>
+              <label for="syncTunnelShortcutUrl">1-URL 手机快捷指令自动探针</label>
+              <div class="input-group">
+                <input id="syncTunnelShortcutUrl" readonly aria-describedby="syncTunnelShortcutHint" />
+                <button type="button" class="btn sm" onclick="copySyncText('syncTunnelShortcutUrl')">复制链接</button>
+              </div>
+              <p id="syncTunnelShortcutHint" class="service-meta">iOS「快捷指令」→「自动化」→ 添加「获取 URL 内容」（访问 URL）动作，填入上方链接。<br />选好触发条件后启用「立即运行」，手机即可在后台自动上报状态，免装 App。</p>
+            </div>
+          </div>
+          <canvas id="syncTunnelQr" class="sync-qr" role="img" aria-label="手机 HTTPS 直连二维码" hidden></canvas>
+        </div>
+        <p id="syncTunnelStatus" class="inline-result" role="status"></p>
+      </div>
       <div class="bento-row-top">
         <div class="card">
           <h3>跨设备共享与访问控制</h3>
@@ -1468,7 +1535,7 @@
           <button type="button" class="btn primary" onclick="generateSyncCode(this)">生成 5 分钟配对码</button>
           <p id="syncPairHint" class="inline-result"></p>
           <div id="syncPairBody" class="sync-pair-body" hidden>
-            <canvas id="syncQr" role="img" aria-label="手机配对二维码" hidden></canvas>
+            <canvas id="syncQr" class="sync-qr" role="img" aria-label="手机配对二维码" hidden></canvas>
             <div>
               <strong id="syncPairCode"></strong>
               <p id="syncPairCountdown" class="service-meta"></p>
@@ -1583,6 +1650,7 @@
       if (id === "memory") loadMemories();
       if (id === "agent") loadAgentActions();
       if (id === "sync") {
+        void requestSyncTunnel();
         if (!syncState.info) void loadSyncInfo();
         void refreshSyncDevices(true);
       }
@@ -2374,6 +2442,9 @@
       baseUrl.value = llm.base_url || "";
       apiKey.value = llm.api_key || "";
       document.getElementById("llmModel").value = llm.model || "";
+      document.getElementById("llm-aux-model").value = llm.aux_model || "";
+      document.getElementById("llm-aux-base-url").value = llm.aux_base_url || "";
+      document.getElementById("llm-aux-api-key").value = llm.aux_api_key || "";
       document.getElementById("llmTimeoutSec").value = llm.timeout_sec ?? 45;
       for (const field of document.querySelectorAll("#llmPricing [name]")) {
         field.value = llm.pricing?.[field.name] ?? (field.defaultValue ?? "CNY");
@@ -2950,6 +3021,12 @@
     async function saveModelAndTTS(restart) {
       const connection = readLLMConnection();
       if (!connection) return;
+      const auxBaseUrl = document.getElementById("llm-aux-base-url");
+      if (!auxBaseUrl.validity.valid) {
+        auxBaseUrl.closest("details").open = true;
+        auxBaseUrl.reportValidity();
+        return;
+      }
       const pricing = {};
       for (const field of document.querySelectorAll("#llmPricing [name]")) {
         if (!field.reportValidity()) return;
@@ -2969,6 +3046,9 @@
             llm: {
               ...connection,
               model: document.getElementById("llmModel").value.trim(),
+              aux_model: document.getElementById("llm-aux-model").value.trim(),
+              aux_base_url: auxBaseUrl.value.trim(),
+              aux_api_key: document.getElementById("llm-aux-api-key").value.trim(),
               pricing,
             },
             tts: readTTSSettings(),
@@ -3469,6 +3549,8 @@
     const syncField = id => document.getElementById(id);
     const syncViewActive = () => syncField("view-sync").classList.contains("active");
     const syncState = { info: null, pairing: null, guide: "desktop", devicesReady: false };
+    let syncTunnelRunning = false;
+    let syncTunnelPending = false;
 
     function syncHttpUrl(value) {
       try {
@@ -3477,6 +3559,62 @@
         if (["http:", "https:"].includes(url.protocol) && validHost && !url.username && !url.password) return url;
       } catch {}
       return null;
+    }
+
+    function renderSyncTunnel(status) {
+      syncTunnelRunning = status.running === true;
+      const badge = syncField("syncTunnelBadge");
+      badge.dataset.online = String(syncTunnelRunning);
+      badge.textContent = syncTunnelRunning ? "已连接 HTTPS" : "未启动";
+      syncField("syncTunnelCloudflared").textContent = status.cloudflared_available
+        ? "已检测到 cloudflared" : "未检测到 cloudflared";
+      syncField("syncTunnelToggle").textContent = syncTunnelRunning ? "停止直连" : "一键开启手机直连";
+
+      const httpsLink = value => {
+        const url = syncTunnelRunning ? syncHttpUrl(value) : null;
+        return url?.protocol === "https:" ? url.href : "";
+      };
+      const magicUrl = httpsLink(status.magic_url);
+      const shortcutUrl = httpsLink(status.shortcut_ping_url);
+      syncField("syncTunnelLinks").hidden = !syncTunnelRunning;
+      syncField("syncTunnelMagicField").hidden = !magicUrl;
+      syncField("syncTunnelShortcutField").hidden = !shortcutUrl;
+      syncField("syncTunnelMagicUrl").value = magicUrl;
+      syncField("syncTunnelShortcutUrl").value = shortcutUrl;
+      const openLink = syncField("syncTunnelOpen");
+      if (magicUrl) openLink.href = magicUrl;
+      else openLink.removeAttribute("href");
+      const hasQr = renderSyncQr(syncField("syncTunnelQr"), magicUrl);
+      syncField("syncTunnelStatus").textContent = status.error || (magicUrl && !hasQr
+        ? "无法生成二维码，请复制直连链接。"
+        : syncTunnelRunning && !magicUrl ? "暂未收到 HTTPS 直连链接。" : "");
+    }
+
+    function toggleSyncTunnel() {
+      return requestSyncTunnel(syncTunnelRunning ? "stop" : "start");
+    }
+
+    async function requestSyncTunnel(action) {
+      if (syncTunnelPending) return;
+      syncTunnelPending = true;
+      const button = syncField("syncTunnelToggle");
+      const feedback = syncField("syncTunnelStatus");
+      button.disabled = true;
+      feedback.textContent = action === "start" ? "正在开启手机直连…"
+        : action === "stop" ? "正在停止直连…" : "";
+      try {
+        const status = action
+          ? await api("/api/sync/tunnel/" + action, { method: "POST" })
+          : await api("/api/sync/tunnel/status", { cache: "no-store" });
+        renderSyncTunnel(status);
+      } catch (error) {
+        if (!action) syncField("syncTunnelCloudflared").textContent = "无法检测 cloudflared";
+        const label = action === "start" ? "开启失败" : action === "stop" ? "停止失败" : "读取直连状态失败";
+        feedback.textContent = label + " · " + error.message;
+      } finally {
+        syncTunnelPending = false;
+        button.disabled = false;
+      }
     }
 
     function renderSyncAddresses() {
@@ -3621,28 +3759,9 @@
       syncField("syncPairCode").textContent = code;
       syncField("syncPairLink").value = code ? mobile.href : "";
       syncField("syncCopyPairLink").disabled = !code;
-      const canvas = syncField("syncQr");
-      canvas.hidden = true;
-      syncField("syncQrStatus").textContent = "";
-      if (code) {
-        const modules = encodeSyncQr(mobile.href);
-        if (modules) {
-          const scale = 5;
-          canvas.width = canvas.height = (modules.length + 8) * scale;
-          const context = canvas.getContext("2d");
-          if (context) {
-            context.fillStyle = "#fff";
-            context.fillRect(0, 0, canvas.width, canvas.height);
-            context.fillStyle = "#000";
-            modules.forEach((row, y) => row.forEach((dark, x) => {
-              if (dark) context.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
-            }));
-            canvas.hidden = false;
-          }
-        } else {
-          syncField("syncQrStatus").textContent = "地址过长，请复制配对链接或选择较短的地址。";
-        }
-      }
+      const hasQr = renderSyncQr(syncField("syncQr"), code ? mobile.href : "");
+      syncField("syncQrStatus").textContent = code && !hasQr
+        ? "无法生成二维码，请复制配对链接或选择较短的地址。" : "";
       updateSyncCountdown();
       renderSyncGuide();
     }
@@ -3701,6 +3820,24 @@
       }
       renderSyncGuide();
     });
+
+    function renderSyncQr(canvas, text) {
+      canvas.hidden = true;
+      const modules = text && encodeSyncQr(text);
+      if (!modules) return false;
+      const scale = 5;
+      canvas.width = canvas.height = (modules.length + 8) * scale;
+      const context = canvas.getContext("2d");
+      if (!context) return false;
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      modules.forEach((row, y) => row.forEach((dark, x) => {
+        if (dark) context.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+      }));
+      canvas.hidden = false;
+      return true;
+    }
 
     // QR Model 2, byte mode, error correction L and mask 0, versions 2–6.
     function encodeSyncQr(text) {

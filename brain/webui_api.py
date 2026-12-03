@@ -41,6 +41,7 @@ from brain.proactive_engine import proactive_engine
 from brain.process_manager import process_manager
 from brain.screen_watcher import get_foreground_window, screen_watcher
 from brain.tts import synthesize_gemini_audio
+from brain.tunnel_manager import tunnel_manager
 from brain.webui_store import (
     DEFAULT_TTS_VOICE,
     PROJECT_ROOT,
@@ -228,6 +229,8 @@ router = APIRouter(prefix="/api", tags=["webui"])
 
 
 def _is_local_request(request: Request) -> bool:
+    if any(header in request.headers for header in ("cf-connecting-ip", "x-forwarded-for", "forwarded")):
+        return False
     return device_hub.is_loopback_host(request.client.host if request.client else None)
 
 
@@ -235,7 +238,12 @@ def sync_request_token(request: Request) -> str:
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     if scheme.lower() == "bearer" and token.strip():
         return token.strip()
-    return request.cookies.get(SYNC_COOKIE, "").strip()
+    return (
+        request.headers.get("X-Yui-Token", "").strip()
+        or request.cookies.get(SYNC_COOKIE, "").strip()
+        or request.query_params.get("token", "").strip()
+        or request.query_params.get("t", "").strip()
+    )
 
 
 def _is_master_token(token: str, sync: dict[str, Any]) -> bool:
@@ -309,6 +317,34 @@ def api_sync_info(request: Request, response: Response):
             else "其他设备接入前，请开启跨设备共享并重启 start.bat。"
         ),
     }
+
+
+@router.get("/sync/tunnel/status")
+def api_sync_tunnel_status(request: Request, response: Response):
+    _require_sync_admin(request)
+    response.headers["Cache-Control"] = "no-store"
+    return tunnel_manager.get_status(token=get_sync_config().get("master_token", ""))
+
+
+@router.post("/sync/tunnel/start")
+async def api_sync_tunnel_start(request: Request):
+    _require_sync_admin(request)
+    cfg = load_config()
+    if not cfg["sync"]["enabled"]:
+        cfg["sync"]["enabled"] = True
+        save_config(cfg, sync_env=False)
+    master_token = ensure_sync_master_token()
+    try:
+        status = await asyncio.to_thread(tunnel_manager.start, port=cfg["sync"]["port"], token=master_token)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, **status}
+
+
+@router.post("/sync/tunnel/stop")
+def api_sync_tunnel_stop(request: Request):
+    _require_sync_admin(request)
+    return {"ok": True, **tunnel_manager.stop()}
 
 
 @router.post("/sync/pairing-code")
@@ -385,6 +421,51 @@ def api_sync_login(request: Request, response: Response, payload: SyncLoginPaylo
 def api_sync_logout(request: Request, response: Response):
     response.delete_cookie(SYNC_COOKIE, httponly=True, secure=request.url.scheme == "https")
     return {"ok": True}
+
+
+@router.get("/ping")
+@router.post("/ping")
+def api_ping(request: Request, response: Response, payload: dict[str, Any] | None = None):
+    values = {**(payload or {}), **request.query_params}
+
+    def field(key: str) -> str:
+        value = values.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    device = getattr(request.state, "sync_device", None)
+    device_id = field("device_id")
+    name = field("device")
+    if device:
+        if device_id and device_id != device["device_id"]:
+            raise HTTPException(status_code=403, detail="设备令牌与设备 ID 不匹配")
+        device_id = device["device_id"]
+    if not device_id:
+        slug = re.sub(r"[^\w-]+", "_", name.casefold()).strip("_")
+        device_id = f"mobile_{slug or 'phone'}"
+
+    try:
+        battery = int(str(values.get("battery")))
+    except ValueError:
+        battery = None
+    charging = {
+        "1": True, "true": True, "yes": True, "on": True,
+        "0": False, "false": False, "no": False, "off": False,
+    }.get(str(values.get("charging")).strip().casefold())
+
+    updated = device_hub.upsert_device_heartbeat(
+        device_id,
+        name=name or (None if device else "Phone"),
+        device_type=field("device_type") or (None if device else "mobile_shortcut"),
+        status=field("status") or "active",
+        current_app=field("app"),
+        window_title=field("title"),
+        battery_pct=battery if battery is not None and 0 <= battery <= 100 else None,
+        charging=charging,
+        network=field("network"),
+        location_hint=field("place"),
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, "device": updated}
 
 
 @router.get("/devices")
