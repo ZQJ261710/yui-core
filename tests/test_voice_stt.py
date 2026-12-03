@@ -8,6 +8,7 @@ import unittest
 import wave
 from importlib.util import find_spec
 from pathlib import Path
+from threading import Event, Lock
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -15,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from brain import main, stt, webui_api, webui_store
+from brain.process_manager import process_manager
 from probe_pc import voice_ptt
 
 
@@ -57,6 +59,42 @@ class SpeechToTextTests(unittest.IsolatedAsyncioTestCase):
                 if expected == "windows":
                     self.assertEqual(result["model"], "windows-system-speech")
                     windows.assert_awaited_once_with(audio, "audio/wav", "zh")
+
+    async def test_gemini_failure_falls_back_only_in_auto_mode_on_windows(self):
+        audio = b"test audio"
+        request = stt.httpx.Request("POST", "https://example.test/generateContent")
+        error = stt.httpx.HTTPStatusError(
+            "Gemini unavailable", request=request, response=stt.httpx.Response(503, request=request),
+        )
+        for configured_provider, platform, fallback in (
+            ("auto", "nt", True),
+            ("gemini", "nt", False),
+            ("auto", "posix", False),
+        ):
+            cfg = {"voice": {"stt_provider": configured_provider, "gemini_api_key": "test-key"}}
+            with (
+                self.subTest(provider=configured_provider, platform=platform),
+                patch.object(stt, "os", SimpleNamespace(name=platform)),
+                patch.object(stt, "transcribe_with_gemini", side_effect=error) as gemini,
+                patch.object(stt, "transcribe_with_windows_speech", return_value="Windows text") as windows,
+                patch.object(process_manager, "add_log") as add_log,
+            ):
+                if fallback:
+                    self.assertEqual(await stt.transcribe_audio(audio, cfg=cfg, language="en"), {
+                        "text": "Windows text", "provider": "windows", "model": "windows-system-speech",
+                    })
+                    windows.assert_awaited_once_with(audio, "audio/wav", "en")
+                    add_log.assert_called_once_with(
+                        "brain",
+                        "[STT WARN] gemini 识别失败 (HTTPStatusError)，已自动回退到 Windows 本机语音识别",
+                    )
+                else:
+                    with self.assertRaises(stt.httpx.HTTPStatusError) as raised:
+                        await stt.transcribe_audio(audio, cfg=cfg, language="en")
+                    self.assertIs(raised.exception, error)
+                    windows.assert_not_called()
+                    add_log.assert_not_called()
+                gemini.assert_awaited_once()
 
     async def test_transcribe_with_windows_speech_reads_utf8_and_cleans_up_wav(self):
         audio = b"RIFF test audio"
@@ -434,12 +472,46 @@ class VoicePttTests(unittest.TestCase):
             self.assertGreater(peak, 0.15)
             self.assertLessEqual(peak, 0.160001)
 
+    def test_play_cue_returns_while_playback_is_still_running(self):
+        play_started = Event()
+        finish_playback = Event()
+        playback_lock = Lock()
+        samples = object()
+
+        def slow_play(*args, **kwargs):
+            play_started.set()
+            finish_playback.wait(timeout=5)
+
+        sounddevice = SimpleNamespace(play=Mock(side_effect=slow_play))
+        with (
+            patch.object(voice_ptt, "_PLAYBACK_LOCK", playback_lock),
+            patch.object(voice_ptt, "generate_tone", return_value=(samples, 24000)) as generate_tone,
+        ):
+            try:
+                voice_ptt._play_cue(sounddevice, "start")
+                self.assertTrue(play_started.wait(timeout=5))
+                self.assertTrue(playback_lock.locked())
+                voice_ptt._play_cue(sounddevice, "stop")
+            finally:
+                finish_playback.set()
+                released = playback_lock.acquire(timeout=5)
+                if released:
+                    playback_lock.release()
+
+            self.assertTrue(released)
+            generate_tone.assert_called_once_with(voice_ptt._CUE_FREQUENCIES["start"])
+            sounddevice.play.assert_called_once_with(samples, samplerate=24000, blocking=True)
+
     def test_parse_hotkey_spec_normalizes_supported_hotkeys(self):
         for spec, expected in (
             (" Right-Alt ", {"spec": "right_alt", "key_name": "alt_r", "modifiers": ()}),
             (" Ctrl-Shift Space ", {
                 "spec": "ctrl_shift_space", "key_name": "space", "modifiers": ("ctrl", "shift"),
             }),
+            (" Right Ctrl ", {"spec": "right_ctrl", "key_name": "ctrl_r", "modifiers": ()}),
+            (" Caps Lock ", {"spec": "caps_lock", "key_name": "caps_lock", "modifiers": ()}),
+            (" Mouse-X1 ", {"spec": "mouse_x1", "key_name": "f13", "modifiers": ()}),
+            (" Mouse-X2 ", {"spec": "mouse_x2", "key_name": "f14", "modifiers": ()}),
         ):
             with self.subTest(spec=spec):
                 self.assertEqual(voice_ptt.parse_hotkey_spec(spec), expected)
@@ -453,6 +525,10 @@ class VoicePttTests(unittest.TestCase):
             ("right_alt", (0xA5,)),
             ("f8", (0x77,)),
             ("ctrl_shift_space", (0xA2, 0xA0, 0x20)),
+            ("right_ctrl", (0xA3,)),
+            ("caps_lock", (0x14,)),
+            ("mouse_x1", (0x05,)),
+            ("mouse_x2", (0x06,)),
         ):
             with self.subTest(hotkey=hotkey):
                 spec = voice_ptt.parse_hotkey_spec(hotkey)
@@ -469,6 +545,13 @@ class VoicePttTests(unittest.TestCase):
                     self.assertTrue(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
                 states[held_keys[0]] = 0x0001
                 self.assertFalse(voice_ptt.is_win32_hotkey_active(spec, get_key_state))
+
+    def test_mouse_hotkeys_resolve_without_pynput_function_keys(self):
+        keyboard = SimpleNamespace(Key=SimpleNamespace())
+        for hotkey, vk in (("mouse_x1", 0x05), ("mouse_x2", 0x06)):
+            with self.subTest(hotkey=hotkey):
+                spec = voice_ptt.parse_hotkey_spec(hotkey)
+                self.assertEqual(voice_ptt._resolve_hotkey(keyboard, spec), (set(), (), {vk}))
 
     def test_right_alt_matches_pynput_alt_gr_and_virtual_key(self):
         keyboard = SimpleNamespace(Key=SimpleNamespace(alt_r=object(), alt_gr=object()))

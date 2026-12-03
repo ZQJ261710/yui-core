@@ -1,9 +1,11 @@
-﻿import os
+﻿import json
+import os
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,26 @@ from brain.webui_store import (
 )
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MANAGED_SCRIPT_MARKERS = (
+    "windows_probe.py",
+    "voice_ptt.py",
+    "dsh_pet_bridge.py",
+    "voice_discord\\bot.py",
+    "voice_discord/bot.py",
+)
+
+
+def _terminate_process_tree(pid: int) -> None:
+    """Terminate a process and all child processes on Windows."""
+    if pid <= 0 or os.name != "nt":
+        return
+    subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        text=True,
+        creationflags=CREATE_NO_WINDOW,
+        timeout=10,
+    )
 
 
 class ManagedService:
@@ -160,12 +182,18 @@ class ProcessManager:
             proc = svc.proc
             if proc and proc.poll() is None:
                 self.add_log(name, f"[MANAGER] 正在停止 (PID={proc.pid})...")
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    self.add_log(name, "[MANAGER] 进程超时，已强制结束")
+                if os.name == "nt":
+                    with suppress(Exception):
+                        _terminate_process_tree(proc.pid)
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        self.add_log(name, "[MANAGER] 进程超时，已强制结束")
+                with suppress(Exception):
+                    proc.wait(timeout=2)
             svc.proc = None
             svc.started_at = None
             return self.get_service_status(name)
@@ -175,7 +203,63 @@ class ProcessManager:
         time.sleep(0.3)
         return self.start(name)
 
+    def cleanup_orphan_services(self) -> int:
+        """Clean up stale untracked yui-core service processes left by earlier wrapper exits."""
+        if os.name != "nt":
+            return 0
+        with self._lock:
+            tracked_pids = {
+                svc.proc.pid for svc in self._services.values() if svc.proc is not None and svc.running
+            }
+        ps_cmd = (
+            "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+            "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+        )
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW,
+            timeout=10,
+        )
+        raw = (result.stdout or "").strip()
+        if result.returncode != 0 or not raw:
+            return 0
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return 0
+        rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+        project_marker = str(PROJECT_ROOT).casefold()
+        killed = 0
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cmd = str(row.get("CommandLine") or "")
+            cmd_lower = cmd.casefold()
+            if project_marker not in cmd_lower:
+                continue
+            if not any(marker.casefold() in cmd_lower for marker in _MANAGED_SCRIPT_MARKERS):
+                continue
+            pid = row.get("ProcessId")
+            ppid = row.get("ParentProcessId")
+            if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+                continue
+            if pid in tracked_pids or (isinstance(ppid, int) and ppid in tracked_pids):
+                continue
+            with suppress(Exception):
+                _terminate_process_tree(pid)
+                killed += 1
+        if killed:
+            self.add_log("brain", f"[MANAGER] 已清理 {killed} 个遗留后台子进程")
+        return killed
+
     def auto_start_enabled(self) -> None:
+        if "unittest" not in sys.modules:
+            with suppress(Exception):
+                self.cleanup_orphan_services()
         cfg = load_config()
         self.add_log("brain", "[MANAGER] WebUI 管理核心已就绪")
         if cfg.get("probe", {}).get("auto_start", True):

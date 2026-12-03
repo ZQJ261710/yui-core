@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import wave
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -247,20 +248,34 @@ async def transcribe_audio(
     voice_cfg = cfg.get("voice") or {}
     tts_cfg = cfg.get("tts") or {}
     llm_cfg = cfg.get("llm") or {}
+    configured_provider = (voice_cfg.get("stt_provider") or "auto").strip().lower()
     provider = _resolve_stt_provider(voice_cfg, tts_cfg, llm_cfg)
     lang = (language if language is not None else voice_cfg.get("stt_language", "zh")).strip()
-    if provider == "windows":
-        model = "windows-system-speech"
-        text = await transcribe_with_windows_speech(audio_bytes, mime_type, lang)
-    elif provider == "gemini":
-        api_key = voice_cfg.get("gemini_api_key") or tts_cfg.get("gemini_api_key") or ""
-        model = voice_cfg.get("gemini_model") or DEFAULT_GEMINI_STT_MODEL
-        text = await transcribe_with_gemini(audio_bytes, mime_type, model, api_key, lang)
-    else:
-        api_key = voice_cfg.get("stt_api_key") or llm_cfg.get("api_key") or ""
-        base_url = voice_cfg.get("stt_base_url") or llm_cfg.get("base_url") or ""
-        model = voice_cfg.get("stt_model") or DEFAULT_OPENAI_STT_MODEL
-        text = await transcribe_with_openai(
-            audio_bytes, mime_type, filename, base_url, api_key, model, lang
-        )
-    return {"text": text, "provider": provider, "model": model}
+    if provider in ("gemini", "openai"):
+        try:
+            if provider == "gemini":
+                api_key = voice_cfg.get("gemini_api_key") or tts_cfg.get("gemini_api_key") or ""
+                model = voice_cfg.get("gemini_model") or DEFAULT_GEMINI_STT_MODEL
+                text = await transcribe_with_gemini(audio_bytes, mime_type, model, api_key, lang)
+            else:
+                api_key = voice_cfg.get("stt_api_key") or llm_cfg.get("api_key") or ""
+                base_url = voice_cfg.get("stt_base_url") or llm_cfg.get("base_url") or ""
+                model = voice_cfg.get("stt_model") or DEFAULT_OPENAI_STT_MODEL
+                text = await transcribe_with_openai(
+                    audio_bytes, mime_type, filename, base_url, api_key, model, lang
+                )
+        except Exception as exc:
+            if configured_provider != "auto" or os.name != "nt":
+                raise
+            with suppress(Exception):
+                from brain.process_manager import process_manager
+
+                process_manager.add_log(
+                    "brain",
+                    f"[STT WARN] {provider} 识别失败 ({type(exc).__name__})，已自动回退到 Windows 本机语音识别",
+                )
+        else:
+            return {"text": text, "provider": provider, "model": model}
+
+    text = await transcribe_with_windows_speech(audio_bytes, mime_type, lang)
+    return {"text": text, "provider": "windows", "model": "windows-system-speech"}

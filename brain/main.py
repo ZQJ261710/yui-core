@@ -129,6 +129,12 @@ async def lifespan(_: FastAPI):
             await proactive_task
         with suppress(asyncio.CancelledError):
             await reminder_task
+        with suppress(Exception):
+            process_manager.stop_all()
+        with suppress(Exception):
+            from brain.tunnel_manager import tunnel_manager
+
+            tunnel_manager.stop()
 
 
 app = FastAPI(title="Yui-Core Brain", version="0.1.0", lifespan=lifespan)

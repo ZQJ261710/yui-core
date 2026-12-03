@@ -12,6 +12,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
+from functools import cache
 from typing import Any
 
 import requests
@@ -24,6 +25,10 @@ _HOTKEYS = {
     "scroll_lock": ("scroll_lock", ()),
     "pause": ("pause", ()),
     "ctrl_shift_space": ("space", ("ctrl", "shift")),
+    "right_ctrl": ("ctrl_r", ()),
+    "caps_lock": ("caps_lock", ()),
+    "mouse_x1": ("f13", ()),
+    "mouse_x2": ("f14", ()),
 }
 _WIN32_HOTKEY_VKS = {
     "right_alt": ((0xA5,),),
@@ -32,6 +37,10 @@ _WIN32_HOTKEY_VKS = {
     "scroll_lock": ((0x91,),),
     "pause": ((0x13,),),
     "ctrl_shift_space": ((0x11, 0xA2, 0xA3), (0x10, 0xA0, 0xA1), (0x20,)),
+    "right_ctrl": ((0xA3,),),
+    "caps_lock": ((0x14,),),
+    "mouse_x1": ((0x05,),),
+    "mouse_x2": ((0x06,),),
 }
 _MAX_SECONDS = 30
 _MIN_SECONDS = 0.35
@@ -84,14 +93,21 @@ def generate_tone(
 
 
 def _play_cue(sounddevice: Any, kind: str) -> None:
-    # Keep hotkey handling responsive while a spoken reply owns playback.
+    # Reserve playback before starting the thread so overlapping cues are dropped.
     if not _PLAYBACK_LOCK.acquire(blocking=False):
         return
+
+    def play() -> None:
+        try:
+            with suppress(Exception):
+                samples, rate = generate_tone(_CUE_FREQUENCIES[kind])
+                sounddevice.play(samples, samplerate=rate, blocking=True)
+        finally:
+            _PLAYBACK_LOCK.release()
+
     try:
-        with suppress(Exception):
-            samples, rate = generate_tone(_CUE_FREQUENCIES[kind])
-            sounddevice.play(samples, samplerate=rate, blocking=True)
-    finally:
+        threading.Thread(target=play, name="ptt-audio-cue", daemon=True).start()
+    except Exception:
         _PLAYBACK_LOCK.release()
 
 
@@ -103,13 +119,21 @@ def parse_hotkey_spec(spec: str) -> dict[str, Any]:
     return {"spec": normalized, "key_name": key_name, "modifiers": modifiers}
 
 
+@cache
+def _win32_get_async_key_state() -> Any:
+    import ctypes
+
+    get_async_key_state = ctypes.windll.user32.GetAsyncKeyState
+    get_async_key_state.argtypes = [ctypes.c_int]
+    get_async_key_state.restype = ctypes.c_short
+    return get_async_key_state
+
+
 def is_win32_hotkey_active(spec: dict[str, Any], get_async_key_state: Any | None = None) -> bool:
     """Return whether each virtual-key group contains a currently held key."""
     groups = _WIN32_HOTKEY_VKS[spec["spec"]]
     if get_async_key_state is None:
-        import ctypes
-
-        get_async_key_state = ctypes.windll.user32.GetAsyncKeyState
+        get_async_key_state = _win32_get_async_key_state()
     return all(any(int(get_async_key_state(vk)) & 0x8000 for vk in group) for group in groups)
 
 
@@ -190,6 +214,11 @@ def send_voice_clip(
         data={"source": "ptt", "include_tts": "true" if include_tts else "false"},
         timeout=timeout,
     )
+    if not response.ok:
+        with suppress(ValueError):
+            payload = response.json()
+            if isinstance(payload, dict) and payload.get("detail") is not None:
+                raise RuntimeError(f"HTTP {response.status_code}: {payload['detail']}")
     response.raise_for_status()
     return response.json()
 
@@ -207,13 +236,15 @@ def fetch_tts_audio(brain_url: str, text: str, timeout: float = 30.0) -> tuple[b
 def _resolve_hotkey(
     keyboard: Any, spec: dict[str, Any]
 ) -> tuple[set[Any], tuple[set[Any], ...], set[int]]:
-    targets = {getattr(keyboard.Key, spec["key_name"])}
+    target = getattr(keyboard.Key, spec["key_name"], None)
+    targets = {target} if target is not None else set()
     target_vks: set[int] = set()
     if spec["spec"] == "right_alt":
         alt_gr = getattr(keyboard.Key, "alt_gr", None)
         if alt_gr is not None:
             targets.add(alt_gr)
-        target_vks.update(_WIN32_HOTKEY_VKS["right_alt"][0])
+    if target is None or spec["spec"] == "right_alt":
+        target_vks.update(_WIN32_HOTKEY_VKS[spec["spec"]][-1])
     modifiers = tuple(
         {getattr(keyboard.Key, name + suffix) for suffix in ("", "_l", "_r")}
         for name in spec["modifiers"]
@@ -356,15 +387,16 @@ def run_ptt_loop(brain_url: str | None = None, hotkey: str | None = None) -> int
             return
         if discard:
             return
+        captured_sec = sum(map(len, frames)) / (active_capture_rate * 2)
         if not frames and elapsed >= _MIN_SECONDS:
             print("[PTT ERROR] 未采集到麦克风音频", flush=True)
             _play_cue(sounddevice, "error")
-        elif min(elapsed, sum(map(len, frames)) / (active_capture_rate * 2)) < _MIN_SECONDS:
+        elif min(elapsed, captured_sec) < _MIN_SECONDS:
             print("[PTT] 按键时间过短，已跳过", flush=True)
             _play_cue(sounddevice, "error")
         else:
             _play_cue(sounddevice, "stop")
-            print("[PTT] ⏳ 正在识别并生成回复…", flush=True)
+            print(f"[PTT] ⏳ 已录音 {captured_sec:.1f}s，正在识别并生成回复…", flush=True)
             clips.put((frames, active_capture_rate))
 
     worker = threading.Thread(target=process_clips, name="ptt-voice-worker", daemon=True)
