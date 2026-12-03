@@ -1,7 +1,10 @@
 import asyncio
+import base64
+import uuid
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
-from typing import Literal, Optional
+from pathlib import Path
+from typing import Any, Literal, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
@@ -12,10 +15,12 @@ load_dotenv()
 from brain import (
     chat_store,
     db,
+    emotion_engine,
     life_engine,
     llm,
     memory_engine,
     pc_agent,
+    pc_tools,
     reminder_engine,
     time_utils,
 )
@@ -77,6 +82,7 @@ async def _reminder_scheduler_loop() -> None:
 async def lifespan(_: FastAPI):
     db.init_db()
     chat_store.init_chat_db()
+    emotion_engine.init_emotion_db()
     life_engine.init_life_db()
     memory_engine.init_memory_db()
     pc_agent.init_agent_db()
@@ -128,10 +134,17 @@ class GreetPayload(BaseModel):
     force: bool = False
 
 
+class UserImageAttachment(BaseModel):
+    data_b64: str
+    mime_type: str = "image/png"
+    filename: str = "image.png"
+
+
 class ChatPayload(BaseModel):
-    message: str
+    message: str = ""
     source: str = "webui"
     channel_name: str = ""
+    images: list[UserImageAttachment] = []
 
 
 @app.get("/health")
@@ -204,6 +217,9 @@ def voice_greet(payload: GreetPayload):
     history = chat_store.get_recent_messages(limit=20)
     last_msg = history[-1] if history else None
     now_loc = time_utils.now_local()
+    active_persona = get_active_persona()
+    emotion_state = emotion_engine.get_emotion_state(active_persona["id"], now=now_loc)
+    emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
 
     life_state, life_events = life_engine.ensure_life_up_to_date(
         force=False,
@@ -220,7 +236,6 @@ def voice_greet(payload: GreetPayload):
     memory_context = ""
     mem_cfg = get_memory_config()
     if mem_cfg["enabled"]:
-        active_persona = get_active_persona()
         query_parts = [summary or "", payload.channel_name]
         for item in history[-2:]:
             if item.get("content"):
@@ -244,6 +259,7 @@ def voice_greet(payload: GreetPayload):
         time_context=time_context,
         life_context=life_context,
         memory_context=memory_context,
+        emotion_context=emotion_context,
     )
     db.update_last_greeted(ts)
 
@@ -260,14 +276,80 @@ def voice_greet(payload: GreetPayload):
     return {"should_speak": False, "reason": "empty", "text": ""}
 
 
+def _save_user_images(
+    images: list[UserImageAttachment],
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    mime_extensions = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "image/gif": ".gif",
+    }
+    extension_mimes = {ext: mime for mime, ext in mime_extensions.items()}
+    extension_mimes[".jpeg"] = "image/jpeg"
+    max_bytes = 10 * 1024 * 1024
+    max_encoded_length = 4 * ((max_bytes + 2) // 3)
+    validated_images: list[tuple[str, str, bytes]] = []
+
+    for image in images[:4]:
+        mime_type = image.mime_type.split(";", 1)[0].strip().lower()
+        if mime_type == "image/jpg":
+            mime_type = "image/jpeg"
+        if mime_type not in mime_extensions:
+            mime_type = extension_mimes.get(Path(image.filename).suffix.lower(), "")
+        if not mime_type:
+            raise ValueError("不支持的图片类型")
+
+        clean_b64 = image.data_b64.strip()
+        if len(clean_b64) > max_encoded_length:
+            raise ValueError("单张图片不能超过 10 MiB")
+        try:
+            data = base64.b64decode(clean_b64, validate=True)
+        except ValueError as exc:
+            raise ValueError("图片 Base64 编码无效") from exc
+        if not data:
+            raise ValueError("图片数据不能为空")
+        if len(data) > max_bytes:
+            raise ValueError("单张图片不能超过 10 MiB")
+        validated_images.append((mime_type, clean_b64, data))
+
+    llm_images: list[dict[str, str]] = []
+    saved_attachments: list[dict[str, Any]] = []
+    if validated_images:
+        pc_tools.SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    for mime_type, clean_b64, data in validated_images:
+        ext = mime_extensions[mime_type]
+        path = pc_tools.SCREENSHOT_DIR / f"upload_{uuid.uuid4().hex}{ext}"
+        path.write_bytes(data)
+        llm_images.append({"mime_type": mime_type, "data_b64": clean_b64})
+        saved_attachments.append({
+            "type": "image",
+            "path": str(path),
+            "filename": path.name,
+            "url": f"/api/agent/screenshots/{path.name}",
+        })
+    return llm_images, saved_attachments
+
+
 @app.post("/chat")
 def chat_endpoint(payload: ChatPayload):
+    try:
+        llm_images, saved_attachments = _save_user_images(payload.images)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     user_text = payload.message.strip()
-    if not user_text:
+    if not user_text and not llm_images:
         raise HTTPException(status_code=400, detail="消息不能为空")
+    if not user_text:
+        user_text = "（发送了图片）"
+    user_meta = {"attachments": saved_attachments} if saved_attachments else {}
 
     proactive_engine.on_user_message()
     history = chat_store.get_recent_messages(limit=20)
+    now_loc = time_utils.now_local()
+    active_persona = get_active_persona()
+    emotion_state = emotion_engine.on_user_message(active_persona["id"], user_text, now=now_loc)
 
     # Check if user is replying to approve or reject a pending high-risk PC action
     confirm_intent = pc_agent.parse_confirmation_intent(user_text)
@@ -311,7 +393,9 @@ def chat_endpoint(payload: ChatPayload):
             bot_meta: dict = {"tool_trace": tool_trace}
             if attachments:
                 bot_meta["attachments"] = attachments
-            user_msg = chat_store.add_message("user", user_text, source=payload.source)
+            user_msg = chat_store.add_message(
+                "user", user_text, source=payload.source, meta=user_meta or None
+            )
             bot_msg = chat_store.add_message("assistant", reply, source=payload.source, meta=bot_meta)
             process_manager.add_log("brain", f"[CHAT:{payload.source}] 你: {user_text}")
             process_manager.add_log("brain", f"[CHAT:{payload.source}] AI: {reply}")
@@ -330,7 +414,7 @@ def chat_endpoint(payload: ChatPayload):
     summary = latest_mem["content"] if latest_mem else None
     recent_logs = db.get_recent_activities(minutes=30)
     last_msg = history[-1] if history else None
-    now_loc = time_utils.now_local()
+    emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
 
     life_state, life_events = life_engine.ensure_life_up_to_date(
         force=False,
@@ -347,7 +431,6 @@ def chat_endpoint(payload: ChatPayload):
     memory_context = ""
     mem_cfg = get_memory_config()
     if mem_cfg["enabled"]:
-        active_persona = get_active_persona()
         recall_query = user_text
         if len(user_text) < 12:
             prev_user = next(
@@ -379,10 +462,12 @@ def chat_endpoint(payload: ChatPayload):
             time_context=time_context,
             life_context=life_context,
             memory_context=memory_context,
+            emotion_context=emotion_context,
             tools=active_tools,
             tool_executor=lambda name, args: pc_agent.handle_tool_call(
                 name, args, source=payload.source
             ),
+            user_images=llm_images,
         )
     except Exception as exc:
         process_manager.add_log("brain", f"[CHAT ERROR] {exc}")
@@ -404,7 +489,9 @@ def chat_endpoint(payload: ChatPayload):
     if tool_trace:
         bot_meta["tool_trace"] = tool_trace
 
-    user_msg = chat_store.add_message("user", user_text, source=payload.source)
+    user_msg = chat_store.add_message(
+        "user", user_text, source=payload.source, meta=user_meta or None
+    )
     bot_msg = chat_store.add_message(
         "assistant", reply, source=payload.source, meta=bot_meta or None
     )

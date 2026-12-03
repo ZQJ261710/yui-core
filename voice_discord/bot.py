@@ -1,5 +1,6 @@
 import asyncio
 import atexit
+import base64
 import ctypes
 import ctypes.wintypes as wintypes
 import io
@@ -48,6 +49,15 @@ DISCORD_PROACTIVE_TEXT = _env_flag("DISCORD_PROACTIVE_TEXT", True)
 DISCORD_PROACTIVE_VOICE = _env_flag("DISCORD_PROACTIVE_VOICE", True)
 PROACTIVE_SOURCES = {"proactive", "screen_watch", "reminder"}
 SCREENSHOT_DIR = Path(__file__).resolve().parents[1] / "data" / "screenshots"
+MAX_CHAT_IMAGES = 4
+MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
+_IMAGE_EXT_TO_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 TTS_VOICE = os.getenv("TTS_VOICE", "").strip() or "zh-CN-XiaoyiNeural"
 TTS_PROVIDER = os.getenv("TTS_PROVIDER", "edge").strip().lower()
 if TTS_PROVIDER not in {"edge", "gemini"}:
@@ -433,12 +443,49 @@ async def fetch_greeting(channel_name: str, force: bool = False) -> dict:
         return resp.json()
 
 
-async def fetch_chat_reply(message_text: str, channel_name: str = "") -> dict:
+async def extract_image_attachments(attachments) -> list[dict[str, str]]:
+    images: list[dict[str, str]] = []
+    for att in attachments or ():
+        filename = getattr(att, "filename", "") or ""
+        content_type = getattr(att, "content_type", "") or ""
+        mime_type = content_type.split(";", 1)[0].strip().lower()
+        if mime_type == "image/jpg":
+            mime_type = "image/jpeg"
+        if mime_type not in _IMAGE_EXT_TO_MIME.values():
+            mime_type = _IMAGE_EXT_TO_MIME.get(Path(filename).suffix.lower(), "")
+        if not mime_type or getattr(att, "size", 0) > MAX_CHAT_IMAGE_BYTES:
+            continue
+
+        try:
+            raw = await att.read()
+        except Exception as exc:
+            print(f"[CHAT WARN] 读取图片附件 {filename!r} 失败: {exc}")
+            continue
+        if not raw or len(raw) > MAX_CHAT_IMAGE_BYTES:
+            continue
+
+        images.append({
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+            "mime_type": mime_type,
+            "filename": filename or "image.png",
+        })
+        if len(images) >= MAX_CHAT_IMAGES:
+            break
+    return images
+
+
+async def fetch_chat_reply(
+    message_text: str,
+    channel_name: str = "",
+    images: list[dict[str, str]] | None = None,
+) -> dict:
     payload = {
         "message": message_text,
         "source": "discord",
         "channel_name": channel_name,
     }
+    if images:
+        payload["images"] = images
     async with httpx.AsyncClient(timeout=120.0) as client:
         resp = await client.post(f"{BRAIN_BASE_URL}/chat", json=payload)
         resp.raise_for_status()
@@ -690,29 +737,33 @@ async def on_message(message: discord.Message):
     is_dm = isinstance(message.channel, discord.DMChannel)
     is_dedicated_channel = message.channel.id in CHAT_CHANNEL_IDS
     is_mentioned = bot.user in message.mentions
-    is_reply_to_bot = False
-    if message.reference and message.reference.resolved:
-        ref = message.reference.resolved
-        if isinstance(ref, discord.Message) and ref.author.id == bot.user.id:
-            is_reply_to_bot = True
+    ref = message.reference.resolved if message.reference else None
+    is_reply_to_bot = isinstance(ref, discord.Message) and ref.author.id == bot.user.id
 
     if not (is_dm or is_dedicated_channel or is_mentioned or is_reply_to_bot):
         await bot.process_commands(message)
         return
 
     clean_text = re.sub(rf"<@!?{bot.user.id}>", "", raw_content).strip()
+    images = await extract_image_attachments(message.attachments)
+    if not images and isinstance(ref, discord.Message):
+        images = await extract_image_attachments(ref.attachments)
+
     if not clean_text:
-        if is_mentioned:
+        if images:
+            clean_text = "（发来一张图片）" if len(images) == 1 else f"（发来 {len(images)} 张图片）"
+        elif is_mentioned:
             clean_text = "（轻轻戳了你一下）"
         else:
             return
 
     channel_name = "私信" if is_dm else getattr(message.channel, "name", "文字频道")
-    print(f"[CHAT IN] ({channel_name}) {clean_text}")
+    image_note = f" (+{len(images)} 图)" if images else ""
+    print(f"[CHAT IN] ({channel_name}) {clean_text}{image_note}")
 
     try:
         async with message.channel.typing():
-            data = await fetch_chat_reply(clean_text, channel_name=channel_name)
+            data = await fetch_chat_reply(clean_text, channel_name=channel_name, images=images or None)
     except Exception as exc:
         err_detail = str(exc).strip() or type(exc).__name__
         print(f"[CHAT ERROR] {err_detail!r}")

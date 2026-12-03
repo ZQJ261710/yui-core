@@ -3,11 +3,12 @@ import time
 import uuid
 from copy import deepcopy
 from datetime import datetime
+from datetime import time as clock_time
 from pathlib import Path
 from typing import Any
 
-from brain import chat_store, db, life_engine, llm, memory_engine, pc_tools, screen_watcher
-from brain import time_utils, webui_store
+from brain import chat_store, db, emotion_engine, life_engine, llm, memory_engine, pc_tools
+from brain import screen_watcher, time_utils, webui_store
 from brain.process_manager import process_manager
 
 
@@ -118,40 +119,48 @@ class ProactiveEngine:
     def _select_trigger_locked(
         self, cfg: dict[str, Any], scene: str, window_dwell: float,
         scene_dwell: float, scene_started_at: float | None, quiet_sec: float, now: float,
+        now_loc: datetime, emotion: dict[str, Any],
     ) -> str:
         triggers = cfg["triggers"]
         min_dwell = cfg["dwell_sec"]
-        min_sustained_dwell = max(min_dwell, 60)
         if triggers["returned_pc"] and self._pending_return_away_sec >= 300:
             return "returned_pc"
+        # A long scene can span multiple windows, including different code projects.
+        if window_dwell < min_dwell:
+            return ""
         if (
             triggers["activity_shift"]
             and self._pending_shift
             and now - self._pending_shift["at"] <= 180
-            and window_dwell >= min_dwell
         ):
             return "activity_shift"
         if (
             triggers["deep_focus"]
-            and scene_dwell >= 2700
+            and scene_dwell >= 1800
             and scene in ("coding", "gaming")
             and self._deep_focus_notified_at != scene_started_at
         ):
             return "deep_focus"
         if (
             triggers["scene_interest"]
-            and scene in ("gaming", "video")
-            and scene_dwell >= min_sustained_dwell
             and scene != self._last_scene_interest_scene
+            and (
+                (scene in ("gaming", "video") and scene_dwell >= min_dwell)
+                or (scene == "browsing" and scene_dwell >= max(min_dwell, 90))
+            )
         ):
             return "scene_interest"
-        if (
-            triggers["idle_impulse"]
-            and quiet_sec >= max(cfg["min_cooldown_sec"] * 2, 1800)
-            and scene_dwell >= min_sustained_dwell
-            and window_dwell >= min_sustained_dwell
-        ):
-            return "idle_impulse"
+        if triggers.get("idle_impulse", True) and scene_dwell >= min_dwell:
+            cooldown = cfg["min_cooldown_sec"]
+            if (
+                clock_time(0, 30) <= now_loc.time() < clock_time(5)
+                and emotion["energy"] <= 42
+                and quiet_sec >= cooldown
+            ):
+                return "late_night_care"
+            idle_threshold = 420 if emotion["loneliness"] >= 55 else max(cooldown, 600)
+            if quiet_sec >= idle_threshold:
+                return "idle_impulse"
         return ""
 
     @staticmethod
@@ -211,8 +220,13 @@ class ProactiveEngine:
             if not force:
                 if last_chat is not None and now - last_chat < cfg["min_silence_after_chat_sec"]:
                     return {"ok": False, "reason": "recent_chat"}
+                elapsed_since_last = (
+                    now - self._last_proactive_at if self._last_proactive_at is not None else 0
+                )
                 if self._consecutive_unanswered >= cfg["max_unanswered"]:
-                    return {"ok": False, "reason": "unanswered_backoff"}
+                    if elapsed_since_last <= max(cfg["min_cooldown_sec"] * 2, 1800):
+                        return {"ok": False, "reason": "unanswered_backoff"}
+                    self._consecutive_unanswered = max(0, cfg["max_unanswered"] - 1)
                 if screen_cooldown or self._cooldown_remaining_locked(now, cfg["min_cooldown_sec"]):
                     return {"ok": False, "reason": "cooldown"}
 
@@ -235,8 +249,17 @@ class ProactiveEngine:
             if immune and not force:
                 return {"ok": False, "reason": "self_immune"}
 
+            now_loc = time_utils.now_local()
+            try:
+                active_persona = webui_store.get_active_persona()
+                emotion_state = emotion_engine.get_emotion_state(active_persona["id"], now=now_loc)
+            except Exception as exc:
+                process_manager.add_log("brain", f"[PROACTIVE WARN] Emotion state: {type(exc).__name__}")
+                return {"ok": False, "reason": "error"}
+
             trigger = trigger_override or self._select_trigger_locked(
                 cfg, scene, window_dwell, scene_dwell, scene_started_at, quiet_sec, now,
+                now_loc, emotion_state,
             )
             if not trigger and not force:
                 return {"ok": False, "reason": "dwell"}
@@ -258,7 +281,6 @@ class ProactiveEngine:
 
             history = chat_store.get_recent_messages(limit=16)
             state = db.get_user_state()
-            now_loc = time_utils.now_local()
             latest_mem = db.get_latest_short_term_memory(minutes=120)
             recent_logs = db.get_recent_activities(minutes=45)
             activity_summary = latest_mem["content"] if latest_mem else llm._format_logs_natural(recent_logs, limit=4)
@@ -268,6 +290,7 @@ class ProactiveEngine:
             )
             life_context = life_engine.format_life_context_block(life_state, life_events, now_loc)
             memory_context = self._recall_memory(f"{title} {activity_summary}", now_loc)
+            emotion_context = emotion_engine.format_emotion_context_block(emotion_state, now_loc)
 
             activity_details = [activity_summary]
             if shift:
@@ -300,6 +323,7 @@ class ProactiveEngine:
                 time_context=time_context,
                 life_context=life_context,
                 memory_context=memory_context,
+                emotion_context=emotion_context,
                 image_path=image_path,
                 force=force,
             )
@@ -314,6 +338,7 @@ class ProactiveEngine:
             meta = {
                 "process_name": proc, "window_title": title, "scene": scene,
                 "trigger": trigger, "topic_tag": result["topic_tag"], "attachments": attachments,
+                "emotion_label": emotion_state["emotion_label"],
             }
             msg = result["message"]
             with self._lock:
@@ -347,6 +372,15 @@ class ProactiveEngine:
                         "topic_tag": result["topic_tag"],
                     }
                 self._consecutive_unanswered += 1
+                if result["should_speak"] and self._consecutive_unanswered >= 2:
+                    try:
+                        emotion_engine.on_proactive_unanswered(
+                            active_persona["id"], self._consecutive_unanswered, now=now_loc,
+                        )
+                    except Exception as exc:
+                        process_manager.add_log(
+                            "brain", f"[PROACTIVE WARN] Emotion update: {type(exc).__name__}",
+                        )
                 self._last_topic_tag = result["topic_tag"]
                 if trigger == "returned_pc" and self._return_generation == return_generation:
                     self._pending_return_away_sec = 0

@@ -1,11 +1,13 @@
 import gc
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch, sentinel
 
-from brain import chat_store, db, llm, main, pc_tools, proactive_engine, token_tracker, webui_store
+from brain import chat_store, db, emotion_engine, llm, main, pc_tools, proactive_engine
+from brain import time_utils, token_tracker, webui_store
 from voice_discord import bot
 
 
@@ -77,7 +79,7 @@ class ProactiveEngineTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(lambda: (gc.collect(), temp.cleanup()))
         data = Path(temp.name)
-        # Life and memory tables also use db.DB_PATH through db.get_conn().
+        # Life, memory, and emotion tables use db.DB_PATH through db.get_conn().
         self.enterContext(patch.object(db, "DB_PATH", data / "yui.db"))
         self.enterContext(patch.object(chat_store, "CHAT_DB_PATH", data / "chat_history.db"))
         self.enterContext(patch.multiple(
@@ -88,6 +90,8 @@ class ProactiveEngineTests(unittest.TestCase):
         self.enterContext(patch.object(main.process_manager, "add_log"))
         self.enterContext(patch.object(llm, "has_api_key", return_value=True))
 
+        self.now_loc = datetime(2026, 12, 3, 14, tzinfo=timezone.utc)
+        self.enterContext(patch.object(time_utils, "now_local", side_effect=lambda: self.now_loc))
         self.now = 1000.0
         self.enterContext(patch.object(
             proactive_engine, "time", SimpleNamespace(monotonic=lambda: self.now),
@@ -107,7 +111,6 @@ class ProactiveEngineTests(unittest.TestCase):
             "proactive": {
                 "enabled": True,
                 "use_vision": False,
-                "dwell_sec": 30,
                 "min_cooldown_sec": 60,
                 "min_silence_after_chat_sec": 120,
                 "max_unanswered": 2,
@@ -121,6 +124,7 @@ class ProactiveEngineTests(unittest.TestCase):
         db.init_db()
 
     def test_dwell_and_activity_shift_trigger(self):
+        min_dwell = webui_store.get_proactive_config()["dwell_sec"]
         self.engine.on_heartbeat("Code.exe", "main.py")
         self.now += 5
         self.engine.on_heartbeat("chrome.exe", "YouTube")
@@ -138,7 +142,7 @@ class ProactiveEngineTests(unittest.TestCase):
         self.assertEqual(self.engine.evaluate_and_chime(force=False)["reason"], "dwell")
         self.now += 5
         self.engine.on_heartbeat("chrome.exe", "New tab | YouTube")
-        self.now += self.config["proactive"]["dwell_sec"] - 5
+        self.now += min_dwell - 5
         self.assertEqual(self.engine.evaluate_and_chime(force=False)["reason"], "dwell")
         self.now += 5
 
@@ -151,20 +155,22 @@ class ProactiveEngineTests(unittest.TestCase):
         self.assertEqual(self.generate_chime.call_args.kwargs["trigger_reason"], "activity_shift")
 
     def test_switching_coding_projects_does_not_trigger_a_chime(self):
-        self.config["proactive"]["triggers"]["idle_impulse"] = True
+        self.config["proactive"]["triggers"].update(deep_focus=True, idle_impulse=True)
         webui_store.save_config(self.config, sync_env=False)
         self.engine.on_heartbeat("Code.exe", "proj-A")
         self.now += 1800
         self.engine.on_heartbeat("Code.exe", "proj-B")
-        self.now += 59
+        self.assertEqual(self.engine.evaluate_and_chime(), {"ok": False, "reason": "dwell"})
+        self.now += webui_store.get_proactive_config()["dwell_sec"] - 1
 
         self.assertEqual(self.engine.evaluate_and_chime(), {"ok": False, "reason": "dwell"})
         self.generate_chime.assert_not_called()
         self.assertEqual(chat_store.get_recent_messages(), [])
 
     def test_scene_interest_chimes_once_during_the_same_video_scene(self):
+        min_dwell = webui_store.get_proactive_config()["dwell_sec"]
         self.engine.on_heartbeat("chrome.exe", "YouTube")
-        self.now += 59
+        self.now += min_dwell - 1
         self.assertEqual(self.engine.evaluate_and_chime(), {"ok": False, "reason": "dwell"})
         self.now += 1
 
@@ -179,12 +185,34 @@ class ProactiveEngineTests(unittest.TestCase):
         self.generate_chime.assert_called_once()
         self.assertEqual(len(chat_store.get_recent_messages()), 1)
 
+    def test_browsing_scene_interest_requires_scene_and_window_dwell(self):
+        min_dwell = webui_store.get_proactive_config()["dwell_sec"]
+        self.engine.on_heartbeat("chrome.exe", "First tab")
+        self.now += 89
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
+        self.engine.on_heartbeat("chrome.exe", "Second tab")
+        self.now += min_dwell - 1
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
+        self.now += 1
+
+        self.assertEqual(self.engine.evaluate_and_chime()["trigger"], "scene_interest")
+        self.generate_chime.assert_called_once()
+
+    def test_coding_never_triggers_scene_interest(self):
+        self.engine.on_heartbeat("Code.exe", "proj-A")
+        self.now += 90
+        self.engine.on_heartbeat("Code.exe", "proj-B")
+        self.now += webui_store.get_proactive_config()["dwell_sec"]
+
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
+        self.generate_chime.assert_not_called()
+
     def test_model_skip_writes_no_chat_message(self):
         self.generate_chime.return_value = {
             "should_speak": False, "topic_tag": "平淡切换", "message": "",
         }
         self.engine.on_heartbeat("chrome.exe", "YouTube")
-        self.now += 59
+        self.now += webui_store.get_proactive_config()["dwell_sec"] - 1
         self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
         self.now += 1
 
@@ -212,13 +240,15 @@ class ProactiveEngineTests(unittest.TestCase):
         self.generate_chime.return_value = {"should_speak": False, "topic_tag": "", "message": ""}
 
         self.engine.on_heartbeat("Code.exe", "main.py")
-        self.now += 2699
+        self.now += 1700
         self.engine.on_heartbeat("Code.exe", "other project")
+        self.now += 99
         self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
         self.now += 1
         self.assertEqual(self.engine.evaluate_and_chime()["trigger"], "deep_focus")
         self.now += config["min_cooldown_sec"]
         self.engine.on_heartbeat("Code.exe", "third project")
+        self.now += webui_store.get_proactive_config()["dwell_sec"]
         self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
         self.generate_chime.assert_called_once()
 
@@ -227,14 +257,45 @@ class ProactiveEngineTests(unittest.TestCase):
         config["triggers"]["idle_impulse"] = True
         config["min_cooldown_sec"] = 1000
         webui_store.save_config(self.config, sync_env=False)
-        self.engine.on_heartbeat("chrome.exe", "First tab")
-        self.now += 1999
+        self.engine.on_heartbeat("Code.exe", "proj-A")
+        self.now += 999
         self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
-        self.engine.on_heartbeat("chrome.exe", "Second tab")
-        self.now += 59
+        self.engine.on_heartbeat("Code.exe", "proj-B")
+        self.now += webui_store.get_proactive_config()["dwell_sec"] - 1
         self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
         self.now += 1
         self.assertEqual(self.engine.evaluate_and_chime()["trigger"], "idle_impulse")
+
+    def test_loneliness_allows_idle_impulse_after_seven_minutes(self):
+        self.config["proactive"]["triggers"]["idle_impulse"] = True
+        webui_store.save_config(self.config, sync_env=False)
+        persona_id = webui_store.get_active_persona()["id"]
+        emotion_engine.get_emotion_state(persona_id, self.now_loc - timedelta(hours=5))
+        self.engine.on_heartbeat("Code.exe", "main.py")
+        self.now += 419
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
+        self.now += 1
+
+        self.assertEqual(self.engine.evaluate_and_chime()["trigger"], "idle_impulse")
+
+    def test_low_energy_triggers_late_night_care(self):
+        config = self.config["proactive"]
+        config["triggers"]["idle_impulse"] = True
+        webui_store.save_config(self.config, sync_env=False)
+        self.now_loc = self.now_loc.replace(hour=4, minute=30)
+        persona_id = webui_store.get_active_persona()["id"]
+        emotion_engine.get_emotion_state(persona_id, self.now_loc - timedelta(hours=2))
+        self.engine.on_heartbeat("Code.exe", "main.py")
+        self.now += config["min_cooldown_sec"] - 1
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "dwell")
+        self.now += 1
+
+        result = self.engine.evaluate_and_chime()
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["trigger"], "late_night_care")
+        self.assertEqual(self.engine.evaluate_and_chime()["reason"], "cooldown")
+        self.generate_chime.assert_called_once()
 
     def test_chime_persists_message_backoff_and_resets_on_user_message(self):
         config = self.config["proactive"]
@@ -271,30 +332,74 @@ class ProactiveEngineTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.engine.get_status()["consecutive_unanswered"], 1)
 
-    def test_default_backoff_starts_after_one_unanswered_chime(self):
-        del self.config["proactive"]["max_unanswered"]
+    def test_proactive_defaults_and_frequency_presets(self):
+        self.config["proactive"] = {}
         webui_store.save_config(self.config, sync_env=False)
         config = webui_store.get_proactive_config()
-        self.assertEqual(config["max_unanswered"], 1)
+        self.assertEqual(config["frequency"], "balanced")
+        self.assertEqual(config["dwell_sec"], 45)
+        self.assertEqual(config["max_unanswered"], 2)
+        self.assertEqual(config["min_silence_after_chat_sec"], 180)
 
+        for frequency, cooldown in (("quiet", 1800), ("balanced", 600), ("lively", 240)):
+            with self.subTest(frequency=frequency):
+                self.config["proactive"]["frequency"] = frequency
+                webui_store.save_config(self.config, sync_env=False)
+                self.assertEqual(webui_store.get_proactive_config()["min_cooldown_sec"], cooldown)
+
+    def test_unanswered_backoff_recovers_after_extended_silence(self):
+        del self.config["proactive"]["max_unanswered"]
+        del self.config["proactive"]["min_cooldown_sec"]
+        webui_store.save_config(self.config, sync_env=False)
+        config = webui_store.get_proactive_config()
         self.engine.on_user_returned(300)
         self.assertTrue(self.engine.evaluate_and_chime()["ok"])
+        self.now += config["min_cooldown_sec"]
+        self.engine.on_user_returned(300)
+        self.assertTrue(self.engine.evaluate_and_chime()["ok"])
+
         self.engine.on_user_returned(300)
         expected = {"ok": False, "reason": "unanswered_backoff"}
         self.assertEqual(self.engine.evaluate_and_chime(), expected)
-        self.now += config["min_cooldown_sec"]
+        self.now += max(config["min_cooldown_sec"] * 2, 1800)
         self.assertEqual(self.engine.evaluate_and_chime(), expected)
-        self.generate_chime.assert_called_once()
+        self.assertEqual(self.generate_chime.call_count, 2)
 
-        self.engine.on_user_message()
-        self.now += config["min_silence_after_chat_sec"]
+        self.now += 1
+        result = self.engine.evaluate_and_chime()
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["trigger"], "returned_pc")
+        self.assertEqual(self.generate_chime.call_count, 3)
+        self.assertEqual(self.engine.get_status()["consecutive_unanswered"], config["max_unanswered"])
+
+    def test_two_unanswered_chimes_update_emotion_and_keep_prompt_label_in_history(self):
+        persona_id = webui_store.get_active_persona()["id"]
+        emotion_engine.get_emotion_state(persona_id, self.now_loc - timedelta(hours=5))
+        before = emotion_engine.get_emotion_state(persona_id, self.now_loc)
         self.engine.on_user_returned(300)
         self.assertTrue(self.engine.evaluate_and_chime()["ok"])
-        self.assertEqual(self.generate_chime.call_count, 2)
+        self.assertEqual(emotion_engine.get_emotion_state(persona_id, self.now_loc), before)
+        self.now += self.config["proactive"]["min_cooldown_sec"]
+        self.engine.on_user_returned(300)
+        self.assertTrue(self.engine.evaluate_and_chime()["ok"])
+
+        after = emotion_engine.get_emotion_state(persona_id, self.now_loc)
+        self.assertEqual(after["emotion_label"], "有点想你")
+        self.assertEqual(after["last_reason"], "刚才主动搭话没收到回复，有点被冷落")
+        self.assertAlmostEqual(after["loneliness"], before["loneliness"] + 24)
+        self.assertAlmostEqual(after["annoyance"], before["annoyance"] + 14)
+        self.assertAlmostEqual(after["mood_score"], before["mood_score"] - 10)
+        self.assertEqual(
+            self.generate_chime.call_args.kwargs["emotion_context"],
+            emotion_engine.format_emotion_context_block(before, self.now_loc),
+        )
+        message = chat_store.get_recent_messages()[-1]
+        self.assertEqual(message["meta"]["emotion_label"], before["emotion_label"])
 
     def test_sleep_mode_and_recent_chat_suppression_vs_force(self):
         self.engine.on_heartbeat("Code.exe", "main.py")
-        self.now += self.config["proactive"]["dwell_sec"]
+        self.now += webui_store.get_proactive_config()["dwell_sec"]
         screen_watch_config = self.config["probe"]["screen_watch"]
         screen_watch_config["sleep_mode"] = True
         webui_store.save_config(self.config, sync_env=False)

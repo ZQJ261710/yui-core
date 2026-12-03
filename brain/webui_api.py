@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from brain import (
     chat_store,
     db,
+    emotion_engine,
     life_engine,
     llm,
     memory_engine,
@@ -158,6 +159,7 @@ async def api_status():
             "events": life_events,
             "config": get_life_config(),
         },
+        "emotion": emotion_engine.get_emotion_state(active["id"]),
         "memory": {
             "stats": mem_stats,
             "config": mem_cfg,
@@ -285,6 +287,14 @@ async def api_life_reset():
     life_engine.clear_life_state(active["id"])
     process_manager.add_log("brain", f"[LIFE] 已重置人设「{active['name']}」的今日生活状态")
     return {"ok": True}
+
+
+@router.post("/emotion/reset")
+async def api_emotion_reset():
+    active = get_active_persona()
+    emotion_engine.reset_emotion_state(active["id"])
+    process_manager.add_log("brain", f"[EMOTION] 已安抚重置人设「{active['name']}」的情绪状态")
+    return {"ok": True, "emotion": emotion_engine.get_emotion_state(active["id"])}
 
 
 @router.get("/memories")
