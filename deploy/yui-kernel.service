@@ -1,0 +1,29 @@
+[Unit]
+Description=Yui-Core v2 Headless Companion Kernel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=yui
+Group=yui
+WorkingDirectory=/opt/yui-core
+EnvironmentFile=/opt/yui-core/.env.kernel
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/opt/yui-core/.venv/bin/python -m uvicorn kernel.app:app --host 127.0.0.1 --port 8100 --workers 1 --proxy-headers --timeout-keep-alive 30
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+# 1GB VPS Memory & Security Guardrails
+MemoryHigh=180M
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/yui-core/data
+
+[Install]
+WantedBy=multi-user.target

@@ -8,6 +8,7 @@ venv/
 .env
 .env.*
 !/.env.example
+!/.env.kernel.example
 !/data/
 /data/**
 # Track model manifests, textures, and Cubism binaries used by the web page.
@@ -22,6 +23,8 @@ venv/
 !/data/live2d/models/*/runtime/**/*.png
 *.db
 *.sqlite3
+*.db-wal
+*.db-shm
 
 # Temp audio files
 *.mp3
