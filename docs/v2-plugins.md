@@ -99,8 +99,9 @@ YUI_ENABLED_PLUGINS=weather,web_search,market,hello_plugin
 
 ### 3.3 本地验证
 
-新增或修改插件后，建议运行工具/插件专项测试与 AST 隔离检查：
+新增或修改插件后，建议运行工具/插件专项测试与全套验证：
 
 ```bash
 python -m unittest tests.v2_kernel.test_platform_isolation tests.v2_kernel.test_tools_and_plugins -v
+python -m unittest discover -s tests -v
 ```
