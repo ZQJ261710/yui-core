@@ -63,6 +63,8 @@ class HabitatService:
         latest_event: Optional[dict[str, Any]] = None,
         weather_summary: str = "",
         now: Optional[datetime] = None,
+        desktop_max_age_sec: float = 1800.0,
+        other_max_age_sec: float = 10800.0,
     ) -> dict[str, Any]:
         profile = self._repo.get_or_create_profile(
             user_id,
@@ -70,8 +72,9 @@ class HabitatService:
             default_timezone=self._config.timezone,
         )
         tz_name = profile.get("timezone") or self._config.timezone
+        zone = time_utils.resolve_timezone(tz_name)
         now_loc = (
-            now.astimezone(time_utils.resolve_timezone(tz_name))
+            (now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone))
             if now is not None
             else time_utils.now_in_tz(tz_name)
         )
@@ -84,10 +87,20 @@ class HabitatService:
             d for d in self._repo.list_devices(user_id) if d.get("online")
         ]
 
+        fresh_event = latest_event if isinstance(latest_event, dict) else None
+        scene = active_scene or "general"
+        if fresh_event is not None and fresh_event.get("timestamp"):
+            ev_dt = time_utils.parse_timestamp(fresh_event.get("timestamp"), tz_name)
+            ev_type = str(fresh_event.get("event_type") or "window_heartbeat").strip().lower()
+            max_age = desktop_max_age_sec if ev_type == "window_heartbeat" else other_max_age_sec
+            if ev_dt is None or (now_loc - ev_dt).total_seconds() > max_age:
+                fresh_event = None
+                scene = "general"
+
         payload = (
-            latest_event.get("payload")
-            if isinstance(latest_event, dict)
-            and isinstance(latest_event.get("payload"), dict)
+            fresh_event.get("payload")
+            if isinstance(fresh_event, dict)
+            and isinstance(fresh_event.get("payload"), dict)
             else {}
         )
         sensor_vitals = {
@@ -95,7 +108,6 @@ class HabitatService:
             for k in ("temperature_c", "humidity", "light_lux", "present")
             if k in payload
         }
-        scene = active_scene or "general"
         room_id, room_name, atmosphere = _pick_cyber_room(
             user_status, now_loc.hour, scene, weather_summary
         )

@@ -4,6 +4,7 @@ from kernel.services.activity import (
     build_time_awareness_block,
     classify_scene,
     clean_window_activity,
+    filter_fresh_events,
     format_activity_digest,
 )
 from kernel.services.audio import AudioForwardService, AudioServiceError
@@ -42,5 +43,6 @@ __all__ = [
     "clean_text_for_voice",
     "clean_window_activity",
     "compute_bond_level",
+    "filter_fresh_events",
     "format_activity_digest",
 ]

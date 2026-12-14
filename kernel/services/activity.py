@@ -9,6 +9,10 @@ from typing import Any, Optional
 
 from kernel import time_utils
 
+DEFAULT_DESKTOP_EVENT_TTL_SEC = 1800.0
+DEFAULT_EVENT_TTL_SEC = 10800.0
+DEFAULT_STM_TTL_SEC = 21600.0
+
 _SCENE_PROCESSES = {
     "coding": {
         "code",
@@ -186,14 +190,65 @@ def _describe_non_desktop_event(ev: dict[str, Any]) -> str:
     return etype or "活动"
 
 
+def filter_fresh_events(
+    events: list[dict[str, Any]],
+    *,
+    now: Optional[datetime] = None,
+    timezone: str = time_utils.DEFAULT_TIMEZONE,
+    desktop_max_age_sec: float = DEFAULT_DESKTOP_EVENT_TTL_SEC,
+    other_max_age_sec: float = DEFAULT_EVENT_TTL_SEC,
+) -> list[dict[str, Any]]:
+    """Drop stale desktop window heartbeats (>30m) and expired activity events."""
+    if not events:
+        return []
+    zone = time_utils.resolve_timezone(timezone)
+    ref_now = (
+        (now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone))
+        if now is not None
+        else time_utils.now_in_tz(timezone)
+    )
+    fresh: list[dict[str, Any]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ts = time_utils.parse_timestamp(ev.get("timestamp"), timezone)
+        if ts is None:
+            continue
+        etype = str(ev.get("event_type") or "window_heartbeat").strip().lower()
+        max_age = desktop_max_age_sec if etype == "window_heartbeat" else other_max_age_sec
+        age_sec = (ref_now - ts).total_seconds()
+        if -60.0 <= age_sec <= max_age:
+            fresh.append(ev)
+    return fresh
+
+
 def format_activity_digest(
     events: list[dict[str, Any]],
     *,
     timezone: str = time_utils.DEFAULT_TIMEZONE,
     max_items: int = 4,
+    now: Optional[datetime] = None,
+    desktop_max_age_sec: float = DEFAULT_DESKTOP_EVENT_TTL_SEC,
+    other_max_age_sec: float = DEFAULT_EVENT_TTL_SEC,
 ) -> str:
-    """Summarize recent desktop and non-desktop activity events for trailing context."""
+    """Summarize fresh desktop and non-desktop activity events for trailing context."""
     if max_items <= 0 or not events:
+        return ""
+
+    zone = time_utils.resolve_timezone(timezone)
+    ref_now = (
+        (now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone))
+        if now is not None
+        else time_utils.now_in_tz(timezone)
+    )
+    events = filter_fresh_events(
+        events,
+        now=ref_now,
+        timezone=timezone,
+        desktop_max_age_sec=desktop_max_age_sec,
+        other_max_age_sec=other_max_age_sec,
+    )
+    if not events:
         return ""
 
     non_desktop: list[str] = []
@@ -229,8 +284,13 @@ def format_activity_digest(
             if not current:
                 end_dt = groups[index + 1][0][0] or end_dt
             app, topic, cat = act["app"], act["topic"], act["category"]
-            prefix = "当前正在" if current else "此前在"
-            line = f"{prefix} {app}" if topic else f"{'当前正在使用' if current else '此前使用了'} {app}"
+            is_live = current and end_dt is not None and (ref_now - end_dt).total_seconds() <= 300.0
+            prefix = "当前正在" if is_live else ("近期在" if current else "此前在")
+            line = (
+                f"{prefix} {app}"
+                if topic
+                else f"{'当前正在使用' if is_live else ('近期使用了' if current else '此前使用了')} {app}"
+            )
             if topic:
                 short_topic = f"{topic[:63]}…" if len(topic) > 64 else topic
                 verb = "听" if app == "Spotify" else _ACTIONS.get(cat, "查看")
@@ -252,6 +312,7 @@ def build_time_awareness_block(
     latest_stm: Optional[dict[str, Any]],
     *,
     timezone: str = time_utils.DEFAULT_TIMEZONE,
+    stm_max_age_sec: float = DEFAULT_STM_TTL_SEC,
 ) -> str:
     head = (
         f"现在 {time_utils.format_local_datetime(now_local)} "
@@ -277,12 +338,11 @@ def build_time_awareness_block(
 
     if latest_stm and latest_stm.get("content"):
         stm_dt = time_utils.parse_timestamp(latest_stm.get("created_at"), timezone)
-        age_hint = ""
         if stm_dt is not None:
             elapsed = max(0.0, (now_local - stm_dt).total_seconds())
-            if elapsed >= 1800:
-                age_hint = f"{time_utils.format_duration_zh(elapsed)}前"
-        prefix = f"刚忙完（{age_hint}）：" if age_hint else "刚忙完："
-        parts.append(f"{prefix}{latest_stm['content']}")
+            if elapsed <= stm_max_age_sec:
+                age_hint = f"{time_utils.format_duration_zh(elapsed)}前" if elapsed >= 1800 else ""
+                prefix = f"刚忙完（{age_hint}）：" if age_hint else "刚忙完："
+                parts.append(f"{prefix}{latest_stm['content']}")
 
     return "；".join(parts)

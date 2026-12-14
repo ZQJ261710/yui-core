@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any, AsyncIterator, Optional
 
 from kernel import time_utils
@@ -23,8 +24,11 @@ from kernel.schemas import (
     ToolTraceItem,
 )
 from kernel.services.activity import (
+    DEFAULT_EVENT_TTL_SEC,
+    DEFAULT_STM_TTL_SEC,
     build_time_awareness_block,
     classify_scene,
+    filter_fresh_events,
     format_activity_digest,
 )
 from kernel.services.bond import BondService
@@ -134,8 +138,13 @@ class ChatService:
         emotion_state = ctx_data["emotion_state"]
 
         presence = self._repo.get_presence(user_id)
-        latest_stm = self._repo.get_latest_short_term_memory(user_id)
-        recent_events = self._repo.get_recent_activity_events(user_id, limit=12)
+        stm_cutoff = time_utils.to_iso_utc(now_utc - timedelta(seconds=DEFAULT_STM_TTL_SEC))
+        ev_cutoff = time_utils.to_iso_utc(now_utc - timedelta(seconds=DEFAULT_EVENT_TTL_SEC))
+        latest_stm = self._repo.get_latest_short_term_memory(user_id, cutoff_iso=stm_cutoff)
+        recent_events = self._repo.get_recent_activity_events(
+            user_id, cutoff_iso=ev_cutoff, limit=12
+        )
+        fresh_events = filter_fresh_events(recent_events, now=now_local, timezone=tz_name)
         last_chat = history_rows[-1] if history_rows else None
 
         user_mood = EmotionService.detect_user_mood(user_text)
@@ -149,17 +158,18 @@ class ChatService:
             reinforce=True,
             now=now_utc,
         )
-        latest_event = recent_events[-1] if recent_events else None
-        active_scene = (
-            classify_scene(
+        latest_event = fresh_events[-1] if fresh_events else None
+        if latest_event is not None:
+            active_scene = classify_scene(
                 str(latest_event.get("event_type") or ""),
                 str(latest_event.get("process_name") or ""),
                 str(latest_event.get("window_title") or ""),
                 latest_event.get("payload") if isinstance(latest_event.get("payload"), dict) else None,
             )
-            if latest_event
-            else "general"
-        )
+        elif (req.channel or "").strip() == "lingyuan_study":
+            active_scene = "studying"
+        else:
+            active_scene = "general"
         habitat_snap = self._habitat.sense(
             user_id,
             active_scene=active_scene,
@@ -191,7 +201,7 @@ class ChatService:
             ),
             empathy_context=EmotionService.format_user_empathy_block(user_mood),
             activity_context=format_activity_digest(
-                recent_events, timezone=tz_name, max_items=6
+                fresh_events, timezone=tz_name, max_items=6, now=now_local
             ),
             memory_context=self._memory.format_memory_context_block(
                 recalled, tz_name=tz_name, now=now_utc

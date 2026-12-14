@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +13,12 @@ from kernel.bus import EventBus
 from kernel.config import KernelConfig
 from kernel.llm.prompt_builder import build_static_system_prompt
 from kernel.schemas import DeviceCapabilitySchema
-from kernel.services.activity import classify_scene
+from kernel.services.activity import (
+    build_time_awareness_block,
+    classify_scene,
+    filter_fresh_events,
+    format_activity_digest,
+)
 from kernel.services.bond import BondService
 from kernel.services.budget import BackgroundBudgetGuard
 from kernel.services.emotion import EmotionService
@@ -259,6 +264,74 @@ class ServicesAndProactiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_guest["spoke"])
         self.assertIn("user_not_allowed", res_guest["skipped"])
         self.assertEqual(len(llm.json_calls), calls_before)
+
+    async def test_stale_desktop_events_and_short_term_memory_expire(self) -> None:
+        llm = _FakeProactiveLLM()
+        svcs = self._build_services(llm)
+        habitat: HabitatService = svcs["habitat"]
+
+        now_utc = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+        now_local = now_utc.astimezone(time_utils.resolve_timezone("Europe/Madrid"))
+        stale_desktop_iso = time_utils.to_iso_utc(now_utc - timedelta(minutes=45))
+        recent_desktop_iso = time_utils.to_iso_utc(now_utc - timedelta(minutes=10))
+        live_desktop_iso = time_utils.to_iso_utc(now_utc - timedelta(minutes=1))
+        fresh_study_iso = time_utils.to_iso_utc(now_utc - timedelta(minutes=40))
+
+        events = [
+            {
+                "event_type": "window_heartbeat",
+                "process_name": "chrome.exe",
+                "window_title": "Yui Core · 控制台 - Google Chrome",
+                "timestamp": stale_desktop_iso,
+            },
+            {
+                "event_type": "focus_completed",
+                "payload": {"task_title": "概率论刷题", "duration_minutes": 25},
+                "timestamp": fresh_study_iso,
+            },
+        ]
+
+        fresh = filter_fresh_events(events, now=now_local, timezone="Europe/Madrid")
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(fresh[0]["event_type"], "focus_completed")
+
+        digest = format_activity_digest(events, timezone="Europe/Madrid", now=now_local)
+        self.assertNotIn("控制台", digest)
+        self.assertIn("概率论刷题", digest)
+
+        # Habitat discards stale (>30m) desktop event & resets stale scene to general
+        self.repo.set_active("owner", timestamp=time_utils.to_iso_utc(now_utc))
+        snap_stale = habitat.sense(
+            "owner",
+            active_scene="browsing",
+            latest_event=events[0],
+            now=now_utc,
+        )
+        self.assertEqual(snap_stale["active_scene"], "general")
+
+        # 10m-old desktop event says "近期在" (not "当前正在"), 1m-old says "当前正在"
+        recent_digest = format_activity_digest(
+            [{"event_type": "window_heartbeat", "process_name": "code.exe", "window_title": "demo.py - VS Code", "timestamp": recent_desktop_iso}],
+            timezone="Europe/Madrid",
+            now=now_local,
+        )
+        self.assertIn("近期在", recent_digest)
+        self.assertNotIn("当前正在", recent_digest)
+
+        live_digest = format_activity_digest(
+            [{"event_type": "window_heartbeat", "process_name": "code.exe", "window_title": "demo.py - VS Code", "timestamp": live_desktop_iso}],
+            timezone="Europe/Madrid",
+            now=now_local,
+        )
+        self.assertIn("当前正在", live_digest)
+
+        # Short-term memory older than 6h is excluded from build_time_awareness_block
+        stale_stm = {"content": "在看控制台", "created_at": time_utils.to_iso_utc(now_utc - timedelta(hours=8))}
+        fresh_stm = {"content": "复习线性代数", "created_at": time_utils.to_iso_utc(now_utc - timedelta(hours=1))}
+        block_stale = build_time_awareness_block(now_local, {"status": "AT_PC"}, None, stale_stm, timezone="Europe/Madrid")
+        block_fresh = build_time_awareness_block(now_local, {"status": "AT_PC"}, None, fresh_stm, timezone="Europe/Madrid")
+        self.assertNotIn("在看控制台", block_stale)
+        self.assertIn("复习线性代数", block_fresh)
 
 
 if __name__ == "__main__":
