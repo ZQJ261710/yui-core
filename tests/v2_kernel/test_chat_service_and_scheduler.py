@@ -349,6 +349,54 @@ class ChatServiceAndSchedulerTest(unittest.IsolatedAsyncioTestCase):
         await first_task
         await sched.stop(timeout=2.0)
 
+    async def test_scheduler_tick_autonomy_runs_full_pipeline_and_lifecycle_maintenance(self) -> None:
+        llm = _FakeChatLLM()
+        _, sched, _ = self._build_stack(llm)
+
+        # Seed a stale, low-importance memory from 60 days ago so lifecycle maintenance archives it
+        stale_iso = time_utils.to_iso_utc(time_utils.now_utc() - timedelta(days=60))
+        self.repo.get_or_create_profile(
+            "owner",
+            default_persona_id=self.config.default_persona_id,
+            default_timezone=self.config.timezone,
+        )
+        self.repo.create_memory(
+            "owner",
+            self.config.default_persona_id,
+            content="很久以前的一次临时测试偏好",
+            importance=0.1,
+            strength=0.5,
+            status="active",
+            timestamp=stale_iso,
+        )
+
+        # Ensure wildcard '*' in bg_allowed_users does not synthesize a literal '*' candidate
+        wildcard_cfg = KernelConfig(
+            core_token="test-token",
+            db_path=self.db_path,
+            timezone="Europe/Madrid",
+            bg_allowed_users=("*",),
+            bg_llm_daily_limit=1,
+            llm_api_key="dummy-key",
+        )
+        sched._config = wildcard_cfg
+        self.assertNotIn("*", sched._candidate_bg_users())
+        self.assertIn("owner", sched._candidate_bg_users())
+
+        sched._config = self.config
+        summary = await sched.tick_autonomy(force=False)
+        self.assertEqual(summary["errors"], {})
+        self.assertIn("owner", summary["results"])
+        res_owner = summary["results"]["owner"]
+        self.assertEqual(res_owner["archived_memories"], 1)
+        self.assertIs(res_owner["explored"], False)
+        self.assertIs(res_owner["reflected"], False)
+        self.assertIs(res_owner["mutter"], False)
+
+        archived = self.repo.list_memories("owner", persona_id=self.config.default_persona_id, status="archived")
+        self.assertEqual(len(archived), 1)
+        await sched.stop(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

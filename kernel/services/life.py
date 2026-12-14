@@ -195,7 +195,12 @@ class LifeService:
     ) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
         persona_id = persona["id"]
         tz_name = self._user_tz(user_id)
-        now_loc = now or time_utils.now_in_tz(tz_name)
+        zone = time_utils.resolve_timezone(tz_name)
+        now_loc = (
+            time_utils.now_in_tz(tz_name)
+            if now is None
+            else (now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone))
+        )
         lock = self._locks.setdefault(f"{user_id}:{persona_id}", asyncio.Lock())
 
         async with lock:

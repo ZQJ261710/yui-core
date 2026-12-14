@@ -69,7 +69,7 @@ class KernelScheduler:
         seen: set[str] = set()
         for uid in self._config.bg_allowed_users:
             clean = (uid or "").strip()
-            if clean and clean not in seen:
+            if clean and clean != "*" and clean not in seen:
                 seen.add(clean)
                 users.append(clean)
         for profile in self._repo.list_profiles():
@@ -172,7 +172,9 @@ class KernelScheduler:
             now_utc = time_utils.now_utc()
             now_local = now_utc.astimezone(time_utils.resolve_timezone(tz_name))
 
-            self._memory.run_lifecycle_maintenance(uid, persona_id, now=now_utc)
+            maint_res = self._memory.run_lifecycle_maintenance(
+                uid, persona_id=persona_id, now=now_local
+            )
             history = self._repo.get_recent_messages(uid, limit=8)
             presence = self._repo.get_presence(uid)
             await self._life.ensure_up_to_date(
@@ -182,28 +184,28 @@ class KernelScheduler:
                 recent_chat=history,
                 presence=presence,
                 is_background=True,
-                now=now_utc,
+                now=now_local,
             )
             explore_res = await self._inner_mind.explore_cyber_world(
                 uid,
                 persona,
                 force=force,
                 is_background=True,
-                now=now_utc,
+                now=now_local,
             )
             refl_res = await self._inner_mind.run_daily_reflection(
                 uid,
                 persona,
                 force=force,
                 is_background=True,
-                now=now_utc,
+                now=now_local,
             )
 
             mutter_text = ""
             if 1 <= now_local.hour < 6 and self._bus.has_online_ws(uid):
                 last_mutter = self._last_mutter_at.get(uid)
                 if last_mutter is None or (now_utc - last_mutter).total_seconds() >= 2700:
-                    emo = self._emotion.get_state(uid, persona_id, tz_name=tz_name, now=now_utc)
+                    emo = self._emotion.get_state(uid, persona_id, tz_name=tz_name, now=now_local)
                     mutter_res = self._mutter.publish_sleep_mutter(
                         uid,
                         persona_name=str(persona.get("name") or "Yui"),
@@ -214,8 +216,9 @@ class KernelScheduler:
                         self._last_mutter_at[uid] = now_utc
 
             return {
-                "explored": bool(explore_res),
-                "reflected": bool(refl_res),
+                "archived_memories": int((maint_res or {}).get("archived_count", 0)),
+                "explored": bool(isinstance(explore_res, dict) and explore_res.get("ok")),
+                "reflected": bool(isinstance(refl_res, dict) and refl_res.get("ok")),
                 "mutter": bool(mutter_text),
             }
 
