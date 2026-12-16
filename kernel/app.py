@@ -45,6 +45,7 @@ from kernel.services import (
     ProactiveService,
     ReminderService,
     UsageService,
+    UserLockManager,
 )
 from kernel.storage.auth_store import AuthStore
 from kernel.storage.database import UserDatabaseManager
@@ -67,6 +68,7 @@ class KernelRuntime:
     llm: Any
     budget: BackgroundBudgetGuard
     tasks: BackgroundTaskManager
+    user_locks: UserLockManager
     emotion: EmotionService
     habitat: HabitatService
     memory: MemoryService
@@ -81,6 +83,9 @@ class KernelRuntime:
     chat: ChatService
     scheduler: KernelScheduler
     audio: Any
+
+    def get_user_lock(self, user_id: str) -> asyncio.Lock:
+        return self.user_locks.get(user_id)
 
 
 def _build_runtime(
@@ -114,11 +119,20 @@ def _build_runtime(
     llm = llm_client if llm_client is not None else LLMClient(cfg, repo=repo)
     budget = BackgroundBudgetGuard(cfg, repo, bus)
     tasks = BackgroundTaskManager()
+    user_locks = UserLockManager()
 
     emotion = EmotionService(db, cfg)
     habitat = HabitatService(repo, bus, cfg)
     memory = MemoryService(repo, llm, budget, cfg)
-    life = LifeService(db, repo, memory, llm, budget, cfg)
+    life = LifeService(
+        db,
+        repo,
+        memory,
+        llm,
+        budget,
+        cfg,
+        user_locks=user_locks,
+    )
     bond = BondService(db, repo, emotion, memory, llm, budget, bus, cfg)
     inner_mind = InnerMindService(
         db, repo, habitat, memory, llm, tools, budget, bus, cfg
@@ -139,6 +153,7 @@ def _build_runtime(
         bond=bond,
         inner_mind=inner_mind,
         desktop=desktop,
+        user_locks=user_locks,
     )
     usage = UsageService(repo, cfg, budget)
     chat = ChatService(
@@ -157,6 +172,7 @@ def _build_runtime(
         proactive=proactive,
         mutter=mutter,
         desktop=desktop,
+        user_locks=user_locks,
     )
     scheduler = KernelScheduler(
         repo,
@@ -187,6 +203,7 @@ def _build_runtime(
         llm=llm,
         budget=budget,
         tasks=tasks,
+        user_locks=user_locks,
         emotion=emotion,
         habitat=habitat,
         memory=memory,

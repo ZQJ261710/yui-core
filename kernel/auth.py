@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import ipaddress
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -147,3 +148,50 @@ def redact_ws_target(raw_path_or_url: str) -> str:
     if not raw_path_or_url:
         return ""
     return _SENSITIVE_QUERY_RE.sub(r"\1***", raw_path_or_url)
+
+
+DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
+
+
+def _is_trusted_proxy(peer_host: str, trusted_proxies: Iterable[str]) -> bool:
+    clean_peer = (peer_host or "").strip()
+    if not clean_peer:
+        return False
+    peer_ip = None
+    try:
+        peer_ip = ipaddress.ip_address(clean_peer)
+    except ValueError:
+        peer_ip = None
+
+    for entry in trusted_proxies:
+        candidate = (entry or "").strip()
+        if not candidate:
+            continue
+        if clean_peer == candidate:
+            return True
+        if peer_ip is not None:
+            try:
+                net = ipaddress.ip_network(candidate, strict=False)
+            except ValueError:
+                continue
+            if peer_ip in net:
+                return True
+    return False
+
+
+def get_client_ip(
+    request: Request, trusted_proxies: Optional[Iterable[str]] = None
+) -> str:
+    """Resolve client IP from X-Forwarded-For / X-Real-IP ONLY when peer is a trusted proxy."""
+    peer_host = (request.client.host if request.client else "").strip()
+    proxies = tuple(trusted_proxies) if trusted_proxies is not None else DEFAULT_TRUSTED_PROXIES
+    if _is_trusted_proxy(peer_host, proxies):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            hop = " ".join(xff.split(",")[0].split()).strip()
+            if hop:
+                return hop
+        x_real = " ".join((request.headers.get("x-real-ip") or "").split()).strip()
+        if x_real:
+            return x_real
+    return peer_host or "unknown"

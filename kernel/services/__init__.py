@@ -22,6 +22,7 @@ from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
 from kernel.services.life import LifeService
+from kernel.services.locks import UserLockManager
 from kernel.services.memory import MemoryService
 from kernel.services.mutter import MutterAndVoiceService, clean_text_for_voice
 from kernel.services.proactive import ProactiveService
@@ -50,6 +51,7 @@ __all__ = [
     "ProactiveService",
     "ReminderService",
     "UsageService",
+    "UserLockManager",
     "build_time_awareness_block",
     "classify_scene",
     "clean_text_for_voice",

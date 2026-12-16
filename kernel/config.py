@@ -134,6 +134,7 @@ class KernelConfig:
     db_pool_max_open: int = 32
     db_pool_idle_sec: float = 300.0
     bootstrap_invite_code: str = ""
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
 
     @property
     def effective_registry_db_path(self) -> Path:
@@ -253,4 +254,5 @@ def load_config(
         db_pool_max_open=_parse_int(source.get("YUI_DB_POOL_MAX_OPEN"), 32, minimum=2),
         db_pool_idle_sec=_parse_float(source.get("YUI_DB_POOL_IDLE_SEC"), 300.0, minimum=1.0),
         bootstrap_invite_code=get("YUI_BOOTSTRAP_INVITE_CODE", ""),
+        trusted_proxies=_parse_csv(source.get("YUI_TRUSTED_PROXIES"), ("127.0.0.1", "::1")),
     )

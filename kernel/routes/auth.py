@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from kernel.auth import AuthContext
+from kernel.auth import AuthContext, get_client_ip
 from kernel.schemas import (
     AuthLoginRequest,
     AuthRegisterRequest,
@@ -25,17 +25,6 @@ def _runtime(request: Request) -> Any:
     if rt is None:
         raise HTTPException(status_code=503, detail="Kernel runtime not initialized")
     return rt
-
-
-def _client_ip(request: Request) -> str:
-    host = request.client.host if request.client else ""
-    if host in {"127.0.0.1", "::1", "localhost", "testclient"}:
-        xff = (request.headers.get("x-forwarded-for") or "").strip()
-        if xff:
-            hop = xff.split(",")[0].strip()
-            if hop:
-                return hop
-    return host or "unknown"
 
 
 @public_auth_router.post("/register")
@@ -73,7 +62,7 @@ async def post_auth_pair_exchange(req: PairExchangeRequest, request: Request) ->
         return rt.auth.exchange_pairing_code(
             req.code,
             device_name=req.device_name,
-            client_ip=_client_ip(request),
+            client_ip=get_client_ip(request, rt.config.trusted_proxies),
         )
     except AuthRateLimitError as exc:
         raise HTTPException(

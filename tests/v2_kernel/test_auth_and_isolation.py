@@ -37,6 +37,7 @@ class _FakeAuthLLM:
         self.reply_text = reply_text
         self.active_users: list[str] = []
         self.max_concurrent_same_user: dict[str, int] = {}
+        self.intervals: list[tuple[str, float, float]] = []
 
     def has_api_key(self) -> bool:
         return True
@@ -53,6 +54,7 @@ class _FakeAuthLLM:
         source: str = "chat",
         **kwargs: Any,
     ) -> dict[str, Any]:
+        started = time.monotonic()
         self.active_users.append(user_id)
         same_user_count = sum(1 for u in self.active_users if u == user_id)
         self.max_concurrent_same_user[user_id] = max(
@@ -81,13 +83,32 @@ class _FakeAuthLLM:
                 "model": "fake-auth-llm",
             }
         finally:
+            self.intervals.append(("chat", started, time.monotonic()))
             self.active_users.remove(user_id)
 
     async def stream_with_tools(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
         yield {"event": "done", "data": {"reply": "ok", "action": "neutral"}}
 
-    async def complete_json(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return {"should_speak": False}
+    async def complete_json(
+        self,
+        *args: Any,
+        source: str = "bg",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            if self.delay_sec > 0:
+                await asyncio.sleep(self.delay_sec)
+            if source == "life_update":
+                return {
+                    "activity": "在书桌边安静整理笔记",
+                    "mood": "平静",
+                    "thought": "慢慢陪着就好。",
+                    "diary_note": "今天节奏很稳。",
+                }
+            return {"should_speak": False}
+        finally:
+            self.intervals.append((str(source), started, time.monotonic()))
 
 
 class AuthAndIsolationTests(unittest.TestCase):
@@ -680,6 +701,146 @@ class AuthAndIsolationTests(unittest.TestCase):
             ).json()["memories"]
             self.assertEqual(len(mems_owner), 1)
             self.assertIn("乌龙茶", mems_owner[0]["content"])
+
+    def test_trusted_proxy_ip_extraction_and_spoof_resistance(self) -> None:
+        cfg = self._make_multi_cfg(pair_exchange_rpm_limit=5)
+        app = create_app(cfg, llm_client=_FakeAuthLLM(), start_scheduler=False)
+
+        # 1. Behind trusted local Caddy proxy (127.0.0.1), single brute-force client does not lock out other real IPs
+        with TestClient(app, client=("127.0.0.1", 50000)) as proxy_client:
+            reg = proxy_client.post(
+                "/v1/auth/register",
+                json={"username": "proxy_user", "password": "Password123!", "invite_code": "INVITE-INIT-2026"},
+            ).json()
+            valid_code = proxy_client.post(
+                "/v1/auth/pair/create",
+                headers={"Authorization": f"Bearer {reg['token']}"},
+                json={"scopes": ["perception:write"]},
+            ).json()["code"]
+
+            for _ in range(5):
+                bad = proxy_client.post(
+                    "/v1/auth/pair/exchange",
+                    headers={"X-Forwarded-For": "198.51.100.10, 127.0.0.1"},
+                    json={"code": "ZZZZ9999", "device_name": "Attacker"},
+                )
+                self.assertEqual(bad.status_code, 400)
+
+            blocked = proxy_client.post(
+                "/v1/auth/pair/exchange",
+                headers={"X-Forwarded-For": "198.51.100.10, 127.0.0.1"},
+                json={"code": "ZZZZ9999", "device_name": "Attacker"},
+            )
+            self.assertEqual(blocked.status_code, 429)
+
+            # Another legitimate user behind the same Caddy proxy succeeds normally
+            legit = proxy_client.post(
+                "/v1/auth/pair/exchange",
+                headers={"X-Forwarded-For": "198.51.100.20, 127.0.0.1"},
+                json={"code": valid_code, "device_name": "Legit Probe"},
+            )
+            self.assertEqual(legit.status_code, 200)
+            self.assertEqual(legit.json()["scopes"], ["perception:write"])
+
+            # X-Real-IP fallback on trusted proxy also isolates independently
+            for _ in range(5):
+                proxy_client.post(
+                    "/v1/auth/pair/exchange",
+                    headers={"X-Real-IP": "198.51.100.30"},
+                    json={"code": "ZZZZ9999", "device_name": "XRealAttacker"},
+                )
+            self.assertEqual(
+                proxy_client.post(
+                    "/v1/auth/pair/exchange",
+                    headers={"X-Real-IP": "198.51.100.30"},
+                    json={"code": "ZZZZ9999", "device_name": "XRealAttacker"},
+                ).status_code,
+                429,
+            )
+            self.assertEqual(
+                proxy_client.post(
+                    "/v1/auth/pair/exchange",
+                    headers={"X-Real-IP": "198.51.100.31"},
+                    json={"code": "ZZZZ9999", "device_name": "OtherUser"},
+                ).status_code,
+                400,
+            )
+
+        # 2. Untrusted direct peer CANNOT spoof X-Forwarded-For to bypass IP rate limiting
+        with TestClient(app, client=("203.0.113.55", 50000)) as untrusted_client:
+            for i in range(5):
+                r = untrusted_client.post(
+                    "/v1/auth/pair/exchange",
+                    headers={
+                        "X-Forwarded-For": f"10.0.0.{i + 1}",
+                        "X-Real-IP": f"10.0.1.{i + 1}",
+                    },
+                    json={"code": "ZZZZ9999", "device_name": "Spoofer"},
+                )
+                self.assertEqual(r.status_code, 400)
+            spoof_blocked = untrusted_client.post(
+                "/v1/auth/pair/exchange",
+                headers={"X-Forwarded-For": "10.0.0.99", "X-Real-IP": "10.0.1.99"},
+                json={"code": "ZZZZ9999", "device_name": "Spoofer"},
+            )
+            self.assertEqual(spoof_blocked.status_code, 429)
+
+    def test_shared_runtime_user_lock_serializes_chat_and_life_without_deadlock(self) -> None:
+        cfg = KernelConfig(
+            core_token=self.owner_token,
+            db_path=self.db_path,
+            timezone="Asia/Shanghai",
+            auth_mode="legacy_single",
+            bg_allowed_users=("owner",),
+            bg_llm_daily_limit=20,
+            enabled_plugins=(),
+            scheduler_enabled=False,
+            llm_api_key="dummy-key",
+        )
+        llm = _FakeAuthLLM(delay_sec=0.05)
+        app = create_app(cfg, llm_client=llm, start_scheduler=False)
+
+        with TestClient(app):
+            rt = app.state.runtime
+            self.assertIs(rt.get_user_lock("owner"), rt.chat.get_user_lock("owner"))
+            self.assertIs(rt.get_user_lock("owner"), rt.life.get_user_lock("owner"))
+            self.assertIs(rt.get_user_lock("owner"), rt.proactive._lock_for("owner"))
+
+            persona = rt.repo.ensure_default_persona(cfg.default_persona_id)
+
+            async def _run_concurrent_chat_and_life() -> None:
+                chat_res, life_res = await asyncio.gather(
+                    rt.chat.handle_chat(ChatRequest(user_id="owner", message="刚写完一组单测")),
+                    rt.life.ensure_up_to_date(
+                        "owner",
+                        persona,
+                        force=True,
+                        is_background=False,
+                    ),
+                )
+                self.assertTrue(chat_res.ok)
+                self.assertIsNotNone(life_res[0])
+
+                # Proactive tick acquires user lock and delegates to LifeService(_lock_held=True) without deadlocking
+                pro_res = await asyncio.wait_for(
+                    rt.proactive.tick_user("owner", force=True),
+                    timeout=3.0,
+                )
+                self.assertIn("spoke", pro_res)
+
+            asyncio.run(_run_concurrent_chat_and_life())
+
+            # Chat turn and initial LifeService update must have non-overlapping execution intervals
+            intervals = [it for it in llm.intervals if it[0] in {"chat", "life_update"}]
+            self.assertGreaterEqual(len(intervals), 2)
+            chat_iv = next(it for it in intervals if it[0] == "chat")
+            life_iv = next(it for it in intervals if it[0] == "life_update")
+            self.assertTrue(
+                chat_iv[2] <= life_iv[1] or life_iv[2] <= chat_iv[1],
+                f"Expected serialized execution under shared user lock, got chat={chat_iv}, life={life_iv}",
+            )
+            self.assertIsNotNone(rt.life.get_state("owner", cfg.default_persona_id))
+            self.assertEqual(len(rt.repo.get_recent_messages("owner", limit=10)), 2)
 
 
 if __name__ == "__main__":

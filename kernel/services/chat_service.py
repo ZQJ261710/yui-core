@@ -6,7 +6,6 @@ import asyncio
 from datetime import timedelta
 import logging
 from typing import Any, AsyncIterator, Optional
-import weakref
 
 from kernel import time_utils
 from kernel.bus import EventBus
@@ -41,6 +40,7 @@ from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
 from kernel.services.life import LifeService
+from kernel.services.locks import UserLockManager
 from kernel.services.memory import MemoryService
 from kernel.services.mutter import MutterAndVoiceService
 from kernel.services.proactive import ProactiveService
@@ -73,6 +73,7 @@ class ChatService:
         proactive: ProactiveService,
         mutter: MutterAndVoiceService,
         desktop: Optional[DesktopPerceptionService] = None,
+        user_locks: Optional[UserLockManager] = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -89,18 +90,11 @@ class ChatService:
         self._proactive = proactive
         self._mutter = mutter
         self._desktop = desktop
-        self._user_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._user_locks = user_locks if user_locks is not None else UserLockManager()
 
     def get_user_lock(self, user_id: str) -> asyncio.Lock:
-        """Return a per-user asyncio.Lock so overlapping chat turns never race on state writeback."""
-        clean_user = (user_id or "owner").strip() or "owner"
-        lock = self._user_locks.get(clean_user)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._user_locks[clean_user] = lock
-        return lock
+        """Return the shared per-user asyncio.Lock so concurrent turns serialize cleanly."""
+        return self._user_locks.get(user_id)
 
     def _prepare_turn(self, req: ChatRequest) -> dict[str, Any]:
         user_id = (req.user_id or "owner").strip() or "owner"
