@@ -117,6 +117,11 @@ class ChatService:
             if self._desktop is not None
             else None
         )
+        desktop_busy_context = (
+            self._desktop.get_busy_context(user_id, now=now_utc)
+            if self._desktop is not None
+            else None
+        )
         emotion_state, emotion_debug = self._emotion.process_turn(
             user_id,
             persona_id,
@@ -124,6 +129,7 @@ class ChatService:
             tz_name=tz_name,
             now=now_utc,
             desktop_offline_hours=desktop_offline_hours,
+            desktop_busy_context=desktop_busy_context,
         )
 
         return {

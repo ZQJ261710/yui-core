@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS ai_emotion_state (
     trust REAL NOT NULL DEFAULT 0.65,
     cold_streak INTEGER NOT NULL DEFAULT 0,
     conflict_active INTEGER NOT NULL DEFAULT 0,
+    friction_started_at TEXT NOT NULL DEFAULT '',
     last_rule TEXT NOT NULL DEFAULT 'init',
     last_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
@@ -462,6 +463,10 @@ def _ensure_emotion_3d_columns(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE ai_emotion_state ADD COLUMN conflict_active INTEGER NOT NULL DEFAULT 0"
         )
+    if "friction_started_at" not in cols:
+        conn.execute(
+            "ALTER TABLE ai_emotion_state ADD COLUMN friction_started_at TEXT NOT NULL DEFAULT ''"
+        )
     if "last_rule" not in cols:
         conn.execute(
             "ALTER TABLE ai_emotion_state ADD COLUMN last_rule TEXT NOT NULL DEFAULT ''"
@@ -487,6 +492,7 @@ def _ensure_emotion_3d_columns(conn: sqlite3.Connection) -> None:
                 WHEN conflict_active IS NULL THEN CASE WHEN coalesce(annoyance, 0.0) >= 22.0 THEN 1 ELSE 0 END
                 ELSE conflict_active
             END,
+            friction_started_at = coalesce(friction_started_at, ''),
             last_rule = CASE
                 WHEN last_rule IS NULL OR trim(last_rule) = '' THEN 'migrated_v3'
                 ELSE last_rule
@@ -497,6 +503,7 @@ def _ensure_emotion_3d_columns(conn: sqlite3.Connection) -> None:
             OR trust IS NULL
             OR cold_streak IS NULL
             OR conflict_active IS NULL
+            OR friction_started_at IS NULL
             OR last_rule IS NULL
             OR trim(last_rule) = ''
         """

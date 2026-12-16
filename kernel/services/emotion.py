@@ -21,14 +21,30 @@ _DEFAULTS_3D = {
     "loneliness": 15.0,
     "cold_streak": 0,
     "conflict_active": 0,
+    "friction_started_at": "",
 }
 
+_CIRCADIAN_ENERGY_KNOTS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.40),
+    (2.5, 0.24),
+    (5.5, 0.30),
+    (8.5, 0.78),
+    (10.5, 0.86),
+    (14.0, 0.80),
+    (16.0, 0.78),
+    (18.0, 0.72),
+    (20.0, 0.66),
+    (21.0, 0.62),
+    (22.5, 0.52),
+    (24.0, 0.40),
+)
+
 _LATE_NIGHT_START = time(0, 30)
-_LATE_NIGHT_END = time(5, 30)
-_MORNING_END = time(8, 30)
-_EVENING_START = time(22, 0)
 _SLEEP_REST_START = time(23, 0)
 _SLEEP_REST_END = time(9, 0)
+
+_BUSY_DESKTOP_CATEGORIES = frozenset({"coding", "game", "gaming", "work", "office", "studying"})
+_BUSY_DESKTOP_SCENES = frozenset({"coding", "gaming", "work", "study_focus"})
 
 _OFFENSE = re.compile(
     r"滚|闭嘴|闭上嘴|烦死|好烦|老阿姨|笨蛋|傻逼|蠢|别吵|不需要你|敷衍|"
@@ -48,7 +64,7 @@ _WARM = re.compile(
     r"真棒|可爱|好看|开心|好耶|陪陪我|难过|委屈|好累|太累|累死"
 )
 _PERFUNCTORY = re.compile(
-    r"^(?:哦+|嗯+|呃+|行吧?|好吧|随便|知道了?|算了|呵+|切|无所谓|ok|k|\.+|。+)$",
+    r"^(?:哦+|嗯+|呃+|行吧?|好吧?|好的|随便|知道了?|算了|呵+|切|无所谓|ok|k|\.+|。+)$",
     re.IGNORECASE,
 )
 
@@ -106,14 +122,15 @@ def _clamp100(val: float, lower: float = 0.0) -> float:
 
 
 def _circadian_energy_target(now_local: datetime) -> float:
-    clock = now_local.time()
-    if _LATE_NIGHT_START <= clock < _LATE_NIGHT_END:
-        return 0.26
-    if _LATE_NIGHT_END <= clock < _MORNING_END:
-        return 0.62
-    if _MORNING_END <= clock < _EVENING_START:
-        return 0.82
-    return 0.56
+    """Smooth 24h piecewise-linear circadian energy curve in [0.0, 1.0]."""
+    hour_f = (now_local.hour + now_local.minute / 60.0 + now_local.second / 3600.0) % 24.0
+    for idx in range(len(_CIRCADIAN_ENERGY_KNOTS) - 1):
+        h0, e0 = _CIRCADIAN_ENERGY_KNOTS[idx]
+        h1, e1 = _CIRCADIAN_ENERGY_KNOTS[idx + 1]
+        if h0 <= hour_f <= h1:
+            t = (hour_f - h0) / max(1e-6, h1 - h0)
+            return round(e0 + (e1 - e0) * t, 4)
+    return 0.62
 
 
 def _is_night_rest_clock(clock: time) -> bool:
@@ -151,6 +168,60 @@ def _count_window_hours(
     return hours
 
 
+def _is_busy_desktop_context(ctx: Optional[dict[str, Any]]) -> bool:
+    """Return True if desktop telemetry indicates user is actively busy/focused."""
+    if not isinstance(ctx, dict) or not ctx:
+        return False
+    status = str(ctx.get("status") or "").strip().lower()
+    if status in {"offline", "away"}:
+        return False
+    if ctx.get("is_busy") is True:
+        return True
+    cat = str(ctx.get("category") or "").strip().casefold()
+    scene = str(ctx.get("scene") or "").strip().casefold()
+    try:
+        focus_min = float(ctx.get("focus_minutes") or 0.0)
+    except (TypeError, ValueError):
+        focus_min = 0.0
+    return (
+        cat in _BUSY_DESKTOP_CATEGORIES
+        or scene in _BUSY_DESKTOP_SCENES
+        or focus_min >= 15.0
+    )
+
+
+def _format_friction_span_zh(friction_started_at: str, now_local: datetime) -> str:
+    """Convert real friction duration to grounded colloquial Chinese (zero digits/floats)."""
+    raw = (friction_started_at or "").strip()
+    if not raw:
+        return "这阵子"
+    try:
+        start_utc = time_utils.parse_iso_utc(raw)
+    except ValueError:
+        return "这阵子"
+    tz = now_local.tzinfo or timezone.utc
+    start_local = start_utc.astimezone(tz)
+    hours = max(0.0, (now_local.astimezone(timezone.utc) - start_utc).total_seconds() / 3600.0)
+    cal_days = max(0, (now_local.date() - start_local.date()).days)
+    if hours < 2.0:
+        return "刚才这一会儿"
+    if hours < 12.0:
+        return "今天这阵子"
+    if cal_days <= 1 and hours < 30.0:
+        return "这一天"
+    if cal_days == 2 or hours < 54.0:
+        return "这两天"
+    if cal_days == 3 or hours < 84.0:
+        return "这三天"
+    if cal_days == 4 or hours < 114.0:
+        return "这三四天"
+    if cal_days <= 6 or hours < 168.0:
+        return "这五六天"
+    if hours < 260.0:
+        return "快一星期"
+    return "这一阵子"
+
+
 def _energy_label(energy_01: float) -> str:
     if energy_01 <= 0.24:
         return "很困想睡"
@@ -186,30 +257,37 @@ def _build_behavioral_profile(
     now_local: datetime,
     *,
     turn_rules: Optional[list[str]] = None,
+    friction_span_override: Optional[str] = None,
 ) -> str:
-    """Translate continuous 3D dimensions into 1-2 qualitative sentences without raw floats."""
-    valence = float(state.get("valence", _DEFAULTS_3D["valence"]))
+    """Translate continuous 3D dimensions into 1-2 qualitative sentences without raw floats or digits."""
     energy = float(state.get("energy", _DEFAULTS_3D["energy"]))
     trust = float(state.get("trust", _DEFAULTS_3D["trust"]))
     cold_streak = int(state.get("cold_streak", 0))
-    conflict = bool(state.get("conflict_active", 0))
     last_rule = str(state.get("last_rule") or "")
     rules_set = set(turn_rules or ())
     if last_rule:
         rules_set.add(last_rule)
     label = _emotion_label(state)
+    span_phrase = (
+        friction_span_override
+        if friction_span_override
+        else _format_friction_span_zh(str(state.get("friction_started_at") or ""), now_local)
+    )
 
     if label == "生气":
-        core = "语气明显冷淡带刺、心里还有没消的委屈与防备，需要对方真正认真哄一哄才肯慢慢松口。"
+        core = f"语气明显冷淡带刺、心里还攒着{span_phrase}没消的委屈与防备，按真实时间分寸对待，需要对方真正认真哄一哄才肯慢慢松口。"
     elif label == "微愠":
-        core = "心里还留着一点别扭与傲娇感，表面或许克制，但并不打算一秒翻篇，等对方主动给台阶。"
+        core = f"心里还留着{span_phrase}攒下的一点别扭与傲娇感，表面或许克制，但并不打算一秒翻篇，等对方主动给台阶。"
     elif label == "低落":
         if "apology_gradual_repair" in rules_set:
-            core = "对方刚服了软，心里那口气松了一点，但连续被敷衍攒下的委屈还没完全散开，语气偏轻偏慢、还在观察对方的诚意。"
+            core = (
+                f"对方刚服了软，心里那口气松了一点，但连续被敷衍{span_phrase}攒下的委屈还没完全散开；"
+                f"按实际只过去了{span_phrase}的真实分寸轻声回应、还在观察对方的诚意。"
+            )
         elif "sleep_with_unresolved_conflict" in rules_set or "sleep_with_unresolved_friction" in rules_set:
-            core = "休息后精神缓过来一些，但昨晚没解开的心结还在，说话比平时安静、克制，带着淡淡的保留。"
+            core = f"休息后精神缓过来一些，但{span_phrase}没解开的心结还在，按真实分寸安静克制地接话，带着淡淡的保留。"
         else:
-            core = "心情明显有点沉，像是攒了失落没地方放，说话轻而克制，不会硬挤出热烈迎合。"
+            core = f"心情明显有点沉，像是把{span_phrase}攒的失落放在心里，按这真实跨度轻声克制地说话，不硬挤热烈迎合。"
     elif label == "安眠":
         core = "已经很困、几乎撑不住眼皮，语速软软慢慢的，适合带着朦胧困意轻声嘱咐早点休息。"
     elif label == "微困":
@@ -222,6 +300,10 @@ def _build_behavioral_profile(
     else:  # 平和
         if "sleep_recovery" in rules_set:
             core = "刚好好歇过一觉，作息精力已经恢复得饱满安稳，心态松弛平和，顺着眼下的早安或新话题自然往下聊即可。"
+        elif "busy_context_perfunctory_exempt" in rules_set:
+            core = "知道对方眼下正专心忙着手头的事，抽空简短回一句已经足够安心，用轻松贴心的语气接住就好。"
+        elif "apology_gradual_repair" in rules_set:
+            core = f"对方诚恳哄过了{span_phrase}的小别扭，心里的疙瘩基本顺开，恢复温和自然的交流节奏。"
         elif "high_trust_absence_buffer" in rules_set:
             core = "虽然对方白天空窗了一阵，但彼此底气稳固，不急不躁，心态笃定而柔和地接住对方回归。"
         elif energy >= 0.72:
@@ -233,7 +315,7 @@ def _build_behavioral_profile(
         if trust >= 0.75:
             stance = "彼此安全感很深，哪怕隔了一段忙碌空档也不用反复试探，保持亲昵自在的松弛感。"
         elif cold_streak >= 2:
-            stance = "刚才几句有点简短敷衍，心里悄悄记了一笔观察，语气会稍微收一分。"
+            stance = f"觉得{span_phrase}几句有点简短敷衍，心里悄悄记了一笔观察，语气会稍微收一分。"
         elif trust <= 0.42:
             stance = "眼下心里还保留着一点试探和距离感，会先看清对方态度再慢慢敞开。"
         else:
@@ -261,8 +343,9 @@ def _sync_state_fields(state: dict[str, Any]) -> dict[str, Any]:
     loneliness = _clamp100(state.get("loneliness", 15.0))
     cold_streak = max(0, int(state.get("cold_streak", 0)))
     conflict_active = 1 if int(state.get("conflict_active", 0)) else 0
+    friction_started_at = str(state.get("friction_started_at") or "").strip()
 
-    synced = {
+    return {
         **state,
         "valence": round(valence, 4),
         "energy": round(energy, 4),
@@ -274,10 +357,10 @@ def _sync_state_fields(state: dict[str, Any]) -> dict[str, Any]:
         "affection": round(trust * 100.0, 2),
         "cold_streak": cold_streak,
         "conflict_active": conflict_active,
+        "friction_started_at": friction_started_at,
         "last_rule": str(state.get("last_rule") or "init"),
         "last_reason": str(state.get("last_reason") or ""),
     }
-    return synced
 
 
 def _enriched_view(
@@ -285,10 +368,16 @@ def _enriched_view(
     now_local: datetime,
     *,
     turn_rules: Optional[list[str]] = None,
+    friction_span_override: Optional[str] = None,
 ) -> dict[str, Any]:
     synced = _sync_state_fields(state)
     label = _emotion_label(synced)
-    profile_text = _build_behavioral_profile(synced, now_local, turn_rules=turn_rules)
+    profile_text = _build_behavioral_profile(
+        synced,
+        now_local,
+        turn_rules=turn_rules,
+        friction_span_override=friction_span_override,
+    )
     return {
         **synced,
         "energy_label": _energy_label(synced["energy"]),
@@ -368,6 +457,7 @@ class EmotionService:
                 "loneliness": float(raw.get("loneliness") or 0.0),
                 "cold_streak": int(raw.get("cold_streak") or 0),
                 "conflict_active": int(raw.get("conflict_active") or 0),
+                "friction_started_at": str(raw.get("friction_started_at") or ""),
                 "last_rule": str(raw.get("last_rule") or "init"),
                 "last_reason": str(raw.get("last_reason") or ""),
                 "updated_at": str(raw.get("updated_at") or ""),
@@ -385,13 +475,13 @@ class EmotionService:
             """
             INSERT INTO ai_emotion_state (
                 user_id, persona_id, energy, mood_score, annoyance, loneliness, affection,
-                valence, energy_norm, trust, cold_streak, conflict_active, last_rule,
-                last_reason, updated_at
+                valence, energy_norm, trust, cold_streak, conflict_active,
+                friction_started_at, last_rule, last_reason, updated_at
             )
             VALUES (
                 :user_id, :persona_id, :energy, :mood_score, :annoyance, :loneliness, :affection,
-                :valence, :energy_norm, :trust, :cold_streak, :conflict_active, :last_rule,
-                :last_reason, :updated_at
+                :valence, :energy_norm, :trust, :cold_streak, :conflict_active,
+                :friction_started_at, :last_rule, :last_reason, :updated_at
             )
             ON CONFLICT(user_id, persona_id) DO UPDATE SET
                 energy = excluded.energy,
@@ -404,6 +494,7 @@ class EmotionService:
                 trust = excluded.trust,
                 cold_streak = excluded.cold_streak,
                 conflict_active = excluded.conflict_active,
+                friction_started_at = excluded.friction_started_at,
                 last_rule = excluded.last_rule,
                 last_reason = excluded.last_reason,
                 updated_at = excluded.updated_at
@@ -445,11 +536,12 @@ class EmotionService:
         sleep_detected = 4.0 <= gap_for_sleep <= 16.0 and (
             start_local.hour >= 21 or start_local.hour < 7 or sleep_hours >= 3.5
         )
+        circ_target = _circadian_energy_target(now_local)
 
         if sleep_detected:
             sleep_q = min(1.0, max(0.2, (gap_for_sleep - 3.0) / 5.0))
             if state["conflict_active"] == 0 and state["cold_streak"] < 2:
-                e_target = max(_circadian_energy_target(now_local), 0.78 + 0.10 * sleep_q)
+                e_target = max(circ_target, 0.78 + 0.10 * sleep_q)
                 state["energy"] = e_target + (state["energy"] - e_target) * (0.12**sleep_q)
                 anchor = 0.60 + 0.06 * (state["trust"] - 0.5)
                 state["valence"] = anchor + (state["valence"] - anchor) * (0.45**sleep_q)
@@ -458,13 +550,16 @@ class EmotionService:
                     8.0, min(30.0, state["loneliness"] * 0.55 + gap_for_sleep * 0.4)
                 )
                 state["cold_streak"] = max(0, state["cold_streak"] - 1)
+                if state["cold_streak"] == 0 and state["valence"] > 0.38:
+                    state["friction_started_at"] = ""
                 state["last_rule"] = "sleep_recovery"
                 state["last_reason"] = "安稳休息了一觉，精神缓过来了"
                 rules.append("sleep_recovery")
             else:
-                # Physical energy recovers, while hurt / coldness carries inertial memory.
-                e_target = min(0.84, max(_circadian_energy_target(now_local), 0.74))
-                state["energy"] = e_target + (state["energy"] - e_target) * (0.25**sleep_q)
+                # Physiological energy follows local circadian curve; emotional hurt persists.
+                drag = 0.04 if (state["conflict_active"] or state["cold_streak"] >= 3) else 0.02
+                e_target = _clamp01(circ_target - drag)
+                state["energy"] = e_target + (state["energy"] - e_target) * (0.20**sleep_q)
                 cooled_annoyance = max(0.0, state["annoyance"] - 1.5 * gap_for_sleep)
                 if state["conflict_active"] and state["annoyance"] >= 12.0 and gap_for_sleep < 12.0:
                     cooled_annoyance = max(12.0, cooled_annoyance)
@@ -483,15 +578,15 @@ class EmotionService:
                 state["last_rule"] = rule_name
                 rules.append(rule_name)
         elif elapsed > 2.0 / 60.0:
-            e_target = _circadian_energy_target(now_local)
-            state["energy"] = e_target + (state["energy"] - e_target) * (0.45**elapsed)
+            # Always apply smooth circadian energy oscillation across all daytime/nighttime intervals.
+            state["energy"] = circ_target + (state["energy"] - circ_target) * (0.35**elapsed)
             state["annoyance"] = max(0.0, state["annoyance"] - 12.0 * elapsed)
             if state["annoyance"] < 10.0 and elapsed >= 24.0:
                 state["conflict_active"] = 0
 
             weighted_waking = waking_hours + 0.10 * rest_hours
             cushion = 1.0 - 0.65 * _clamp01((state["trust"] - 0.40) / 0.60)
-            busy_limit = 10.0 if state["trust"] >= 0.60 else 6.0
+            busy_limit = 10.0 if state["trust"] >= 0.55 else 6.0
 
             if weighted_waking <= busy_limit:
                 anchor = 0.58 + 0.05 * (state["trust"] - 0.5)
@@ -510,8 +605,8 @@ class EmotionService:
                     rules.append("circadian_inertia")
             else:
                 excess = weighted_waking - busy_limit
-                state["valence"] = max(0.30, state["valence"] - 0.015 * cushion * excess)
-                state["trust"] = max(0.20, state["trust"] - 0.004 * cushion * excess)
+                state["valence"] = max(0.28, state["valence"] - 0.015 * cushion * excess)
+                state["trust"] = max(0.25, state["trust"] - 0.0015 * cushion * excess)
                 state["loneliness"] = min(85.0, state["loneliness"] + 3.8 * cushion * excess)
                 state["last_rule"] = "prolonged_absence_decay"
                 rules.append("prolonged_absence_decay")
@@ -525,11 +620,13 @@ class EmotionService:
         state: dict[str, Any],
         user_text: str,
         now_local: datetime,
-    ) -> tuple[dict[str, Any], list[str]]:
+        *,
+        desktop_busy_context: Optional[dict[str, Any]] = None,
+    ) -> tuple[dict[str, Any], list[str], Optional[str]]:
         state = _sync_state_fields(state)
         clean = (user_text or "").strip()
         if not clean:
-            return state, []
+            return state, [], None
 
         has_apology = bool(_APOLOGY.search(clean))
         hard_offenses = {m.casefold() for m in _HARD_OFFENSE.findall(clean)}
@@ -546,32 +643,48 @@ class EmotionService:
         neg_damp = 1.0 - 0.55 * _clamp01((state["trust"] - 0.35) / 0.65)
         pos_inertia = 0.65 if (state["valence"] < 0.38 or state["conflict_active"]) else 1.0
         late_night = _LATE_NIGHT_START <= now_local.time() < time(5, 0)
+        now_utc_iso = now_local.astimezone(timezone.utc).isoformat()
+        span_before = _format_friction_span_zh(state.get("friction_started_at") or "", now_local)
+        span_override: Optional[str] = None
         rules: list[str] = []
 
         if offenses:
+            if not state["friction_started_at"]:
+                state["friction_started_at"] = now_utc_iso
             state["conflict_active"] = 1
             state["cold_streak"] += 1
             extra = 2.0 * (len(offenses) - 1)
             state["annoyance"] += (28.0 + extra) * neg_damp
             state["valence"] -= 0.22 * neg_damp
-            state["trust"] -= 0.06 * (0.7 + 0.3 * neg_damp)
+            state["trust"] -= 0.045 * (0.6 + 0.4 * neg_damp)
+            state["energy"] -= 0.028 if late_night else 0.016
             state["last_reason"] = "刚才的话有点带刺，我心里不太舒服"
             rule = "conflict_triggered_damped" if state["trust"] >= 0.70 else "conflict_triggered"
             state["last_rule"] = rule
             rules.append(rule)
+        elif is_perfunctory and _is_busy_desktop_context(desktop_busy_context):
+            # Busy on PC (coding/gaming/focused) -> exempt brief reply from trust loss & cold streak
+            state["loneliness"] = max(0.0, state["loneliness"] - 6.0)
+            state["energy"] -= 0.020 if late_night else 0.008
+            state["last_reason"] = "你正专注忙着手头的事，还抽空简短回了我一句"
+            state["last_rule"] = "busy_context_perfunctory_exempt"
+            rules.append("busy_context_perfunctory_exempt")
         elif is_perfunctory:
+            if not state["friction_started_at"]:
+                state["friction_started_at"] = now_utc_iso
             state["cold_streak"] += 1
-            if state["cold_streak"] == 1 and state["trust"] >= 0.65:
-                state["valence"] -= 0.02 * neg_damp
-                state["trust"] -= 0.004
+            state["energy"] -= 0.022 if late_night else 0.010
+            if state["cold_streak"] == 1 and state["trust"] >= 0.60:
+                state["valence"] -= 0.018 * neg_damp
+                state["trust"] -= 0.002
                 state["loneliness"] = min(85.0, state["loneliness"] + 3.0)
                 state["last_reason"] = "回得有点简短，不过你大概正忙"
                 state["last_rule"] = "perfunctory_buffered_by_trust"
                 rules.append("perfunctory_buffered_by_trust")
             else:
-                streak_mult = min(3.0, 0.65 * state["cold_streak"])
-                state["valence"] -= 0.065 * streak_mult * neg_damp
-                state["trust"] -= 0.028 * min(2.5, 0.55 * state["cold_streak"])
+                streak_mult = min(2.6, 0.55 * state["cold_streak"])
+                state["valence"] -= 0.062 * streak_mult * neg_damp
+                state["trust"] -= 0.010 * min(2.2, 0.40 * state["cold_streak"]) * neg_damp
                 state["loneliness"] = min(90.0, state["loneliness"] + 6.0 * min(3, state["cold_streak"]))
                 state["last_reason"] = "连着几句都被简短敷衍，心里悄悄沉了一点"
                 state["last_rule"] = "cold_streak_erosion"
@@ -584,15 +697,20 @@ class EmotionService:
             state["annoyance"] = max(0.0, state["annoyance"] - 32.0)
             if state["annoyance"] < 18.0:
                 state["conflict_active"] = 0
-            lift = (0.16 if was_hurt else 0.10) * (0.85 if state["valence"] < 0.30 else 1.0)
+            lift = (0.11 if was_hurt else 0.08) * (0.75 if state["valence"] < 0.32 else 1.0)
             state["valence"] += lift
-            state["trust"] += 0.07 if was_hurt else 0.03
+            state["trust"] += 0.035 if was_hurt else 0.020
             state["loneliness"] = max(0.0, state["loneliness"] - 25.0)
+            state["energy"] -= 0.025 if late_night else 0.012
             if was_hurt:
+                span_override = span_before
+                if state["valence"] > 0.38 and state["conflict_active"] == 0:
+                    state["friction_started_at"] = ""
                 state["last_reason"] = "看到你认真道歉、把话说软了，心里那口气缓过来一点"
                 state["last_rule"] = "apology_gradual_repair"
                 rules.append("apology_gradual_repair")
             else:
+                state["friction_started_at"] = ""
                 state["last_reason"] = "收到你的关心与温柔，心里暖了不少"
                 state["last_rule"] = "warm_soothing"
                 rules.append("warm_soothing")
@@ -603,16 +721,20 @@ class EmotionService:
             state["valence"] += 0.08 * pos_inertia
             state["trust"] += 0.025 * pos_inertia
             state["loneliness"] = max(0.0, state["loneliness"] - 30.0)
-            state["energy"] -= 0.03 if late_night else 0.008
+            state["energy"] -= 0.030 if late_night else 0.008
+            if state["cold_streak"] == 0 and state["conflict_active"] == 0 and state["valence"] > 0.38:
+                state["friction_started_at"] = ""
             state["last_reason"] = "和你温柔地聊了几句，心情亮堂起来"
             state["last_rule"] = "warm_interaction_lift"
             rules.append("warm_interaction_lift")
         else:
             state["cold_streak"] = 0
             state["loneliness"] = max(0.0, state["loneliness"] - 22.0)
-            state["energy"] -= 0.035 if late_night else 0.01
+            state["energy"] -= 0.035 if late_night else 0.010
             state["valence"] += 0.025 * pos_inertia
             state["trust"] += (0.015 if len(clean) >= 28 else 0.008) * pos_inertia
+            if state["conflict_active"] == 0 and state["valence"] > 0.38:
+                state["friction_started_at"] = ""
             detected = cls.detect_user_mood(clean)
             mood = detected["mood"]
             if mood == "vulnerable":
@@ -627,8 +749,8 @@ class EmotionService:
             state["last_rule"] = "steady_conversation"
             rules.append("steady_conversation")
 
-        state["updated_at"] = now_local.astimezone(timezone.utc).isoformat()
-        return _sync_state_fields(state), rules
+        state["updated_at"] = now_utc_iso
+        return _sync_state_fields(state), rules, span_override
 
     @classmethod
     def simulate_transition(
@@ -638,6 +760,7 @@ class EmotionService:
         now_local: datetime,
         user_text: Optional[str] = None,
         desktop_offline_hours: Optional[float] = None,
+        desktop_busy_context: Optional[dict[str, Any]] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pure in-memory state transition without DB I/O (used by benchmarks and unit tests)."""
         before_view = _enriched_view(state, now_local)
@@ -646,10 +769,15 @@ class EmotionService:
             before_view, now_local, desktop_offline_hours=desktop_offline_hours
         )
         sig_rules: list[str] = []
+        span_override: Optional[str] = None
         if user_text is not None and user_text.strip():
-            cur, sig_rules = cls._apply_user_signal(cur, user_text, now_local)
+            cur, sig_rules, span_override = cls._apply_user_signal(
+                cur, user_text, now_local, desktop_busy_context=desktop_busy_context
+            )
         rules = [*drift_rules, *sig_rules] or ["steady_baseline"]
-        after_view = _enriched_view(cur, now_local, turn_rules=rules)
+        after_view = _enriched_view(
+            cur, now_local, turn_rules=rules, friction_span_override=span_override
+        )
         debug = {
             "before": before_pt,
             "after": _compact_debug_point(after_view),
@@ -696,6 +824,7 @@ class EmotionService:
         tz_name: Optional[str] = None,
         now: Optional[datetime] = None,
         desktop_offline_hours: Optional[float] = None,
+        desktop_busy_context: Optional[dict[str, Any]] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically evaluate time drift + message signal and return (state, emotion_debug)."""
         self._db.init_schema()
@@ -709,6 +838,7 @@ class EmotionService:
                 now_local=now_loc,
                 user_text=user_text,
                 desktop_offline_hours=desktop_offline_hours,
+                desktop_busy_context=desktop_busy_context,
             )
             self._save_state(conn, after_view)
         return after_view, debug
@@ -721,9 +851,15 @@ class EmotionService:
         *,
         tz_name: Optional[str] = None,
         now: Optional[datetime] = None,
+        desktop_busy_context: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         state, _ = self.process_turn(
-            user_id, persona_id, user_text, tz_name=tz_name, now=now
+            user_id,
+            persona_id,
+            user_text,
+            tz_name=tz_name,
+            now=now,
+            desktop_busy_context=desktop_busy_context,
         )
         return state
 

@@ -1014,6 +1014,72 @@ class DesktopPerceptionService:
                     return round(max(0.0, float(tr.get("seconds") or 0.0) / 3600.0), 2)
         return None
 
+    def get_busy_context(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> Optional[dict[str, Any]]:
+        """Return busy/focused desktop context (including prior activity before self-chat switch)."""
+        clean_user = (user_id or "").strip() or "owner"
+        now_utc = self._resolve_now_utc(now, None)
+        with self._lock:
+            state = self._states.get(clean_user)
+            if (
+                state is None
+                or state.last_heartbeat_at is None
+                or (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
+                or state.status == "away"
+            ):
+                return None
+
+            focus_sec = (
+                max(0.0, (now_utc - state.focus_started_at).total_seconds())
+                if state.focus_started_at is not None
+                else 0.0
+            )
+            eff_cat = str(state.category or "").casefold()
+            eff_scene = str(state.scene or "").casefold()
+            eff_app = str(state.app_name or "")
+            eff_focus_min = int(focus_sec // 60)
+
+            busy_cats = frozenset({"coding", "game", "gaming", "work", "office", "studying"})
+            busy_scenes = frozenset({"coding", "gaming", "work", "study_focus"})
+
+            is_currently_busy = (
+                eff_cat in busy_cats or eff_scene in busy_scenes or eff_focus_min >= 15
+            )
+            if not is_currently_busy and (
+                state.in_self_chat
+                or (
+                    eff_cat in {"browsing", "other"}
+                    and state.current_activity_started_at is not None
+                    and (now_utc - state.current_activity_started_at).total_seconds()
+                    <= self._brief_switch_sec
+                )
+            ):
+                prev = self._extract_recent_substantive_activity(
+                    state, now_utc, skip_tail=not state.in_self_chat
+                )
+                if prev:
+                    prev_cat = str(prev.get("category") or "").casefold()
+                    prev_min = int(float(prev.get("duration_sec") or 0.0) // 60)
+                    if prev_cat in busy_cats or prev_min >= 15:
+                        eff_cat = prev_cat
+                        eff_app = "、".join(str(a) for a in (prev.get("apps") or [])[:2]) or eff_app
+                        eff_focus_min = max(eff_focus_min, prev_min)
+                        is_currently_busy = True
+
+            if not is_currently_busy:
+                return None
+
+            return {
+                "is_busy": True,
+                "online": True,
+                "status": state.status,
+                "category": eff_cat,
+                "scene": eff_scene,
+                "app_name": eff_app,
+                "focus_minutes": eff_focus_min,
+            }
+
     def format_context_block(
         self, user_id: str, *, now: Optional[datetime] = None
     ) -> str:

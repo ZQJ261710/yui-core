@@ -20,6 +20,7 @@ from kernel.app import create_app
 from kernel.config import KernelConfig
 from kernel.llm.output_parser import parse_structured_output
 from kernel.llm.prompt_builder import build_static_system_prompt
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.storage.database import SCHEMA_VERSION, KernelDatabase
 from kernel.storage.repositories import KernelRepository
@@ -162,6 +163,7 @@ class EmotionEngineTest(unittest.TestCase):
         self.assertAlmostEqual(row["trust"], 0.72, places=3)
         self.assertEqual(row["cold_streak"], 0)
         self.assertEqual(row["conflict_active"], 0)
+        self.assertEqual(row["friction_started_at"], "")
         self.assertEqual(row["last_rule"], "migrated_v3")
 
     def test_sleep_recovery_vs_unresolved_conflict_sleep_inertia(self) -> None:
@@ -287,57 +289,158 @@ class EmotionEngineTest(unittest.TestCase):
         )
         self.assertGreater(high_off["valence"], low_off["valence"])
 
-        # Multi-day perfunctory streak erodes to 低落; single apology lifts gradually without instant euphoria
+        # Multi-day perfunctory streak erodes to 低落, preserves trust inertia & real span, and fluctuates energy
         self.emotion.process_turn(
             "streak_u", "p1", "今天继续努力吧", tz_name="Europe/Madrid", now=base.astimezone(timezone.utc)
         )
         perfunctory_schedule = [
-            (timedelta(hours=2), "哦"),
-            (timedelta(hours=8), "嗯"),
-            (timedelta(days=1, hours=2), "哦"),
-            (timedelta(days=1, hours=10), "行吧"),
-            (timedelta(days=2, hours=2), "随便"),
-            (timedelta(days=2, hours=12), "嗯"),
+            (timedelta(hours=4), "哦"),    # D14 14:00 (starts friction_started_at)
+            (timedelta(hours=10), "嗯"),   # D14 20:00
+            (timedelta(days=1, hours=0), "哦"),    # D15 10:00 (morning high energy)
+            (timedelta(days=1, hours=8), "行吧"),  # D15 18:00
+            (timedelta(days=2, hours=1), "随便"),  # D16 11:00
+            (timedelta(days=2, hours=11), "嗯"),   # D16 21:00 (night lower energy)
         ]
         last_st: dict[str, Any] = {}
+        daytime_morning_e = 0.0
+        evening_night_e = 0.0
         for delta, msg in perfunctory_schedule:
+            cur_local = base + delta
             last_st, _ = self.emotion.process_turn(
                 "streak_u",
                 "p1",
                 msg,
                 tz_name="Europe/Madrid",
-                now=(base + delta).astimezone(timezone.utc),
+                now=cur_local.astimezone(timezone.utc),
             )
+            if cur_local.hour == 10:
+                daytime_morning_e = last_st["energy"]
+            elif cur_local.hour == 21:
+                evening_night_e = last_st["energy"]
+
         self.assertEqual(last_st["emotion_label"], "低落")
         self.assertLessEqual(last_st["valence"], 0.36)
+        self.assertGreaterEqual(last_st["trust"], 0.55)  # Trust inertia prevents halving
+        self.assertGreater(daytime_morning_e - evening_night_e, 0.12)  # Circadian fluctuation works
 
         apology_st, apology_dbg = self.emotion.process_turn(
             "streak_u",
             "p1",
             "对不起，这几天太敷衍冷落你了，真的抱歉",
             tz_name="Europe/Madrid",
-            now=(base + timedelta(days=3, hours=1)).astimezone(timezone.utc),
+            now=(base + timedelta(days=3, hours=0)).astimezone(timezone.utc),
         )
         self.assertIn("apology_gradual_repair", apology_dbg["rules_triggered"])
         self.assertGreater(apology_st["valence"], last_st["valence"])
         self.assertEqual(apology_st["emotion_label"], "低落")  # Inertial step, not instant "轻快"!
+        self.assertIn("三天", apology_dbg["profile_text"])
+        self.assertIsNone(_DIGIT_RE.search(apology_dbg["profile_text"]))
 
         warm1, _ = self.emotion.process_turn(
             "streak_u",
             "p1",
             "抱抱你，今晚我好好陪你聊聊天",
             tz_name="Europe/Madrid",
-            now=(base + timedelta(days=3, hours=1, minutes=10)).astimezone(timezone.utc),
+            now=(base + timedelta(days=3, hours=0, minutes=10)).astimezone(timezone.utc),
         )
         warm2, _ = self.emotion.process_turn(
             "streak_u",
             "p1",
             "谢谢你一直等我，我们一起放松聊会儿吧",
             tz_name="Europe/Madrid",
-            now=(base + timedelta(days=3, hours=1, minutes=20)).astimezone(timezone.utc),
+            now=(base + timedelta(days=3, hours=0, minutes=20)).astimezone(timezone.utc),
         )
         self.assertGreater(warm1["valence"], apology_st["valence"])
         self.assertEqual(warm2["emotion_label"], "平和")
+
+    def test_desktop_busy_context_exempts_short_replies_and_e2e_preserves_cache(self) -> None:
+        desktop = DesktopPerceptionService(self.repo, self.cfg, ttl_sec=1800.0)
+        t0 = datetime(2026, 12, 16, 14, 0, tzinfo=timezone.utc)
+
+        # User focuses on coding for 20m, switches to self-chat, and sends short "嗯" / "好"
+        desktop.ingest(
+            "busy_u",
+            process_name="code.exe",
+            window_title="emotion.py - yui-core - Visual Studio Code",
+            now=t0,
+        )
+        desktop.ingest(
+            "busy_u",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t0 + timedelta(minutes=20),
+        )
+        busy_ctx = desktop.get_busy_context("busy_u", now=t0 + timedelta(minutes=20))
+        self.assertIsNotNone(busy_ctx)
+        self.assertEqual(busy_ctx["category"], "coding")
+
+        st0 = self.emotion.get_state("busy_u", "p1", tz_name="Europe/Madrid", now=t0)
+        st1, dbg1 = self.emotion.process_turn(
+            "busy_u",
+            "p1",
+            "嗯",
+            tz_name="Europe/Madrid",
+            now=t0 + timedelta(minutes=20),
+            desktop_busy_context=busy_ctx,
+        )
+        self.assertIn("busy_context_perfunctory_exempt", dbg1["rules_triggered"])
+        self.assertEqual(st1["trust"], st0["trust"])
+        self.assertEqual(st1["cold_streak"], 0)
+        self.assertEqual(st1["emotion_label"], "平和")
+
+        # Gaming context exempts "行吧"
+        desktop.ingest(
+            "busy_u",
+            process_name="cs2.exe",
+            window_title="Counter-Strike 2",
+            now=t0 + timedelta(minutes=45),
+        )
+        game_ctx = desktop.get_busy_context("busy_u", now=t0 + timedelta(minutes=45))
+        self.assertIsNotNone(game_ctx)
+        self.assertEqual(game_ctx["category"], "game")
+        st2, dbg2 = self.emotion.process_turn(
+            "busy_u",
+            "p1",
+            "行吧",
+            tz_name="Europe/Madrid",
+            now=t0 + timedelta(minutes=45),
+            desktop_busy_context=game_ctx,
+        )
+        self.assertIn("busy_context_perfunctory_exempt", dbg2["rules_triggered"])
+        self.assertEqual(st2["trust"], st1["trust"])
+        self.assertEqual(st2["cold_streak"], 0)
+
+        # End-to-end HTTP route wires DesktopPerceptionService.get_busy_context -> ChatResponse.emotion_debug
+        llm = _FakeEmotionChatLLM()
+        app = create_app(self.cfg, llm_client=llm, start_scheduler=False)
+        headers = {"Authorization": f"Bearer {self.cfg.core_token}"}
+        with TestClient(app) as client:
+            persona = app.state.runtime.repo.ensure_default_persona(self.cfg.default_persona_id)
+            expected_sys = build_static_system_prompt(persona)
+            now_iso = time_utils.to_iso_utc(time_utils.now_utc())
+            rep = client.post(
+                "/v1/perception/desktop",
+                headers=headers,
+                json={
+                    "user_id": "owner",
+                    "process_name": "code.exe",
+                    "window_title": "main.py - Visual Studio Code",
+                    "idle_seconds": 1.0,
+                    "timestamp": now_iso,
+                },
+            )
+            self.assertEqual(rep.status_code, 200)
+            chat_res = client.post(
+                "/v1/chat",
+                headers=headers,
+                json={"user_id": "owner", "channel": "lingyuan_study", "message": "好"},
+            )
+            self.assertEqual(chat_res.status_code, 200)
+            dbg_http = chat_res.json()["emotion_debug"]
+            self.assertIn("busy_context_perfunctory_exempt", dbg_http["rules_triggered"])
+            self.assertEqual(dbg_http["after"]["trust"], dbg_http["before"]["trust"])
+            self.assertEqual(llm.calls[-1]["messages"][0]["content"], expected_sys)
+            self.assertIsNone(_DIGIT_RE.search(dbg_http["profile_text"]))
 
     def test_behavioral_profile_prompt_cache_and_chat_emotion_debug(self) -> None:
         llm = _FakeEmotionChatLLM()
@@ -445,11 +548,17 @@ class EmotionEngineTest(unittest.TestCase):
         self.assertIn("sleep_recovery", replay["emotion_debug"]["rules_triggered"])
 
         week = bench_emotion.run_simulate_week(tz_name="Europe/Madrid")
-        self.assertEqual(len(week["scenarios"]), 3)
+        self.assertEqual(len(week["scenarios"]), 4)
         self.assertEqual(week["scenarios"][0]["steps"][2]["after"]["label"], "轻快")
         self.assertEqual(week["scenarios"][1]["steps"][6]["after"]["label"], "低落")
+        self.assertEqual(week["scenarios"][1]["steps"][7]["after"]["label"], "低落")
+        self.assertIn("三天", week["scenarios"][1]["steps"][7]["profile"])
         self.assertEqual(week["scenarios"][1]["steps"][-1]["after"]["label"], "平和")
         self.assertEqual(week["scenarios"][2]["steps"][0]["after"]["label"], "平和")
+        self.assertEqual(week["scenarios"][3]["steps"][-1]["after"]["label"], "平和")
+        self.assertIn(
+            "busy_context_perfunctory_exempt", week["scenarios"][3]["steps"][-1]["rules"]
+        )
 
 
 if __name__ == "__main__":

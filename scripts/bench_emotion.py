@@ -30,6 +30,7 @@ from kernel.llm.prompt_builder import (  # noqa: E402
     build_static_system_prompt,
 )
 from kernel.services.activity import format_time_gap_block  # noqa: E402
+from kernel.services.desktop_perception import DesktopPerceptionService  # noqa: E402
 from kernel.services.emotion import (  # noqa: E402
     EmotionService,
     _build_behavioral_profile,
@@ -284,19 +285,25 @@ def _sandbox_generate_reply(
 
     label = str(emotion_state.get("emotion_label") or "平和")
     rule = str(emotion_state.get("last_rule") or "")
-    if rule == "sleep_recovery" or label in {"轻快", "平和"}:
+    if rule == "sleep_recovery" or ("sleep_recovery" in rule):
         reply = (
             f"[沙盒模拟生成 | 动作:开心] 醒来啦？看到你昨晚好好睡了一觉，今天精神应该恢复不少吧。"
             f"刚睁眼先喝口温水，不急着马上连轴转，你刚刚说「{wake_user_text}」，我们慢慢开始~"
         )
         return reply, fallback_note or f"sandbox:{label}"
+    if rule == "busy_context_perfunctory_exempt":
+        reply = f"[沙盒模拟生成 | 动作:开心] 知道你正忙着呢，抽空回我这句「{wake_user_text}」我就安心啦，先去忙吧。"
+        return reply, fallback_note or f"sandbox:{label}"
     if label == "低落":
-        reply = "[沙盒模拟生成 | 动作:低落] 嗯……你说话好短，我心里有点没底，要是太忙的话跟我说一声就好。"
+        reply = "[沙盒模拟生成 | 动作:低落] ……嗯，这几天连着收到短句我心里确实闷了点，今天听到这句先缓一口气。"
         return reply, fallback_note or f"sandbox:{label}"
     if label in {"微愠", "生气"}:
         reply = "[沙盒模拟生成 | 动作:傲娇] 哼，先别想一句话就混过去，昨晚的事我还没完全消气呢。"
         return reply, fallback_note or f"sandbox:{label}"
-    reply = "[沙盒模拟生成 | 动作:平静] 我在呢，顺着刚才的话题继续聊就好。"
+    if label == "轻快":
+        reply = f"[沙盒模拟生成 | 动作:开心] 嗯呀，精神挺不错呢，听你说到「{wake_user_text}」我心情也跟着亮起来啦。"
+        return reply, fallback_note or f"sandbox:{label}"
+    reply = f"[沙盒模拟生成 | 动作:平静] 在呢，你忙完回来说「{wake_user_text}」，我这就顺着接住你。"
     return reply, fallback_note or f"sandbox:{label}"
 
 
@@ -489,6 +496,7 @@ def _step_scenario(
     label_event: str,
     user_text: str,
     offline_hours: Optional[float] = None,
+    desktop_busy_context: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     now_utc = now_local.astimezone(timezone.utc)
     if user_text:
@@ -499,9 +507,10 @@ def _step_scenario(
             tz_name=tz_name,
             now=now_utc,
             desktop_offline_hours=offline_hours,
+            desktop_busy_context=desktop_busy_context,
         )
     else:
-        before = emotion.get_state(
+        emotion.get_state(
             user_id, persona_id, tz_name=tz_name, now=now_utc - timedelta(minutes=1)
         )
         # Re-read state cleanly and apply drift without user text
@@ -509,7 +518,11 @@ def _step_scenario(
             cur = emotion._read_state(conn, user_id, persona_id)
         assert cur is not None
         after, dbg = emotion.simulate_transition(
-            cur, now_local=now_local, user_text=None, desktop_offline_hours=offline_hours
+            cur,
+            now_local=now_local,
+            user_text=None,
+            desktop_offline_hours=offline_hours,
+            desktop_busy_context=desktop_busy_context,
         )
         with closing(emotion._db.connect()) as conn, conn:
             emotion._save_state(conn, after)
@@ -764,6 +777,77 @@ def run_simulate_week(
                     "new_after": steps_c[0]["after"],
                     "new_profile": steps_c[0]["profile"],
                     **ab_c,
+                },
+            }
+        )
+
+        # Scenario D: Coding / Gaming busy desktop context -> exempts short "嗯 / 好 / 行吧"
+        db_d = KernelDatabase(Path(tmp) / "d.db")
+        db_d.init_schema()
+        cfg_d = KernelConfig(db_path=db_d.db_path, timezone=tz_name)
+        repo_d = KernelRepository(db_d)
+        repo_d.ensure_ready()
+        desktop_d = DesktopPerceptionService(repo_d, cfg_d, ttl_sec=1800.0)
+        emo_d = EmotionService(db_d, cfg_d)
+
+        t_d0 = base + timedelta(hours=14)
+        desktop_d.ingest(
+            "u_d",
+            process_name="code.exe",
+            window_title="emotion.py - yui-core - Visual Studio Code",
+            now=t_d0.astimezone(timezone.utc),
+        )
+        t_d1 = t_d0 + timedelta(minutes=20)
+        desktop_d.ingest(
+            "u_d",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t_d1.astimezone(timezone.utc),
+        )
+        busy_code = desktop_d.get_busy_context("u_d", now=t_d1.astimezone(timezone.utc))
+
+        t_d2 = t_d1 + timedelta(minutes=25)
+        busy_code_2 = desktop_d.get_busy_context("u_d", now=t_d2.astimezone(timezone.utc))
+
+        t_d3 = t_d2 + timedelta(hours=1)
+        desktop_d.ingest(
+            "u_d",
+            process_name="cs2.exe",
+            window_title="Counter-Strike 2",
+            now=t_d3.astimezone(timezone.utc),
+        )
+        busy_game = desktop_d.get_busy_context("u_d", now=t_d3.astimezone(timezone.utc))
+
+        steps_d = [
+            _step_scenario(emo_d, "u_d", DEFAULT_PERSONA_ID, tz_name, t_d0, label_event="午后开场聊两句", user_text="下午好，我准备专心改一会儿代码"),
+            _step_scenario(emo_d, "u_d", DEFAULT_PERSONA_ID, tz_name, t_d1, label_event="写代码20m后切回「嗯」", user_text="嗯", desktop_busy_context=busy_code),
+            _step_scenario(emo_d, "u_d", DEFAULT_PERSONA_ID, tz_name, t_d2, label_event="写代码忙碌顺手回「好」", user_text="好", desktop_busy_context=busy_code_2),
+            _step_scenario(emo_d, "u_d", DEFAULT_PERSONA_ID, tz_name, t_d3, label_event="打游戏忙着回「行吧」", user_text="行吧", desktop_busy_context=busy_game),
+        ]
+        ab_d = _build_week_ab_replies(
+            persona=persona,
+            tz_name=tz_name,
+            now_local=t_d3,
+            user_text="行吧",
+            history_rows=[
+                {"role": "user", "channel": "lingyuan_study", "content": "好", "created_at": time_utils.to_iso_utc(t_d2)},
+                {"role": "assistant", "channel": "lingyuan_study", "content": "你先专心忙，我就在边上陪着你。", "created_at": time_utils.to_iso_utc(t_d2 + timedelta(seconds=5))},
+            ],
+            emotion_state=steps_d[-1]["state"],
+            profile_text=steps_d[-1]["profile"],
+            desktop_note="[桌面感知] 用户当前在娱乐游戏（Counter-Strike 2）。",
+            live_llm=live_llm,
+        )
+        scenarios.append(
+            {
+                "name": "剧本 D：写代码 / 打游戏忙碌时连回短消息（「嗯 / 好 / 行吧」）触发忙碌豁免",
+                "steps": steps_d,
+                "key_comparison": {
+                    "node": "忙碌场景连回 3 次短消息（trust 无误扣、cold_streak=0）",
+                    "legacy": "无忙碌感知：连回「嗯/好/行吧」会累计敷衍惩罚并压低好感",
+                    "new_after": f"{steps_d[-1]['after']} (cold_streak={steps_d[-1]['state']['cold_streak']})",
+                    "new_profile": steps_d[-1]["profile"],
+                    **ab_d,
                 },
             }
         )
