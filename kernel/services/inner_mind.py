@@ -115,9 +115,9 @@ class InnerMindService:
         unknown = fields.keys() - _MIND_FIELDS
         if unknown:
             raise ValueError(f"Unknown mind state fields: {', '.join(sorted(unknown))}")
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         updated_at = time_utils.to_iso_utc(now)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO cyber_mind_state (user_id, persona_id, updated_at)
@@ -151,10 +151,10 @@ class InnerMindService:
         meta: Optional[dict[str, Any]] = None,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         created_at = time_utils.to_iso_utc(now)
         meta_json = json.dumps(meta or {}, ensure_ascii=False)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO cyber_stream (user_id, persona_id, kind, text, meta_json, created_at)
@@ -179,8 +179,8 @@ class InnerMindService:
     def list_stream(
         self, user_id: str, persona_id: str, *, limit: int = 20
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM cyber_stream
@@ -218,8 +218,8 @@ class InnerMindService:
             cat = "habit"
         norm = _normalize_impression(clean)
         ts = time_utils.to_iso_utc(now)
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT id, content FROM cyber_impressions
@@ -278,8 +278,8 @@ class InnerMindService:
     def list_impressions(
         self, user_id: str, persona_id: str, *, limit: int = 15
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM cyber_impressions
@@ -291,8 +291,8 @@ class InnerMindService:
         return [dict(r) for r in rows]
 
     def delete_impression(self, user_id: str, impression_id: int) -> bool:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             return (
                 conn.execute(
                     "DELETE FROM cyber_impressions WHERE user_id = ? AND id = ?",
@@ -314,8 +314,8 @@ class InnerMindService:
         thought: str = "",
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO cyber_discoveries (
@@ -348,8 +348,8 @@ class InnerMindService:
         only_unshared: bool = False,
         limit: int = 15,
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM cyber_discoveries
@@ -363,8 +363,8 @@ class InnerMindService:
     def mark_discovery_shared(
         self, user_id: str, discovery_id: int
     ) -> Optional[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute(
                 "UPDATE cyber_discoveries SET shared = 1 WHERE user_id = ? AND id = ?",
                 (user_id, int(discovery_id)),
@@ -387,8 +387,8 @@ class InnerMindService:
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
         now_loc = self._local_now(user_id, now)
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO cyber_journal (
@@ -412,8 +412,8 @@ class InnerMindService:
     def list_journal(
         self, user_id: str, persona_id: str, *, limit: int = 14
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM cyber_journal
@@ -434,7 +434,8 @@ class InnerMindService:
     ) -> dict[str, Any]:
         now_loc = self._local_now(user_id, now)
         state = self.get_mind_state(user_id, persona_id, now=now_loc)
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             unshared_count = conn.execute(
                 """
                 SELECT COUNT(*) FROM cyber_discoveries

@@ -64,13 +64,14 @@ async def get_state(
     user_id: str = Query(default="owner"),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    return _build_state_snapshot(rt, user_id)
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
+    return _build_state_snapshot(rt, clean_user)
 
 
 @router.patch("/state")
 async def patch_state(req: StatePatchRequest, request: Request) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (req.user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), req.user_id)
     profile = rt.repo.get_or_create_profile(
         clean_user,
         default_persona_id=rt.config.default_persona_id,
@@ -96,6 +97,8 @@ async def patch_state(req: StatePatchRequest, request: Request) -> dict[str, Any
 
     if updates:
         profile = rt.repo.update_profile(clean_user, **updates)
+        if "timezone" in updates:
+            rt.auth_store.update_user_timezone(clean_user, updates["timezone"])
 
     persona_id = str(profile.get("active_persona_id") or rt.config.default_persona_id)
     if req.reset_emotion:
@@ -126,6 +129,9 @@ async def get_persona(persona_id: str, request: Request) -> dict[str, Any]:
 @router.post("/personas")
 async def create_persona(req: PersonaCreateRequest, request: Request) -> dict[str, Any]:
     rt = _runtime(request)
+    auth_ctx = getattr(request.state, "auth", None)
+    if auth_ctx is not None and auth_ctx.role != "owner":
+        raise HTTPException(status_code=403, detail="Owner role required")
     pid = (req.id or "").strip()
     if not pid:
         raise HTTPException(status_code=400, detail="Persona id must not be empty")
@@ -148,6 +154,9 @@ async def update_persona(
     persona_id: str, req: PersonaPatchRequest, request: Request
 ) -> dict[str, Any]:
     rt = _runtime(request)
+    auth_ctx = getattr(request.state, "auth", None)
+    if auth_ctx is not None and auth_ctx.role != "owner":
+        raise HTTPException(status_code=403, detail="Owner role required")
     existing = rt.repo.get_persona(persona_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"Persona '{persona_id}' not found")
@@ -186,6 +195,9 @@ async def update_persona(
 @router.delete("/personas/{persona_id}")
 async def delete_persona(persona_id: str, request: Request) -> dict[str, Any]:
     rt = _runtime(request)
+    auth_ctx = getattr(request.state, "auth", None)
+    if auth_ctx is not None and auth_ctx.role != "owner":
+        raise HTTPException(status_code=403, detail="Owner role required")
     if persona_id.strip() == rt.config.default_persona_id:
         raise HTTPException(status_code=400, detail="Cannot delete default persona")
     deleted = rt.repo.delete_persona(persona_id)
@@ -202,7 +214,7 @@ async def get_history(
     persona_id: Optional[str] = Query(default=None),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     messages = rt.repo.get_recent_messages(clean_user, limit=limit, persona_id=persona_id)
     return {"ok": True, "user_id": clean_user, "messages": messages}
 
@@ -213,6 +225,6 @@ async def clear_history(
     user_id: str = Query(default="owner"),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     rt.repo.clear_messages(clean_user)
     return {"ok": True, "user_id": clean_user, "cleared": True}

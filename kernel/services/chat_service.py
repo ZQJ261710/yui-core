@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import logging
+import asyncio
 from datetime import timedelta
+import logging
 from typing import Any, AsyncIterator, Optional
 
 from kernel import time_utils
@@ -39,6 +40,7 @@ from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
 from kernel.services.life import LifeService
+from kernel.services.locks import UserLockManager
 from kernel.services.memory import MemoryService
 from kernel.services.mutter import MutterAndVoiceService
 from kernel.services.proactive import ProactiveService
@@ -71,6 +73,7 @@ class ChatService:
         proactive: ProactiveService,
         mutter: MutterAndVoiceService,
         desktop: Optional[DesktopPerceptionService] = None,
+        user_locks: Optional[UserLockManager] = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -87,6 +90,11 @@ class ChatService:
         self._proactive = proactive
         self._mutter = mutter
         self._desktop = desktop
+        self._user_locks = user_locks if user_locks is not None else UserLockManager()
+
+    def get_user_lock(self, user_id: str) -> asyncio.Lock:
+        """Return the shared per-user asyncio.Lock so concurrent turns serialize cleanly."""
+        return self._user_locks.get(user_id)
 
     def _prepare_turn(self, req: ChatRequest) -> dict[str, Any]:
         user_id = (req.user_id or "owner").strip() or "owner"
@@ -122,6 +130,23 @@ class ChatService:
             if self._desktop is not None
             else None
         )
+        last_assistant_reply: Optional[str] = None
+        for item in reversed(history_rows):
+            row_pid = str(item.get("persona_id") or "").strip()
+            if row_pid and row_pid != persona_id:
+                continue
+            ch = str(item.get("channel") or "").strip().lower()
+            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            legacy_src = str(meta.get("legacy_source") or "").strip().lower()
+            if ch in {"proactive", "reminder", "system"} or legacy_src in {
+                "proactive",
+                "reminder",
+                "screen_watch",
+            }:
+                continue
+            if str(item.get("role") or "").strip().lower() == "assistant":
+                last_assistant_reply = str(item.get("content") or "")
+            break
         emotion_state, emotion_debug = self._emotion.process_turn(
             user_id,
             persona_id,
@@ -130,6 +155,7 @@ class ChatService:
             now=now_utc,
             desktop_offline_hours=desktop_offline_hours,
             desktop_busy_context=desktop_busy_context,
+            last_assistant_reply=last_assistant_reply,
         )
 
         return {
@@ -419,202 +445,103 @@ class ChatService:
         )
 
     async def handle_chat(self, req: ChatRequest) -> ChatResponse:
-        """Process a synchronous chat request and fire background updates after returning."""
-        ctx_data = self._prepare_turn(req)
-        approval_resp = await self._maybe_handle_pending_approval(req, ctx_data)
-        if approval_resp is not None:
-            return approval_resp
+        """Process a synchronous chat request under a per-user lock and fire background updates."""
+        async with self.get_user_lock(req.user_id):
+            ctx_data = self._prepare_turn(req)
+            approval_resp = await self._maybe_handle_pending_approval(req, ctx_data)
+            if approval_resp is not None:
+                return approval_resp
 
-        user_id = ctx_data["user_id"]
-        persona = ctx_data["persona"]
-        persona_id = ctx_data["persona_id"]
-        tz_name = ctx_data["tz_name"]
-        emotion_state = ctx_data["emotion_state"]
+            user_id = ctx_data["user_id"]
+            persona = ctx_data["persona"]
+            persona_id = ctx_data["persona_id"]
+            tz_name = ctx_data["tz_name"]
+            emotion_state = ctx_data["emotion_state"]
 
-        dyn = self._build_dynamic_context(req, ctx_data)
-        images = [
-            {"mime_type": img.mime_type, "data_b64": img.data_b64}
-            for img in req.images
-            if img.data_b64
-        ]
-        messages = build_chat_messages(
-            persona,
-            ctx_data["bucketed_history"],
-            ctx_data["user_text"],
-            dynamic_context=dyn,
-            user_images=images or None,
-            timezone=tz_name,
-        )
-
-        # Persist user message AFTER reading history so current turn is not duplicated.
-        self._persist_user_turn(req, ctx_data)
-
-        tool_ctx = ToolContext(
-            user_id=user_id,
-            channel=req.channel or "web",
-            persona_id=ctx_data["persona_id"],
-            config=self._config,
-            repo=self._repo,
-            bus=self._bus,
-        )
-        tool_schemas = self._tools.export_openai_schemas()
-
-        async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-            return await self._tools.execute_tool(name, args, tool_ctx)
-
-        result = await self._llm.complete_with_tools(
-            messages,
-            tools=tool_schemas or None,
-            tool_executor=_exec_tool,
-            user_id=user_id,
-            channel=req.channel or "web",
-            source="chat",
-            fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
-            is_background=False,
-        )
-
-        reply_text = str(result.get("reply") or "").strip()
-        action_val = str(result.get("action") or ActionEnum.NEUTRAL.value)
-        try:
-            action_enum = ActionEnum(action_val)
-        except ValueError:
-            action_enum = ActionEnum.NEUTRAL
-
-        raw_trace = result.get("tool_trace") or []
-        trace_items = [
-            ToolTraceItem(
-                tool=str(item.get("tool") or item.get("name") or ""),
-                status=str(item.get("status") or ""),
-                summary=str(item.get("summary") or ""),
+            dyn = self._build_dynamic_context(req, ctx_data)
+            images = [
+                {"mime_type": img.mime_type, "data_b64": img.data_b64}
+                for img in req.images
+                if img.data_b64
+            ]
+            messages = build_chat_messages(
+                persona,
+                ctx_data["bucketed_history"],
+                ctx_data["user_text"],
+                dynamic_context=dyn,
+                user_images=images or None,
+                timezone=tz_name,
             )
-            for item in raw_trace
-            if isinstance(item, dict)
-        ]
-        raw_approvals = result.get("pending_approvals") or []
-        approval_items = [
-            PendingApprovalItem(
-                id=int(item.get("id") or 0),
-                tool_name=str(item.get("tool_name") or ""),
-                target_device_id=str(item.get("target_device_id") or ""),
-                summary=str(item.get("summary") or ""),
-                status=str(item.get("status") or "pending"),
+
+            # Persist user message AFTER reading history so current turn is not duplicated.
+            self._persist_user_turn(req, ctx_data)
+
+            tool_ctx = ToolContext(
+                user_id=user_id,
+                channel=req.channel or "web",
+                persona_id=ctx_data["persona_id"],
+                config=self._config,
+                repo=self._repo,
+                bus=self._bus,
             )
-            for item in raw_approvals
-            if isinstance(item, dict) and item.get("id")
-        ]
-        attachments = list(result.get("attachments") or [])
+            tool_schemas = self._tools.export_openai_schemas()
 
-        assistant_msg = self._repo.add_message(
-            user_id=user_id,
-            persona_id=persona_id,
-            channel=req.channel or "web",
-            role="assistant",
-            content=reply_text,
-            action=action_enum.value,
-            meta={
-                "tool_trace": [t.model_dump() for t in trace_items],
-                "attachments": attachments,
-            },
-        )
-        voice_hint = self._mutter.decide_voice_reply(
-            user_id=user_id,
-            channel=req.channel or "web",
-            user_text=ctx_data["user_text"],
-            reply_text=reply_text,
-            input_is_voice=req.input_is_voice,
-            emotion_label=str(emotion_state.get("emotion_label") or ""),
-            action=action_enum.value,
-        )
+            async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                return await self._tools.execute_tool(name, args, tool_ctx)
 
-        self._schedule_post_chat(ctx_data=ctx_data, reply_text=reply_text)
-        return ChatResponse(
-            ok=True,
-            reply=reply_text,
-            action=action_enum,
-            emotion=emotion_state,
-            emotion_debug=ctx_data["emotion_debug"],
-            voice_hint=voice_hint,
-            attachments=attachments,
-            pending_approvals=approval_items,
-            tool_trace=trace_items,
-            message_id=assistant_msg.get("id"),
-            usage=dict(result.get("usage") or {}),
-        )
+            result = await self._llm.complete_with_tools(
+                messages,
+                tools=tool_schemas or None,
+                tool_executor=_exec_tool,
+                user_id=user_id,
+                channel=req.channel or "web",
+                source="chat",
+                fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
+                is_background=False,
+            )
 
-    async def handle_chat_stream(self, req: ChatRequest) -> AsyncIterator[dict[str, Any]]:
-        """Stream SSE events (`tool`/`action`/`delta`/`done`) and run post-chat work after done."""
-        ctx_data = self._prepare_turn(req)
-        approval_resp = await self._maybe_handle_pending_approval(req, ctx_data)
-        if approval_resp is not None:
-            yield {"event": "action", "data": {"action": approval_resp.action.value}}
-            if approval_resp.reply:
-                yield {"event": "delta", "data": {"text": approval_resp.reply}}
-            yield {"event": "done", "data": approval_resp.model_dump(mode="json")}
-            return
+            reply_text = str(result.get("reply") or "").strip()
+            action_val = str(result.get("action") or ActionEnum.NEUTRAL.value)
+            try:
+                action_enum = ActionEnum(action_val)
+            except ValueError:
+                action_enum = ActionEnum.NEUTRAL
 
-        user_id = ctx_data["user_id"]
-        persona = ctx_data["persona"]
-        persona_id = ctx_data["persona_id"]
-        tz_name = ctx_data["tz_name"]
-        emotion_state = ctx_data["emotion_state"]
+            raw_trace = result.get("tool_trace") or []
+            trace_items = [
+                ToolTraceItem(
+                    tool=str(item.get("tool") or item.get("name") or ""),
+                    status=str(item.get("status") or ""),
+                    summary=str(item.get("summary") or ""),
+                )
+                for item in raw_trace
+                if isinstance(item, dict)
+            ]
+            raw_approvals = result.get("pending_approvals") or []
+            approval_items = [
+                PendingApprovalItem(
+                    id=int(item.get("id") or 0),
+                    tool_name=str(item.get("tool_name") or ""),
+                    target_device_id=str(item.get("target_device_id") or ""),
+                    summary=str(item.get("summary") or ""),
+                    status=str(item.get("status") or "pending"),
+                )
+                for item in raw_approvals
+                if isinstance(item, dict) and item.get("id")
+            ]
+            attachments = list(result.get("attachments") or [])
 
-        dyn = self._build_dynamic_context(req, ctx_data)
-        images = [
-            {"mime_type": img.mime_type, "data_b64": img.data_b64}
-            for img in req.images
-            if img.data_b64
-        ]
-        messages = build_chat_messages(
-            persona,
-            ctx_data["bucketed_history"],
-            ctx_data["user_text"],
-            dynamic_context=dyn,
-            user_images=images or None,
-            timezone=tz_name,
-        )
-        self._persist_user_turn(req, ctx_data)
-
-        tool_ctx = ToolContext(
-            user_id=user_id,
-            channel=req.channel or "web",
-            persona_id=ctx_data["persona_id"],
-            config=self._config,
-            repo=self._repo,
-            bus=self._bus,
-        )
-        tool_schemas = self._tools.export_openai_schemas()
-
-        async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
-            return await self._tools.execute_tool(name, args, tool_ctx)
-
-        async for chunk in self._llm.stream_with_tools(
-            messages,
-            tools=tool_schemas or None,
-            tool_executor=_exec_tool,
-            user_id=user_id,
-            channel=req.channel or "web",
-            source="chat",
-            fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
-            is_background=False,
-        ):
-            ev_type = chunk.get("event")
-            if ev_type != "done":
-                yield chunk
-                continue
-
-            done_data = dict(chunk.get("data") or {})
-            reply_text = str(done_data.get("reply") or "").strip()
-            action_val = str(done_data.get("action") or ActionEnum.NEUTRAL.value)
-            attachments = list(done_data.get("attachments") or [])
-            tool_trace = list(done_data.get("tool_trace") or [])
             assistant_msg = self._repo.add_message(
                 user_id=user_id,
                 persona_id=persona_id,
                 channel=req.channel or "web",
                 role="assistant",
                 content=reply_text,
-                action=action_val,
-                meta={"tool_trace": tool_trace, "attachments": attachments},
+                action=action_enum.value,
+                meta={
+                    "tool_trace": [t.model_dump() for t in trace_items],
+                    "attachments": attachments,
+                },
             )
             voice_hint = self._mutter.decide_voice_reply(
                 user_id=user_id,
@@ -623,23 +550,124 @@ class ChatService:
                 reply_text=reply_text,
                 input_is_voice=req.input_is_voice,
                 emotion_label=str(emotion_state.get("emotion_label") or ""),
-                action=action_val,
+                action=action_enum.value,
             )
-            done_payload = {
-                "ok": True,
-                "reply": reply_text,
-                "action": action_val,
-                "emotion": emotion_state,
-                "emotion_debug": ctx_data["emotion_debug"],
-                "voice_hint": voice_hint,
-                "attachments": attachments,
-                "pending_approvals": list(done_data.get("pending_approvals") or []),
-                "tool_trace": tool_trace,
-                "message_id": assistant_msg.get("id"),
-                "usage": dict(done_data.get("usage") or {}),
-            }
-            yield {"event": "done", "data": done_payload}
+
             self._schedule_post_chat(ctx_data=ctx_data, reply_text=reply_text)
+            return ChatResponse(
+                ok=True,
+                reply=reply_text,
+                action=action_enum,
+                emotion=emotion_state,
+                emotion_debug=ctx_data["emotion_debug"],
+                voice_hint=voice_hint,
+                attachments=attachments,
+                pending_approvals=approval_items,
+                tool_trace=trace_items,
+                message_id=assistant_msg.get("id"),
+                usage=dict(result.get("usage") or {}),
+            )
+
+    async def handle_chat_stream(self, req: ChatRequest) -> AsyncIterator[dict[str, Any]]:
+        """Stream SSE events (`tool`/`action`/`delta`/`done`) under a per-user lock."""
+        async with self.get_user_lock(req.user_id):
+            ctx_data = self._prepare_turn(req)
+            approval_resp = await self._maybe_handle_pending_approval(req, ctx_data)
+            if approval_resp is not None:
+                yield {"event": "action", "data": {"action": approval_resp.action.value}}
+                if approval_resp.reply:
+                    yield {"event": "delta", "data": {"text": approval_resp.reply}}
+                yield {"event": "done", "data": approval_resp.model_dump(mode="json")}
+                return
+
+            user_id = ctx_data["user_id"]
+            persona = ctx_data["persona"]
+            persona_id = ctx_data["persona_id"]
+            tz_name = ctx_data["tz_name"]
+            emotion_state = ctx_data["emotion_state"]
+
+            dyn = self._build_dynamic_context(req, ctx_data)
+            images = [
+                {"mime_type": img.mime_type, "data_b64": img.data_b64}
+                for img in req.images
+                if img.data_b64
+            ]
+            messages = build_chat_messages(
+                persona,
+                ctx_data["bucketed_history"],
+                ctx_data["user_text"],
+                dynamic_context=dyn,
+                user_images=images or None,
+                timezone=tz_name,
+            )
+            self._persist_user_turn(req, ctx_data)
+
+            tool_ctx = ToolContext(
+                user_id=user_id,
+                channel=req.channel or "web",
+                persona_id=ctx_data["persona_id"],
+                config=self._config,
+                repo=self._repo,
+                bus=self._bus,
+            )
+            tool_schemas = self._tools.export_openai_schemas()
+
+            async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+                return await self._tools.execute_tool(name, args, tool_ctx)
+
+            async for chunk in self._llm.stream_with_tools(
+                messages,
+                tools=tool_schemas or None,
+                tool_executor=_exec_tool,
+                user_id=user_id,
+                channel=req.channel or "web",
+                source="chat",
+                fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
+                is_background=False,
+            ):
+                ev_type = chunk.get("event")
+                if ev_type != "done":
+                    yield chunk
+                    continue
+
+                done_data = dict(chunk.get("data") or {})
+                reply_text = str(done_data.get("reply") or "").strip()
+                action_val = str(done_data.get("action") or ActionEnum.NEUTRAL.value)
+                attachments = list(done_data.get("attachments") or [])
+                tool_trace = list(done_data.get("tool_trace") or [])
+                assistant_msg = self._repo.add_message(
+                    user_id=user_id,
+                    persona_id=persona_id,
+                    channel=req.channel or "web",
+                    role="assistant",
+                    content=reply_text,
+                    action=action_val,
+                    meta={"tool_trace": tool_trace, "attachments": attachments},
+                )
+                voice_hint = self._mutter.decide_voice_reply(
+                    user_id=user_id,
+                    channel=req.channel or "web",
+                    user_text=ctx_data["user_text"],
+                    reply_text=reply_text,
+                    input_is_voice=req.input_is_voice,
+                    emotion_label=str(emotion_state.get("emotion_label") or ""),
+                    action=action_val,
+                )
+                done_payload = {
+                    "ok": True,
+                    "reply": reply_text,
+                    "action": action_val,
+                    "emotion": emotion_state,
+                    "emotion_debug": ctx_data["emotion_debug"],
+                    "voice_hint": voice_hint,
+                    "attachments": attachments,
+                    "pending_approvals": list(done_data.get("pending_approvals") or []),
+                    "tool_trace": tool_trace,
+                    "message_id": assistant_msg.get("id"),
+                    "usage": dict(done_data.get("usage") or {}),
+                }
+                yield {"event": "done", "data": done_payload}
+                self._schedule_post_chat(ctx_data=ctx_data, reply_text=reply_text)
 
     async def handle_event(
         self,

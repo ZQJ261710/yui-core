@@ -67,6 +67,30 @@ _PERFUNCTORY = re.compile(
     r"^(?:哦+|嗯+|呃+|行吧?|好吧?|好的|随便|知道了?|算了|呵+|切|无所谓|ok|k|\.+|。+)$",
     re.IGNORECASE,
 )
+_DISMISSIVE_SHORT = re.compile(r"^(?:呵+|切|无所谓|\.+|。+)$", re.IGNORECASE)
+_TRAILING_STAGE_DIR_RE = re.compile(r"(?:[（(][^）)]{0,40}[）)]\s*)+$")
+_ASSISTANT_QUESTION_END_RE = re.compile(r"(?:[？?]|吗|嘛)[」』”\"'~～!！\s]*$")
+_ASSISTANT_SOLICITATION_RE = re.compile(
+    r"(?:好不好|要不要|行不行|对不对|对吗|是不是|有没有|可以吗|行吗|好吗|"
+    r"想不想|愿不愿意|方便吗|需要吗|睡了吗|吃了吗|吃饭了吗|到家了吗|忙完了吗)"
+    r"[」』”\"'~～？?！!\s]*$"
+)
+
+
+def assistant_ended_with_question(text: Optional[str]) -> bool:
+    """Return True if the assistant's previous message ended with an explicit question or prompt."""
+    clean = " ".join((text or "").split())
+    if not clean:
+        return False
+    clean = _TRAILING_STAGE_DIR_RE.sub("", clean).strip()
+    if not clean:
+        return False
+    segments = [seg.strip() for seg in re.split(r"[\n。！!]+", clean) if seg.strip()]
+    tail = segments[-1] if segments else clean
+    return bool(
+        _ASSISTANT_QUESTION_END_RE.search(tail)
+        or _ASSISTANT_SOLICITATION_RE.search(tail)
+    )
 
 _USER_MOOD_PATTERNS = (
     (
@@ -622,6 +646,7 @@ class EmotionService:
         now_local: datetime,
         *,
         desktop_busy_context: Optional[dict[str, Any]] = None,
+        last_assistant_reply: Optional[str] = None,
     ) -> tuple[dict[str, Any], list[str], Optional[str]]:
         state = _sync_state_fields(state)
         clean = (user_text or "").strip()
@@ -669,6 +694,17 @@ class EmotionService:
             state["last_reason"] = "你正专注忙着手头的事，还抽空简短回了我一句"
             state["last_rule"] = "busy_context_perfunctory_exempt"
             rules.append("busy_context_perfunctory_exempt")
+        elif (
+            is_perfunctory
+            and not _DISMISSIVE_SHORT.fullmatch(clean)
+            and assistant_ended_with_question(last_assistant_reply)
+        ):
+            # Answering a yes/no or solicitation question from the assistant -> exempt from cold_streak
+            state["loneliness"] = max(0.0, state["loneliness"] - 10.0)
+            state["energy"] -= 0.020 if late_night else 0.008
+            state["last_reason"] = "你顺着我刚才的问题认真回应了我"
+            state["last_rule"] = "question_reply_exempt"
+            rules.append("question_reply_exempt")
         elif is_perfunctory:
             if not state["friction_started_at"]:
                 state["friction_started_at"] = now_utc_iso
@@ -761,6 +797,7 @@ class EmotionService:
         user_text: Optional[str] = None,
         desktop_offline_hours: Optional[float] = None,
         desktop_busy_context: Optional[dict[str, Any]] = None,
+        last_assistant_reply: Optional[str] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Pure in-memory state transition without DB I/O (used by benchmarks and unit tests)."""
         before_view = _enriched_view(state, now_local)
@@ -772,7 +809,11 @@ class EmotionService:
         span_override: Optional[str] = None
         if user_text is not None and user_text.strip():
             cur, sig_rules, span_override = cls._apply_user_signal(
-                cur, user_text, now_local, desktop_busy_context=desktop_busy_context
+                cur,
+                user_text,
+                now_local,
+                desktop_busy_context=desktop_busy_context,
+                last_assistant_reply=last_assistant_reply,
             )
         rules = [*drift_rules, *sig_rules] or ["steady_baseline"]
         after_view = _enriched_view(
@@ -794,9 +835,9 @@ class EmotionService:
         tz_name: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(tz_name, now)
-        with self._lock, closing(self._db.connect()) as conn, conn:
+        with self._lock, closing(self._db.connect(user_id)) as conn, conn:
             state = self._read_state(conn, user_id, persona_id)
             if state is None:
                 state = self._new_state(user_id, persona_id, now_loc)
@@ -825,11 +866,12 @@ class EmotionService:
         now: Optional[datetime] = None,
         desktop_offline_hours: Optional[float] = None,
         desktop_busy_context: Optional[dict[str, Any]] = None,
+        last_assistant_reply: Optional[str] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically evaluate time drift + message signal and return (state, emotion_debug)."""
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(tz_name, now)
-        with self._lock, closing(self._db.connect()) as conn, conn:
+        with self._lock, closing(self._db.connect(user_id)) as conn, conn:
             raw_state = self._read_state(conn, user_id, persona_id) or self._new_state(
                 user_id, persona_id, now_loc
             )
@@ -839,6 +881,7 @@ class EmotionService:
                 user_text=user_text,
                 desktop_offline_hours=desktop_offline_hours,
                 desktop_busy_context=desktop_busy_context,
+                last_assistant_reply=last_assistant_reply,
             )
             self._save_state(conn, after_view)
         return after_view, debug
@@ -852,6 +895,7 @@ class EmotionService:
         tz_name: Optional[str] = None,
         now: Optional[datetime] = None,
         desktop_busy_context: Optional[dict[str, Any]] = None,
+        last_assistant_reply: Optional[str] = None,
     ) -> dict[str, Any]:
         state, _ = self.process_turn(
             user_id,
@@ -860,6 +904,7 @@ class EmotionService:
             tz_name=tz_name,
             now=now,
             desktop_busy_context=desktop_busy_context,
+            last_assistant_reply=last_assistant_reply,
         )
         return state
 
@@ -874,9 +919,9 @@ class EmotionService:
     ) -> dict[str, Any]:
         if count <= 0:
             return self.get_state(user_id, persona_id, tz_name=tz_name, now=now)
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(tz_name, now)
-        with self._lock, closing(self._db.connect()) as conn, conn:
+        with self._lock, closing(self._db.connect(user_id)) as conn, conn:
             state = self._read_state(conn, user_id, persona_id) or self._new_state(
                 user_id, persona_id, now_loc
             )
@@ -901,8 +946,8 @@ class EmotionService:
         return _enriched_view(state, now_loc)
 
     def reset_state(self, user_id: str, persona_id: Optional[str] = None) -> None:
-        self._db.init_schema()
-        with self._lock, closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with self._lock, closing(self._db.connect(user_id)) as conn, conn:
             if persona_id:
                 conn.execute(
                     "DELETE FROM ai_emotion_state WHERE user_id = ? AND persona_id = ?",

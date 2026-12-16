@@ -123,6 +123,40 @@ class KernelConfig:
     audio_max_tts_chars: int = 1200
     scheduler_enabled: bool = True
 
+    # Multi-user auth, physical DB isolation & rate limiting
+    auth_mode: str = "legacy_single"
+    registry_db_path: Optional[Path] = None
+    users_data_dir: Optional[Path] = None
+    default_user_timezone: str = "Asia/Shanghai"
+    default_daily_msg_quota: int = 120
+    chat_rpm_limit: int = 30
+    pair_exchange_rpm_limit: int = 5
+    db_pool_max_open: int = 32
+    db_pool_idle_sec: float = 300.0
+    bootstrap_invite_code: str = ""
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
+
+    @property
+    def effective_registry_db_path(self) -> Path:
+        return self.registry_db_path if self.registry_db_path is not None else self.db_path.parent / "registry.db"
+
+    @property
+    def effective_users_data_dir(self) -> Path:
+        return self.users_data_dir if self.users_data_dir is not None else self.db_path.parent / "users"
+
+
+def _parse_optional_path(raw: Optional[str]) -> Optional[Path]:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+def _parse_auth_mode(raw: Optional[str]) -> str:
+    val = (raw or "").strip().lower()
+    return val if val in {"legacy_single", "multi_user"} else "legacy_single"
+
 
 def load_config(
     env: Optional[Mapping[str, str]] = None, *, load_env_file: bool = True
@@ -210,4 +244,15 @@ def load_config(
             source.get("YUI_AUDIO_MAX_TTS_CHARS"), 1200, minimum=50
         ),
         scheduler_enabled=_parse_bool(source.get("YUI_SCHEDULER_ENABLED"), True),
+        auth_mode=_parse_auth_mode(get("AUTH_MODE") or get("YUI_AUTH_MODE")),
+        registry_db_path=_parse_optional_path(source.get("YUI_REGISTRY_DB_PATH")),
+        users_data_dir=_parse_optional_path(source.get("YUI_USERS_DATA_DIR")),
+        default_user_timezone=get("YUI_DEFAULT_USER_TIMEZONE", "Asia/Shanghai") or "Asia/Shanghai",
+        default_daily_msg_quota=_parse_int(source.get("YUI_DEFAULT_DAILY_MSG_QUOTA"), 120, minimum=0),
+        chat_rpm_limit=_parse_int(source.get("YUI_CHAT_RPM_LIMIT"), 30, minimum=0),
+        pair_exchange_rpm_limit=_parse_int(source.get("YUI_PAIR_EXCHANGE_RPM_LIMIT"), 5, minimum=1),
+        db_pool_max_open=_parse_int(source.get("YUI_DB_POOL_MAX_OPEN"), 32, minimum=2),
+        db_pool_idle_sec=_parse_float(source.get("YUI_DB_POOL_IDLE_SEC"), 300.0, minimum=1.0),
+        bootstrap_invite_code=get("YUI_BOOTSTRAP_INVITE_CODE", ""),
+        trusted_proxies=_parse_csv(source.get("YUI_TRUSTED_PROXIES"), ("127.0.0.1", "::1")),
     )

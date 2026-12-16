@@ -1,14 +1,36 @@
-"""Unified Bearer Token authentication and WebSocket token redaction."""
+"""Unified Bearer Token authentication, scoped device tokens, and WebSocket token redaction."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hmac
+import ipaddress
 import re
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 _SENSITIVE_QUERY_RE = re.compile(r"([?&](?:token|t|access_token)=)[^&#\s]+", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthContext:
+    """Resolved authentication principal and hard capability scopes."""
+
+    user_id: str
+    role: str
+    scopes: frozenset[str]
+    token_id: Optional[str] = None
+    auth_method: str = "device_token"
+    allow_user_override: bool = False
+
+    def has_any_scope(self, required_scopes: Iterable[str]) -> bool:
+        if "admin:all" in self.scopes:
+            return True
+        req = tuple(required_scopes)
+        if not req:
+            return True
+        return any(scope in self.scopes for scope in req)
 
 
 def verify_token(candidate: Optional[str], expected: str) -> bool:
@@ -51,6 +73,45 @@ def make_http_auth_dependency(get_expected_token: Callable[[], str]) -> Callable
     return require_bearer_token
 
 
+def make_scoped_auth_dependency(
+    get_auth_service: Callable[[], Any],
+    *,
+    required_scopes: tuple[str, ...] = ("chat:all",),
+    owner_only: bool = False,
+) -> Callable[..., Any]:
+    """Build a FastAPI dependency validating Bearer token + scopes (401/403) and setting request.state.auth."""
+
+    async def require_scoped_auth(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> AuthContext:
+        auth_svc = get_auth_service()
+        if auth_svc is None:
+            raise HTTPException(status_code=503, detail="Auth service not initialized")
+        token = extract_http_bearer(authorization)
+        ctx = auth_svc.authenticate_bearer(token)
+        if ctx is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not ctx.has_any_scope(required_scopes):
+            raise HTTPException(
+                status_code=403,
+                detail="Insufficient token scope",
+            )
+        if owner_only and ctx.role != "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Owner role required",
+            )
+        request.state.auth = ctx
+        return ctx
+
+    return require_scoped_auth
+
+
 def extract_ws_handshake_token(
     headers: Mapping[str, str], query_params: Mapping[str, str]
 ) -> tuple[str, str]:
@@ -87,3 +148,50 @@ def redact_ws_target(raw_path_or_url: str) -> str:
     if not raw_path_or_url:
         return ""
     return _SENSITIVE_QUERY_RE.sub(r"\1***", raw_path_or_url)
+
+
+DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
+
+
+def _is_trusted_proxy(peer_host: str, trusted_proxies: Iterable[str]) -> bool:
+    clean_peer = (peer_host or "").strip()
+    if not clean_peer:
+        return False
+    peer_ip = None
+    try:
+        peer_ip = ipaddress.ip_address(clean_peer)
+    except ValueError:
+        peer_ip = None
+
+    for entry in trusted_proxies:
+        candidate = (entry or "").strip()
+        if not candidate:
+            continue
+        if clean_peer == candidate:
+            return True
+        if peer_ip is not None:
+            try:
+                net = ipaddress.ip_network(candidate, strict=False)
+            except ValueError:
+                continue
+            if peer_ip in net:
+                return True
+    return False
+
+
+def get_client_ip(
+    request: Request, trusted_proxies: Optional[Iterable[str]] = None
+) -> str:
+    """Resolve client IP from X-Forwarded-For / X-Real-IP ONLY when peer is a trusted proxy."""
+    peer_host = (request.client.host if request.client else "").strip()
+    proxies = tuple(trusted_proxies) if trusted_proxies is not None else DEFAULT_TRUSTED_PROXIES
+    if _is_trusted_proxy(peer_host, proxies):
+        xff = (request.headers.get("x-forwarded-for") or "").strip()
+        if xff:
+            hop = " ".join(xff.split(",")[0].split()).strip()
+            if hop:
+                return hop
+        x_real = " ".join((request.headers.get("x-real-ip") or "").split()).strip()
+        if x_real:
+            return x_real
+    return peer_host or "unknown"

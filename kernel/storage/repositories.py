@@ -181,11 +181,11 @@ def _advance_repeat_due(current_due: datetime, repeat_rule: str, now: datetime) 
 class KernelRepository:
     """Strictly user_id-scoped persistence operations for the v2 kernel."""
 
-    def __init__(self, db: KernelDatabase) -> None:
+    def __init__(self, db: Any) -> None:
         self._db = db
 
-    def ensure_ready(self) -> None:
-        self._db.init_schema()
+    def ensure_ready(self, user_id: Optional[str] = None) -> None:
+        self._db.init_schema(user_id=user_id)
 
     # ------------------------------------------------------------------
     # Personas
@@ -275,10 +275,10 @@ class KernelRepository:
         default_persona_id: str = "persona_e6ed39b6",
         default_timezone: str = "Europe/Madrid",
     ) -> dict[str, Any]:
-        self.ensure_ready()
         clean_user = (user_id or "").strip() or "owner"
+        self.ensure_ready(clean_user)
         now = time_utils.to_iso_utc()
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(clean_user)) as conn, conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO user_profiles (
@@ -325,7 +325,7 @@ class KernelRepository:
 
         updates["updated_at"] = time_utils.to_iso_utc()
         assignments = ", ".join(f"{col} = ?" for col in updates)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(clean_user)) as conn, conn:
             conn.execute(
                 f"UPDATE user_profiles SET {assignments} WHERE user_id = ?",
                 (*updates.values(), clean_user),
@@ -337,9 +337,14 @@ class KernelRepository:
 
     def list_profiles(self) -> list[dict[str, Any]]:
         self.ensure_ready()
-        with closing(self._db.connect()) as conn:
-            rows = conn.execute("SELECT * FROM user_profiles ORDER BY user_id").fetchall()
-        return [self._profile_from_row(r) for r in rows]
+        seen: dict[str, dict[str, Any]] = {}
+        for conn in self._db.iter_connections():
+            with closing(conn):
+                rows = conn.execute("SELECT * FROM user_profiles ORDER BY user_id").fetchall()
+                for r in rows:
+                    item = self._profile_from_row(r)
+                    seen.setdefault(item["user_id"], item)
+        return [seen[k] for k in sorted(seen.keys())]
 
     @staticmethod
     def _profile_from_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -354,10 +359,10 @@ class KernelRepository:
     # User Presence
     # ------------------------------------------------------------------
     def get_presence(self, user_id: str) -> dict[str, Any]:
-        self.ensure_ready()
         clean_user = (user_id or "").strip() or "owner"
+        self.ensure_ready(clean_user)
         now = time_utils.to_iso_utc()
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(clean_user)) as conn, conn:
             conn.execute(
                 "INSERT OR IGNORE INTO user_presence (user_id, status, updated_at) VALUES (?, 'AWAY', ?)",
                 (clean_user, now),
@@ -370,7 +375,7 @@ class KernelRepository:
     def set_active(self, user_id: str, timestamp: Optional[str] = None) -> dict[str, Any]:
         ts = time_utils.to_iso_utc(time_utils.parse_iso_utc(timestamp)) if timestamp else time_utils.to_iso_utc()
         self.get_presence(user_id)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE user_presence
@@ -385,7 +390,7 @@ class KernelRepository:
     def set_away(self, user_id: str, timestamp: Optional[str] = None) -> dict[str, Any]:
         ts = time_utils.to_iso_utc(time_utils.parse_iso_utc(timestamp)) if timestamp else time_utils.to_iso_utc()
         self.get_presence(user_id)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE user_presence
@@ -400,7 +405,7 @@ class KernelRepository:
     def set_greeted(self, user_id: str, timestamp: Optional[str] = None) -> dict[str, Any]:
         ts = time_utils.to_iso_utc(time_utils.parse_iso_utc(timestamp)) if timestamp else time_utils.to_iso_utc()
         self.get_presence(user_id)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE user_presence
@@ -427,11 +432,11 @@ class KernelRepository:
         meta: Optional[dict[str, Any]] = None,
         created_at: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         ts = created_at or time_utils.to_iso_utc()
         meta_dict = meta if isinstance(meta, dict) else {}
         meta_json = _dumps_json(meta_dict)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO chat_messages (
@@ -449,7 +454,7 @@ class KernelRepository:
     def get_recent_messages(
         self, user_id: str, *, limit: int = 30, persona_id: Optional[str] = None
     ) -> list[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         safe_limit = max(1, min(500, int(limit)))
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
@@ -457,7 +462,7 @@ class KernelRepository:
             clauses.append("persona_id = ?")
             params.append(persona_id)
         params.append(safe_limit)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM chat_messages
@@ -472,9 +477,9 @@ class KernelRepository:
     def get_messages_after(
         self, user_id: str, after_id: int, *, limit: int = 50
     ) -> list[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         safe_limit = max(1, min(500, int(limit)))
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM chat_messages
@@ -487,8 +492,8 @@ class KernelRepository:
         return [self._chat_from_row(r) for r in rows]
 
     def count_messages_after(self, user_id: str, after_id: int) -> int:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM chat_messages WHERE user_id = ? AND id > ?",
                 (user_id, int(after_id)),
@@ -496,8 +501,8 @@ class KernelRepository:
         return int(row["cnt"]) if row else 0
 
     def clear_messages(self, user_id: str) -> int:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn, conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (user_id,))
             return int(cur.rowcount or 0)
 
@@ -518,7 +523,7 @@ class KernelRepository:
         status: str = "all",
         category: str = "all",
     ) -> list[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
         clean_pid = _clean_optional_persona(persona_id)
@@ -531,7 +536,7 @@ class KernelRepository:
         if category and category != "all":
             clauses.append("category = ?")
             params.append(category)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM long_term_memories
@@ -549,14 +554,14 @@ class KernelRepository:
         *,
         persona_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clauses = ["user_id = ?", "id = ?"]
         params: list[Any] = [user_id, int(memory_id)]
         clean_pid = _clean_optional_persona(persona_id)
         if clean_pid:
             clauses.append("persona_id = ?")
             params.append(clean_pid)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 f"SELECT * FROM long_term_memories WHERE {' AND '.join(clauses)}",
                 params,
@@ -577,10 +582,10 @@ class KernelRepository:
         status: str = "active",
         timestamp: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now = timestamp or time_utils.to_iso_utc()
         clean_pid = _clean_persona(persona_id)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO long_term_memories (
@@ -618,7 +623,7 @@ class KernelRepository:
         persona_id: Optional[str] = None,
         **fields: Any,
     ) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clean_pid = _clean_optional_persona(persona_id)
         allowed = {
             "category",
@@ -642,7 +647,7 @@ class KernelRepository:
         if clean_pid:
             where_clauses.append("persona_id = ?")
             params.append(clean_pid)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 f"UPDATE long_term_memories SET {assignments} WHERE {' AND '.join(where_clauses)} RETURNING *",
                 params,
@@ -656,14 +661,14 @@ class KernelRepository:
         *,
         persona_id: Optional[str] = None,
     ) -> bool:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clauses = ["user_id = ?", "id = ?"]
         params: list[Any] = [user_id, int(memory_id)]
         clean_pid = _clean_optional_persona(persona_id)
         if clean_pid:
             clauses.append("persona_id = ?")
             params.append(clean_pid)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 f"DELETE FROM long_term_memories WHERE {' AND '.join(clauses)}",
                 params,
@@ -680,7 +685,7 @@ class KernelRepository:
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Search user-isolated memories via SQLite FTS5 trigram BM25 with short-term fallback."""
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         safe_limit = max(1, min(100, int(limit)))
         fts_expr, explicit_short, fallback_bigrams = build_fts5_trigram_query(query)
         if not fts_expr and not explicit_short and not fallback_bigrams:
@@ -709,7 +714,7 @@ class KernelRepository:
         results: list[dict[str, Any]] = []
         seen_ids: set[int] = set()
 
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             if fts_expr:
                 try:
                     rows = conn.execute(
@@ -779,7 +784,7 @@ class KernelRepository:
         limit: int = 12,
     ) -> list[dict[str, Any]]:
         """Return pinned or high-importance promise/preference memories for core fallback."""
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         safe_limit = max(1, min(100, int(limit)))
         clauses = [
             "user_id = ?",
@@ -791,7 +796,7 @@ class KernelRepository:
             clauses.append("persona_id = ?")
             params.append(clean_pid)
         params.append(safe_limit)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM long_term_memories
@@ -803,10 +808,10 @@ class KernelRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def rebuild_memory_fts(self) -> int:
+    def rebuild_memory_fts(self, user_id: Optional[str] = None) -> int:
         """Rebuild the memory_fts index from long_term_memories and return indexed row count."""
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn, conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute("DELETE FROM memory_fts")
             conn.execute(
                 """
@@ -826,8 +831,8 @@ class KernelRepository:
         return int(row["cnt"]) if row else 0
 
     def get_memory_meta(self, user_id: str, key: str, default: str = "") -> str:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 "SELECT value FROM memory_meta WHERE user_id = ? AND key = ?",
                 (user_id, key),
@@ -835,8 +840,8 @@ class KernelRepository:
         return str(row["value"]) if row is not None else default
 
     def set_memory_meta(self, user_id: str, key: str, value: str) -> None:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn, conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO memory_meta (user_id, key, value)
@@ -854,9 +859,9 @@ class KernelRepository:
         memory_type: str = "short_term",
         created_at: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         ts = created_at or time_utils.to_iso_utc()
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO short_term_memories (user_id, memory_type, content, created_at)
@@ -872,8 +877,8 @@ class KernelRepository:
     def get_latest_short_term_memory(
         self, user_id: str, *, cutoff_iso: Optional[str] = None
     ) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             if cutoff_iso:
                 row = conn.execute(
                     """
@@ -909,14 +914,14 @@ class KernelRepository:
         source: str = "chat",
         created_at: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clean_title = title.strip()
         if not clean_title:
             raise ValueError("title must not be empty")
         if repeat_rule not in _REPEAT_RULES:
             raise ValueError(f"Invalid repeat rule: {repeat_rule}")
         now_s = created_at or datetime.now().strftime(_TIMESTAMP_FMT)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO reminders (
@@ -934,9 +939,9 @@ class KernelRepository:
     def list_reminders(
         self, user_id: str, *, status: str = "pending", limit: int = 50
     ) -> list[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         safe_limit = max(1, min(200, int(limit)))
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             if status == "all":
                 rows = conn.execute(
                     "SELECT * FROM reminders WHERE user_id = ? ORDER BY due_at, id LIMIT ?",
@@ -954,8 +959,8 @@ class KernelRepository:
         return [dict(r) for r in rows]
 
     def get_reminder(self, user_id: str, reminder_id: int) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 "SELECT * FROM reminders WHERE user_id = ? AND id = ?",
                 (user_id, int(reminder_id)),
@@ -963,8 +968,8 @@ class KernelRepository:
         return dict(row) if row is not None else None
 
     def cancel_reminder(self, user_id: str, reminder_id: int) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn, conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE reminders SET status = 'cancelled'
@@ -976,8 +981,8 @@ class KernelRepository:
         return dict(row) if row is not None else None
 
     def delete_reminder(self, user_id: str, reminder_id: int) -> bool:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn, conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 "DELETE FROM reminders WHERE user_id = ? AND id = ?",
                 (user_id, int(reminder_id)),
@@ -988,10 +993,10 @@ class KernelRepository:
         self, user_id: str, now_local: datetime
     ) -> list[dict[str, Any]]:
         """Atomically claim pending reminders due at or before now_local for one user."""
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         base_now = now_local.replace(tzinfo=None, microsecond=0)
         now_str = base_now.strftime(_TIMESTAMP_FMT)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = [
                 dict(r)
@@ -1021,19 +1026,23 @@ class KernelRepository:
 
     def list_users_with_pending_reminders(self) -> list[str]:
         self.ensure_ready()
-        with closing(self._db.connect()) as conn:
-            rows = conn.execute(
-                "SELECT DISTINCT user_id FROM reminders WHERE status = 'pending' ORDER BY user_id"
-            ).fetchall()
-        return [str(r["user_id"]) for r in rows]
+        users: set[str] = set()
+        for conn in self._db.iter_connections():
+            with closing(conn):
+                rows = conn.execute(
+                    "SELECT DISTINCT user_id FROM reminders WHERE status = 'pending' ORDER BY user_id"
+                ).fetchall()
+                for r in rows:
+                    users.add(str(r["user_id"]))
+        return sorted(users)
 
     def get_last_user_activity_utc(
         self, user_id: str, *, timezone_name: str = time_utils.DEFAULT_TIMEZONE
     ) -> Optional[str]:
         """Return latest UTC ISO timestamp across presence, user chat, and activity events."""
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         candidates: list[datetime] = []
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             pres = conn.execute(
                 "SELECT last_active_at FROM user_presence WHERE user_id = ?",
                 (user_id,),
@@ -1089,10 +1098,10 @@ class KernelRepository:
         payload: Optional[dict[str, Any]] = None,
         timestamp: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         ts = time_utils.to_iso_utc(time_utils.parse_iso_utc(timestamp)) if timestamp else time_utils.to_iso_utc()
         payload_json = _dumps_json(payload or {})
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO activity_events (
@@ -1116,7 +1125,7 @@ class KernelRepository:
         limit: int = 40,
         event_type: Optional[str] = None,
     ) -> list[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
         if cutoff_iso:
@@ -1126,7 +1135,7 @@ class KernelRepository:
             clauses.append("event_type = ?")
             params.append(event_type)
         params.append(max(1, min(200, int(limit))))
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM activity_events
@@ -1162,12 +1171,12 @@ class KernelRepository:
         capabilities: Optional[list[Any]] = None,
         meta: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now = time_utils.to_iso_utc()
         cap_json = _dumps_json(capabilities, "[]") if capabilities is not None else None
         meta_json = _dumps_json(meta, "{}") if meta is not None else None
         charging_int = None if charging is None else int(bool(charging))
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 INSERT INTO devices (
@@ -1219,8 +1228,8 @@ class KernelRepository:
         return self._device_from_row(row)
 
     def list_devices(self, user_id: str, *, online_window_seconds: int = 90) -> list[dict[str, Any]]:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 "SELECT * FROM devices WHERE user_id = ? ORDER BY last_seen DESC",
                 (user_id,),
@@ -1261,9 +1270,9 @@ class KernelRepository:
         status: str = "pending",
         result: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now = time_utils.to_iso_utc()
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO tool_approvals (
@@ -1292,8 +1301,8 @@ class KernelRepository:
         return self._approval_from_row(row)
 
     def get_approval(self, user_id: str, approval_id: int) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
-        with closing(self._db.connect()) as conn:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 "SELECT * FROM tool_approvals WHERE user_id = ? AND id = ?",
                 (user_id, int(approval_id)),
@@ -1304,7 +1313,7 @@ class KernelRepository:
         self, user_id: str, *, ttl_minutes: int = 5
     ) -> Optional[dict[str, Any]]:
         self.expire_stale_approvals(ttl_minutes=ttl_minutes, user_id=user_id)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 """
                 SELECT * FROM tool_approvals
@@ -1322,10 +1331,10 @@ class KernelRepository:
         status: str,
         result: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now = time_utils.to_iso_utc()
         res_json = _dumps_json(result) if result is not None else ""
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE tool_approvals
@@ -1340,12 +1349,12 @@ class KernelRepository:
     def expire_stale_approvals(
         self, *, ttl_minutes: int = 5, user_id: Optional[str] = None
     ) -> int:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now_dt = time_utils.now_utc()
         cutoff = time_utils.to_iso_utc(now_dt - timedelta(minutes=max(1, ttl_minutes)))
         now_s = time_utils.to_iso_utc(now_dt)
-        with closing(self._db.connect()) as conn, conn:
-            if user_id is not None:
+        if user_id is not None:
+            with closing(self._db.connect(user_id)) as conn, conn:
                 cur = conn.execute(
                     """
                     UPDATE tool_approvals
@@ -1354,7 +1363,10 @@ class KernelRepository:
                     """,
                     (now_s, user_id, cutoff),
                 )
-            else:
+                return int(cur.rowcount or 0)
+        total = 0
+        for conn in self._db.iter_connections():
+            with closing(conn), conn:
                 cur = conn.execute(
                     """
                     UPDATE tool_approvals
@@ -1363,7 +1375,8 @@ class KernelRepository:
                     """,
                     (now_s, cutoff),
                 )
-            return int(cur.rowcount or 0)
+                total += int(cur.rowcount or 0)
+        return total
 
     @staticmethod
     def _approval_from_row(row: sqlite3.Row) -> dict[str, Any]:
@@ -1391,14 +1404,14 @@ class KernelRepository:
         usage_date: Optional[str] = None,
         created_at: Optional[str] = None,
     ) -> int:
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         now_iso = created_at or time_utils.to_iso_utc()
         date_str = usage_date or time_utils.local_date_str()
         p_tok = max(0, int(prompt_tokens))
         c_tok = max(0, int(completion_tokens))
         ca_tok = max(0, int(cached_tokens))
         tot = max(0, int(total_tokens)) if total_tokens else p_tok + c_tok
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute(
                 """
                 INSERT INTO usage_records (
@@ -1428,16 +1441,20 @@ class KernelRepository:
     def count_daily_background_llm_calls(self, usage_date: str) -> int:
         """Count background autonomous LLM calls across all users for circuit breaker checks."""
         self.ensure_ready()
-        with closing(self._db.connect()) as conn:
-            row = conn.execute(
-                """
-                SELECT COALESCE(SUM(requests), 0) AS cnt
-                FROM usage_records
-                WHERE usage_date = ? AND is_background = 1
-                """,
-                (usage_date,),
-            ).fetchone()
-        return int(row["cnt"]) if row is not None else 0
+        total = 0
+        for conn in self._db.iter_connections():
+            with closing(conn):
+                row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(requests), 0) AS cnt
+                    FROM usage_records
+                    WHERE usage_date = ? AND is_background = 1
+                    """,
+                    (usage_date,),
+                ).fetchone()
+                if row is not None:
+                    total += int(row["cnt"])
+        return total
 
     def get_usage_stats(
         self,
@@ -1448,7 +1465,7 @@ class KernelRepository:
     ) -> dict[str, Any]:
         if scope not in {"day", "month", "all"}:
             raise ValueError("scope must be day, month, or all")
-        self.ensure_ready()
+        self.ensure_ready(user_id)
         ref_date = now_date or time_utils.local_date_str()
         clauses: list[str] = []
         params: list[Any] = []
@@ -1474,10 +1491,13 @@ class KernelRepository:
             "by_source": {},
             "by_model": {},
         }
-        with closing(self._db.connect()) as conn:
-            rows = conn.execute(
-                f"SELECT * FROM usage_records {where_sql}", params
-            ).fetchall()
+        rows: list[sqlite3.Row] = []
+        conns = [self._db.connect(user_id)] if user_id else self._db.iter_connections()
+        for conn in conns:
+            with closing(conn):
+                rows.extend(
+                    conn.execute(f"SELECT * FROM usage_records {where_sql}", params).fetchall()
+                )
 
         for row in rows:
             req = int(row["requests"])

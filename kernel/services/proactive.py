@@ -37,6 +37,7 @@ from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
 from kernel.services.life import LifeService
+from kernel.services.locks import UserLockManager
 from kernel.services.memory import MemoryService
 from kernel.storage.repositories import KernelRepository
 
@@ -131,6 +132,7 @@ class ProactiveService:
         bond: BondService,
         inner_mind: InnerMindService,
         desktop: Optional[DesktopPerceptionService] = None,
+        user_locks: Optional[UserLockManager] = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -145,13 +147,13 @@ class ProactiveService:
         self._inner_mind = inner_mind
         self._desktop = desktop
         self._states: dict[str, UserProactiveState] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._user_locks = user_locks if user_locks is not None else UserLockManager()
 
     def _state_for(self, user_id: str) -> UserProactiveState:
         return self._states.setdefault(user_id, UserProactiveState())
 
     def _lock_for(self, user_id: str) -> asyncio.Lock:
-        return self._locks.setdefault(user_id, asyncio.Lock())
+        return self._user_locks.get(user_id)
 
     def reset_unanswered(self, user_id: str) -> None:
         state = self._state_for(user_id)
@@ -370,6 +372,7 @@ class ProactiveService:
                 desktop_summary=desktop_summary,
                 is_background=True,
                 now=now_utc,
+                _lock_held=(self._life._user_locks is self._user_locks),
             )
             habitat_snap = self._habitat.sense(
                 user_id,
