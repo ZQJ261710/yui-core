@@ -8,6 +8,12 @@ from kernel.services.activity import (
     format_activity_digest,
 )
 from kernel.services.audio import AudioForwardService, AudioServiceError
+from kernel.services.auth_service import (
+    AuthError,
+    AuthQuotaExceededError,
+    AuthRateLimitError,
+    AuthService,
+)
 from kernel.services.bond import BondService, compute_bond_level
 from kernel.services.budget import BackgroundBudgetGuard
 from kernel.services.chat_service import ChatService
@@ -26,6 +32,10 @@ from kernel.services.usage import UsageService
 __all__ = [
     "AudioForwardService",
     "AudioServiceError",
+    "AuthError",
+    "AuthQuotaExceededError",
+    "AuthRateLimitError",
+    "AuthService",
     "BackgroundBudgetGuard",
     "BackgroundTaskManager",
     "BondService",

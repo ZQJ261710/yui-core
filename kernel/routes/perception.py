@@ -26,8 +26,9 @@ async def post_desktop_perception(
 ) -> dict[str, Any]:
     """Ingest a lightweight desktop activity/idle heartbeat into in-memory perception."""
     rt = _runtime(request)
+    effective_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), req.user_id)
     res = rt.desktop.ingest(
-        req.user_id,
+        effective_user,
         persona_id=req.persona_id,
         device_id=req.device_id,
         device_name=req.device_name,
@@ -87,5 +88,5 @@ async def get_desktop_perception(
 ) -> dict[str, Any]:
     """Inspect current in-memory desktop perception snapshot (TTL-aware)."""
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     return {"ok": True, "desktop": rt.desktop.get_snapshot(clean_user)}

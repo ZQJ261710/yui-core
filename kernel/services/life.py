@@ -50,8 +50,8 @@ class LifeService:
         return str(profile.get("timezone") or self._config.timezone)
 
     def get_state(self, user_id: str, persona_id: str) -> Optional[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             row = conn.execute(
                 """
                 SELECT user_id, persona_id, activity, mood, thought, day_period, updated_at
@@ -71,11 +71,11 @@ class LifeService:
         hours: int = 24,
         now: Optional[datetime] = None,
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         tz_name = self._user_tz(user_id)
         now_loc = now or time_utils.now_in_tz(tz_name)
         cutoff = (now_loc - timedelta(hours=hours)).strftime(_TS_FMT)
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT id, user_id, persona_id, created_at, day_period, activity, mood, diary_note
@@ -89,8 +89,8 @@ class LifeService:
         return [dict(r) for r in reversed(rows)]
 
     def clear_state(self, user_id: str, persona_id: Optional[str] = None) -> None:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             if persona_id:
                 conn.execute(
                     "DELETE FROM ai_life_state WHERE user_id = ? AND persona_id = ?",
@@ -154,7 +154,7 @@ class LifeService:
             ):
                 skip_event = True
 
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO ai_life_state (

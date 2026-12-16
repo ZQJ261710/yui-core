@@ -11,7 +11,7 @@ from typing import Any, AsyncIterator, Optional
 from fastapi import Depends, FastAPI
 
 from kernel import __version__
-from kernel.auth import make_http_auth_dependency
+from kernel.auth import make_scoped_auth_dependency
 from kernel.bus import EventBus
 from kernel.config import KernelConfig, load_config
 from kernel.llm.client import LLMClient
@@ -20,6 +20,8 @@ from kernel.routes import (
     chat_router,
     memory_router,
     perception_router,
+    protected_auth_router,
+    public_auth_router,
     reminders_router,
     state_router,
     usage_router,
@@ -28,6 +30,7 @@ from kernel.routes import (
 from kernel.scheduler import KernelScheduler
 from kernel.services import (
     AudioForwardService,
+    AuthService,
     BackgroundBudgetGuard,
     BackgroundTaskManager,
     BondService,
@@ -43,7 +46,8 @@ from kernel.services import (
     ReminderService,
     UsageService,
 )
-from kernel.storage.database import KernelDatabase
+from kernel.storage.auth_store import AuthStore
+from kernel.storage.database import UserDatabaseManager
 from kernel.storage.repositories import KernelRepository
 from kernel.tools import PluginLoadReport, ToolRegistry, load_plugins, register_builtin_tools
 
@@ -53,8 +57,10 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(slots=True)
 class KernelRuntime:
     config: KernelConfig
-    db: KernelDatabase
+    db: UserDatabaseManager
+    auth_store: AuthStore
     repo: KernelRepository
+    auth: AuthService
     bus: EventBus
     tools: ToolRegistry
     plugin_report: PluginLoadReport
@@ -83,11 +89,22 @@ def _build_runtime(
     llm_client: Any = None,
     audio_service: Any = None,
 ) -> KernelRuntime:
-    db = KernelDatabase(cfg.db_path)
+    db = UserDatabaseManager(
+        cfg.db_path,
+        cfg.effective_users_data_dir,
+        owner_user_id=cfg.default_user_id,
+        per_user_isolation=(cfg.auth_mode == "multi_user"),
+        max_open=cfg.db_pool_max_open,
+        idle_timeout_sec=cfg.db_pool_idle_sec,
+    )
     db.init_schema()
     repo = KernelRepository(db)
     repo.ensure_ready()
     repo.ensure_default_persona(cfg.default_persona_id)
+
+    auth_store = AuthStore(cfg.effective_registry_db_path)
+    auth_service = AuthService(cfg, auth_store, repo)
+    auth_service.bootstrap()
 
     bus = EventBus()
     tools = ToolRegistry()
@@ -161,7 +178,9 @@ def _build_runtime(
     return KernelRuntime(
         config=cfg,
         db=db,
+        auth_store=auth_store,
         repo=repo,
+        auth=auth_service,
         bus=bus,
         tools=tools,
         plugin_report=plugin_report,
@@ -207,9 +226,11 @@ def create_app(
             runtime.scheduler.start()
 
         _LOGGER.info(
-            "Yui-Core v2 kernel started on %s:%s (tz=%s, plugins=%s)",
+            "Yui-Core v2 kernel started on %s:%s (auth_mode=%s, tz=%s, plugins=%s; "
+            "deploy single-worker '--workers 1' for in-memory perception & rate limiters)",
             cfg.host,
             cfg.port,
+            cfg.auth_mode,
             cfg.timezone,
             runtime.plugin_report.loaded,
         )
@@ -227,6 +248,7 @@ def create_app(
                             await res
                     except Exception:
                         _LOGGER.exception("Error closing runtime client %s", client)
+            runtime.db.close_all()
             fastapi_app.state.runtime = None
 
     application = FastAPI(
@@ -235,8 +257,15 @@ def create_app(
         lifespan=lifespan,
     )
 
-    auth_dep = make_http_auth_dependency(
-        lambda: getattr(getattr(application.state, "runtime", None), "config", config or KernelConfig()).core_token
+    def _get_auth_svc() -> Optional[AuthService]:
+        rt: Optional[KernelRuntime] = getattr(application.state, "runtime", None)
+        return rt.auth if rt is not None else None
+
+    chat_scope_dep = make_scoped_auth_dependency(
+        _get_auth_svc, required_scopes=("chat:all",)
+    )
+    perception_scope_dep = make_scoped_auth_dependency(
+        _get_auth_svc, required_scopes=("perception:write", "chat:all")
     )
 
     @application.get("/health", tags=["system"])
@@ -254,6 +283,7 @@ def create_app(
             "service": "yui-core-v2",
             "version": __version__,
             "ready": True,
+            "auth_mode": rt.config.auth_mode,
             "timezone": rt.config.timezone,
             "online_ws": len(rt.bus.list_online_ws()),
             "plugins_loaded": list(rt.plugin_report.loaded),
@@ -261,14 +291,17 @@ def create_app(
             "pending_tasks": rt.tasks.pending_count(),
         }
 
-    protected = [Depends(auth_dep)]
-    application.include_router(chat_router, dependencies=protected)
-    application.include_router(state_router, dependencies=protected)
-    application.include_router(memory_router, dependencies=protected)
-    application.include_router(perception_router, dependencies=protected)
-    application.include_router(reminders_router, dependencies=protected)
-    application.include_router(usage_router, dependencies=protected)
-    application.include_router(audio_router, dependencies=protected)
+    protected_chat = [Depends(chat_scope_dep)]
+    protected_perception = [Depends(perception_scope_dep)]
+    application.include_router(public_auth_router)
+    application.include_router(protected_auth_router, dependencies=protected_chat)
+    application.include_router(chat_router, dependencies=protected_chat)
+    application.include_router(state_router, dependencies=protected_chat)
+    application.include_router(memory_router, dependencies=protected_chat)
+    application.include_router(perception_router, dependencies=protected_perception)
+    application.include_router(reminders_router, dependencies=protected_chat)
+    application.include_router(usage_router, dependencies=protected_chat)
+    application.include_router(audio_router, dependencies=protected_chat)
     application.include_router(ws_router)
     return application
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 from threading import RLock
-from typing import Union
+import time
+from typing import Any, Optional, Union
 
 from kernel import time_utils
 
@@ -510,6 +513,60 @@ def _ensure_emotion_3d_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+_SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_user_id_for_path(user_id: str) -> str:
+    """Validate that user_id is safe to use as a single filesystem directory segment."""
+    clean = (user_id or "").strip()
+    if not clean or ".." in clean or "/" in clean or "\\" in clean or not _SAFE_USER_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid user_id for storage path: {user_id!r}")
+    return clean
+
+
+def _open_wal_sqlite(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=10.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA cache_size=-4000")
+    return conn
+
+
+def _apply_schema_on_connection(conn: sqlite3.Connection) -> None:
+    _ensure_legacy_memory_columns(conn)
+    _ensure_emotion_3d_columns(conn)
+    conn.executescript(_SCHEMA_SQL)
+    conn.execute(
+        "DELETE FROM memory_fts WHERE rowid NOT IN (SELECT id FROM long_term_memories)"
+    )
+    conn.execute(
+        """
+        INSERT INTO memory_fts(rowid, content, tags, created_at)
+        SELECT
+            m.id,
+            coalesce(m.content, ''),
+            trim(
+                coalesce(m.category, '') || ' ' || replace(coalesce(m.keywords, ''), ',', ' ') ||
+                CASE WHEN coalesce(m.source_excerpt, '') != '' THEN ' ' || m.source_excerpt ELSE '' END
+            ),
+            coalesce(m.created_at, '')
+        FROM long_term_memories m
+        WHERE m.id NOT IN (SELECT rowid FROM memory_fts)
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+        VALUES (?, ?, ?)
+        """,
+        (SCHEMA_VERSION, SCHEMA_NAME, time_utils.to_iso_utc()),
+    )
+
+
 class KernelDatabase:
     """Manage SQLite WAL connections and schema initialization for yui_kernel.db."""
 
@@ -518,48 +575,244 @@ class KernelDatabase:
         self._lock = RLock()
         self._initialized = False
 
-    def connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA cache_size=-4000")
-        return conn
+    def resolve_db_path(self, user_id: Optional[str] = None) -> Path:
+        return self.db_path
 
-    def init_schema(self, *, force: bool = False) -> None:
+    def connect(self, user_id: Optional[str] = None) -> sqlite3.Connection:
+        return _open_wal_sqlite(self.db_path)
+
+    def iter_connections(self) -> list[sqlite3.Connection]:
+        return [self.connect()]
+
+    def close_all(self) -> None:
+        return None
+
+    def init_schema(self, *, force: bool = False, user_id: Optional[str] = None) -> None:
         with self._lock:
             if self._initialized and not force:
                 return
             with closing(self.connect()) as conn, conn:
-                _ensure_legacy_memory_columns(conn)
-                _ensure_emotion_3d_columns(conn)
-                conn.executescript(_SCHEMA_SQL)
-                conn.execute(
-                    "DELETE FROM memory_fts WHERE rowid NOT IN (SELECT id FROM long_term_memories)"
-                )
-                conn.execute(
-                    """
-                    INSERT INTO memory_fts(rowid, content, tags, created_at)
-                    SELECT
-                        m.id,
-                        coalesce(m.content, ''),
-                        trim(
-                            coalesce(m.category, '') || ' ' || replace(coalesce(m.keywords, ''), ',', ' ') ||
-                            CASE WHEN coalesce(m.source_excerpt, '') != '' THEN ' ' || m.source_excerpt ELSE '' END
-                        ),
-                        coalesce(m.created_at, '')
-                    FROM long_term_memories m
-                    WHERE m.id NOT IN (SELECT rowid FROM memory_fts)
-                    """
-                )
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (SCHEMA_VERSION, SCHEMA_NAME, time_utils.to_iso_utc()),
-                )
+                _apply_schema_on_connection(conn)
             self._initialized = True
+
+
+class _PooledConnection:
+    """sqlite3.Connection proxy that returns connections to UserDatabaseManager on close()."""
+
+    def __init__(
+        self, manager: "UserDatabaseManager", db_path: Path, conn: sqlite3.Connection
+    ) -> None:
+        self._manager = manager
+        self._db_path = db_path
+        self._conn = conn
+        self._released = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self._conn.__enter__()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+    def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._manager._release(self._db_path, self._conn)
+
+
+class UserDatabaseManager:
+    """Physical per-user SQLite WAL manager with LRU connection pooling and idle eviction."""
+
+    def __init__(
+        self,
+        base_db_path: Union[Path, str],
+        users_dir: Union[Path, str],
+        *,
+        owner_user_id: str = "owner",
+        per_user_isolation: bool = False,
+        max_open: int = 32,
+        idle_timeout_sec: float = 300.0,
+    ) -> None:
+        self.db_path = Path(base_db_path)
+        self.users_dir = Path(users_dir)
+        self.owner_user_id = (owner_user_id or "owner").strip() or "owner"
+        self.per_user_isolation = bool(per_user_isolation)
+        self.max_open = max(2, int(max_open))
+        self.idle_timeout_sec = max(1.0, float(idle_timeout_sec))
+        self._lock = RLock()
+        self._initialized_paths: set[Path] = set()
+        self._pool: OrderedDict[Path, list[tuple[sqlite3.Connection, float]]] = OrderedDict()
+        self._closed = False
+
+    def resolve_db_path(self, user_id: Optional[str] = None) -> Path:
+        clean_user = (user_id or "").strip() or self.owner_user_id
+        if not self.per_user_isolation:
+            return self.db_path
+        if clean_user == self.owner_user_id:
+            owner_alt = self.users_dir / self.owner_user_id / "yui_kernel.db"
+            if owner_alt.exists() and not self.db_path.exists():
+                return owner_alt
+            return self.db_path
+        safe_id = validate_user_id_for_path(clean_user)
+        target = self.users_dir / safe_id / "yui_kernel.db"
+        if target.parent.resolve().parent != self.users_dir.resolve():
+            raise ValueError(f"Unsafe resolved database path for user {user_id!r}")
+        return target
+
+    def _evict_idle_locked(self, now_mono: float) -> int:
+        closed = 0
+        for db_path in list(self._pool.keys()):
+            entries = self._pool[db_path]
+            keep: list[tuple[sqlite3.Connection, float]] = []
+            for conn, last_used in entries:
+                if now_mono - last_used > self.idle_timeout_sec:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    closed += 1
+                else:
+                    keep.append((conn, last_used))
+            if keep:
+                self._pool[db_path] = keep
+            else:
+                del self._pool[db_path]
+        return closed
+
+    def _total_idle_locked(self) -> int:
+        return sum(len(entries) for entries in self._pool.values())
+
+    def _pop_or_open_raw(self, db_path: Path) -> sqlite3.Connection:
+        with self._lock:
+            self._evict_idle_locked(time.monotonic())
+            entries = self._pool.get(db_path)
+            if entries:
+                conn, _ = entries.pop()
+                if entries:
+                    self._pool.move_to_end(db_path)
+                else:
+                    del self._pool[db_path]
+                return conn
+        return _open_wal_sqlite(db_path)
+
+    def _release(self, db_path: Path, conn: sqlite3.Connection) -> None:
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+
+        with self._lock:
+            if self._closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+            self._evict_idle_locked(time.monotonic())
+            entries = self._pool.setdefault(db_path, [])
+            if len(entries) >= 2:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+            entries.append((conn, time.monotonic()))
+            self._pool.move_to_end(db_path)
+            while self._total_idle_locked() > self.max_open and self._pool:
+                oldest_path, oldest_entries = next(iter(self._pool.items()))
+                evicted_conn, _ = oldest_entries.pop(0)
+                if not oldest_entries:
+                    del self._pool[oldest_path]
+                try:
+                    evicted_conn.close()
+                except Exception:
+                    pass
+
+    def init_schema(self, *, force: bool = False, user_id: Optional[str] = None) -> None:
+        target = self.resolve_db_path(user_id)
+        with self._lock:
+            if target in self._initialized_paths and not force:
+                return
+            raw = self._pop_or_open_raw(target)
+            try:
+                with raw:
+                    _apply_schema_on_connection(raw)
+                self._initialized_paths.add(target)
+            finally:
+                self._release(target, raw)
+
+    def connect(self, user_id: Optional[str] = None) -> _PooledConnection:
+        target = self.resolve_db_path(user_id)
+        self.init_schema(user_id=user_id)
+        raw = self._pop_or_open_raw(target)
+        return _PooledConnection(self, target, raw)
+
+    def iter_user_db_paths(self) -> list[Path]:
+        if not self.per_user_isolation:
+            return [self.db_path]
+        seen: list[Path] = []
+        seen_set: set[Path] = set()
+        if self.db_path.exists():
+            resolved = self.db_path.resolve()
+            seen.append(self.db_path)
+            seen_set.add(resolved)
+        if self.users_dir.exists():
+            for child in sorted(self.users_dir.iterdir()):
+                if child.is_dir():
+                    candidate = child / "yui_kernel.db"
+                    if candidate.exists():
+                        resolved = candidate.resolve()
+                        if resolved not in seen_set:
+                            seen.append(candidate)
+                            seen_set.add(resolved)
+        return seen or [self.db_path]
+
+    def iter_connections(self) -> list[_PooledConnection]:
+        conns: list[_PooledConnection] = []
+        for path in self.iter_user_db_paths():
+            with self._lock:
+                need_init = path not in self._initialized_paths
+            if need_init:
+                raw_init = self._pop_or_open_raw(path)
+                try:
+                    with raw_init:
+                        _apply_schema_on_connection(raw_init)
+                    with self._lock:
+                        self._initialized_paths.add(path)
+                finally:
+                    self._release(path, raw_init)
+            conns.append(_PooledConnection(self, path, self._pop_or_open_raw(path)))
+        return conns
+
+    def evict_idle(self, now_mono: Optional[float] = None) -> int:
+        ref = time.monotonic() if now_mono is None else float(now_mono)
+        with self._lock:
+            return self._evict_idle_locked(ref)
+
+    def pool_stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "open_idle": self._total_idle_locked(),
+                "cached_dbs": len(self._pool),
+                "max_open": self.max_open,
+                "idle_timeout_sec": self.idle_timeout_sec,
+            }
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            for entries in self._pool.values():
+                for conn, _ in entries:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._pool.clear()

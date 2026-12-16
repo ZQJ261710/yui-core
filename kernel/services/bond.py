@@ -129,9 +129,9 @@ class BondService:
     def get_bond_summary(
         self, user_id: str, persona_id: str, *, now: Optional[datetime] = None
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(user_id, now)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = self._ensure_bond_row(conn, user_id, persona_id, now_loc)
             memory_count = conn.execute(
                 """
@@ -208,7 +208,7 @@ class BondService:
         user_mood: Optional[dict[str, Any]] = None,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(user_id, now)
         mood = user_mood or {}
         warm = (
@@ -218,7 +218,7 @@ class BondService:
         )
         today = now_loc.date().isoformat()
         late = now_loc.hour < 5
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             self._ensure_bond_row(conn, user_id, persona_id, now_loc)
             conn.execute(
                 """
@@ -245,8 +245,8 @@ class BondService:
     def list_letters(
         self, user_id: str, persona_id: str, *, limit: int = 30
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM companion_letters
@@ -269,10 +269,10 @@ class BondService:
         referenced_memories: str = "",
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(user_id, now)
         stamp = now_loc.strftime(_TS_FMT)
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             self._ensure_bond_row(conn, user_id, persona_id, now_loc)
             row = conn.execute(
                 """
@@ -294,8 +294,8 @@ class BondService:
         return dict(row)
 
     def mark_letter_read(self, user_id: str, letter_id: int) -> Optional[dict[str, Any]]:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 UPDATE companion_letters SET is_read = 1
@@ -307,8 +307,8 @@ class BondService:
         return dict(row) if row is not None else None
 
     def delete_letter(self, user_id: str, letter_id: int) -> bool:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             return (
                 conn.execute(
                     "DELETE FROM companion_letters WHERE user_id = ? AND id = ?",
@@ -328,7 +328,7 @@ class BondService:
         note: str = "",
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         now_loc = self._local_now(user_id, now)
         clean_title = title.strip()
         clean_date = date_str.strip()
@@ -337,7 +337,7 @@ class BondService:
         if not re.fullmatch(r"(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}", clean_date):
             raise ValueError("Use YYYY-MM-DD or MM-DD date format")
         date.fromisoformat(clean_date if len(clean_date) == 10 else f"2000-{clean_date}")
-        with closing(self._db.connect()) as conn, conn:
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = conn.execute(
                 """
                 INSERT INTO companion_milestones (
@@ -353,9 +353,9 @@ class BondService:
     def list_milestones(
         self, user_id: str, persona_id: str, *, now: Optional[datetime] = None
     ) -> list[dict[str, Any]]:
-        self._db.init_schema()
+        self._db.init_schema(user_id=user_id)
         today = self._local_now(user_id, now).date()
-        with closing(self._db.connect()) as conn:
+        with closing(self._db.connect(user_id)) as conn:
             items = [
                 dict(r)
                 for r in conn.execute(
@@ -379,8 +379,8 @@ class BondService:
         return items
 
     def delete_milestone(self, user_id: str, milestone_id: int) -> bool:
-        self._db.init_schema()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             return (
                 conn.execute(
                     "DELETE FROM companion_milestones WHERE user_id = ? AND id = ?",
@@ -420,7 +420,8 @@ class BondService:
         else:
             return None
         today = now_loc.date().isoformat()
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             row = self._ensure_bond_row(conn, user_id, persona_id, now_loc)
             if (row["last_ritual_date"], row["last_ritual_slot"]) == (today, slot):
                 return None
@@ -430,7 +431,8 @@ class BondService:
         self, user_id: str, persona_id: str, slot: str, *, now: Optional[datetime] = None
     ) -> None:
         now_loc = self._local_now(user_id, now)
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             self._ensure_bond_row(conn, user_id, persona_id, now_loc)
             conn.execute(
                 """
@@ -457,7 +459,8 @@ class BondService:
             else recent_history[-8:]
         )
         recent_text = "\n".join(str(m.get("content") or "") for m in history).casefold()
-        with closing(self._db.connect()) as conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn:
             followed = {
                 r["memory_id"]: time_utils.parse_timestamp(r["last_followed_at"], self._config.timezone)
                 for r in conn.execute(
@@ -494,7 +497,8 @@ class BondService:
         self, user_id: str, persona_id: str, memory_id: int, *, now: Optional[datetime] = None
     ) -> None:
         now_loc = self._local_now(user_id, now)
-        with closing(self._db.connect()) as conn, conn:
+        self._db.init_schema(user_id=user_id)
+        with closing(self._db.connect(user_id)) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO companion_followups (user_id, memory_id, persona_id, last_followed_at)

@@ -12,10 +12,9 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from kernel import time_utils
 from kernel.auth import (
+    AuthContext,
     extract_ws_handshake_token,
     redact_ws_target,
-    verify_token,
-    verify_ws_auth_frame,
 )
 from kernel.schemas import (
     WsApprovalDecisionFrame,
@@ -41,18 +40,24 @@ async def websocket_bus(websocket: WebSocket) -> None:
         return
 
     config = rt.config
-    expected_token = config.core_token
     safe_url = _safe_target(websocket)
 
     token, auth_mode = extract_ws_handshake_token(websocket.headers, websocket.query_params)
-    if auth_mode in ("header", "query") and not verify_token(token, expected_token):
-        _LOGGER.warning("WS auth failed (%s) on %s", auth_mode, safe_url)
-        await websocket.close(code=4401, reason="Invalid bearer token")
-        return
+    auth_ctx: Optional[AuthContext] = None
+    if auth_mode in ("header", "query"):
+        auth_ctx = rt.auth.authenticate_bearer(token)
+        if auth_ctx is None:
+            _LOGGER.warning("WS auth failed (%s) on %s", auth_mode, safe_url)
+            await websocket.close(code=4401, reason="Invalid bearer token")
+            return
+        if not auth_ctx.has_any_scope(("chat:all",)):
+            _LOGGER.warning("WS scope denied (%s) on %s", auth_mode, safe_url)
+            await websocket.close(code=4403, reason="Insufficient token scope")
+            return
 
     await websocket.accept()
 
-    user_id = (websocket.query_params.get("user_id") or config.default_user_id or "owner").strip() or "owner"
+    raw_user_id = (websocket.query_params.get("user_id") or config.default_user_id or "owner").strip() or "owner"
     channel = (websocket.query_params.get("channel") or "ws").strip() or "ws"
     device_id = (websocket.query_params.get("device_id") or "").strip()
     raw_topics = (websocket.query_params.get("topics") or "*").strip()
@@ -73,7 +78,7 @@ async def websocket_bus(websocket: WebSocket) -> None:
                 await websocket.close(code=4401, reason="Authentication required")
             return
 
-        if not verify_ws_auth_frame(raw_frame, expected_token):
+        if not isinstance(raw_frame, dict) or raw_frame.get("type") != "auth":
             _LOGGER.warning("WS first-frame auth rejected on %s", safe_url)
             with contextlib.suppress(Exception):
                 await websocket.send_json({"type": "error", "error": "Invalid auth token"})
@@ -81,13 +86,32 @@ async def websocket_bus(websocket: WebSocket) -> None:
                 await websocket.close(code=4401, reason="Invalid auth token")
             return
 
+        frame_token = raw_frame.get("token")
+        auth_ctx = rt.auth.authenticate_bearer(frame_token if isinstance(frame_token, str) else "")
+        if auth_ctx is None:
+            _LOGGER.warning("WS first-frame auth rejected on %s", safe_url)
+            with contextlib.suppress(Exception):
+                await websocket.send_json({"type": "error", "error": "Invalid auth token"})
+            with contextlib.suppress(Exception):
+                await websocket.close(code=4401, reason="Invalid auth token")
+            return
+        if not auth_ctx.has_any_scope(("chat:all",)):
+            _LOGGER.warning("WS first-frame scope denied on %s", safe_url)
+            with contextlib.suppress(Exception):
+                await websocket.send_json({"type": "error", "error": "Insufficient token scope"})
+            with contextlib.suppress(Exception):
+                await websocket.close(code=4403, reason="Insufficient token scope")
+            return
+
         initial_auth_frame = WsAuthFrame.model_validate(raw_frame)
-        user_id = (initial_auth_frame.user_id or user_id).strip() or "owner"
+        raw_user_id = (initial_auth_frame.user_id or raw_user_id).strip() or "owner"
         channel = (initial_auth_frame.channel or channel).strip() or "ws"
         device_id = (initial_auth_frame.device_id or device_id).strip()
         if initial_auth_frame.topics:
             topics = list(initial_auth_frame.topics)
         auth_mode = "first_frame"
+
+    user_id = rt.auth.resolve_user_id(auth_ctx, raw_user_id)
 
     rt.repo.get_or_create_profile(
         user_id,

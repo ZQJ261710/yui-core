@@ -28,7 +28,7 @@ async def list_reminders(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     items = rt.reminders.list_reminders(clean_user, status=status, limit=limit)
     return {"ok": True, "user_id": clean_user, "reminders": items}
 
@@ -36,7 +36,7 @@ async def list_reminders(
 @router.post("/reminders")
 async def create_reminder(req: ReminderCreateRequest, request: Request) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (req.user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), req.user_id)
     profile = rt.repo.get_or_create_profile(
         clean_user,
         default_persona_id=rt.config.default_persona_id,
@@ -66,7 +66,7 @@ async def cancel_reminder(
     user_id: str = Query(default="owner"),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     row = rt.reminders.cancel_reminder(clean_user, reminder_id)
     if row is None:
         raise HTTPException(status_code=404, detail=f"Reminder #{reminder_id} not found")
@@ -80,7 +80,7 @@ async def delete_reminder(
     user_id: str = Query(default="owner"),
 ) -> dict[str, Any]:
     rt = _runtime(request)
-    clean_user = (user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
     deleted = rt.reminders.delete_reminder(clean_user, reminder_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Reminder #{reminder_id} not found")

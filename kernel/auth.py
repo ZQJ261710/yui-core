@@ -1,14 +1,35 @@
-"""Unified Bearer Token authentication and WebSocket token redaction."""
+"""Unified Bearer Token authentication, scoped device tokens, and WebSocket token redaction."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hmac
 import re
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Header, HTTPException, Request
 
 _SENSITIVE_QUERY_RE = re.compile(r"([?&](?:token|t|access_token)=)[^&#\s]+", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthContext:
+    """Resolved authentication principal and hard capability scopes."""
+
+    user_id: str
+    role: str
+    scopes: frozenset[str]
+    token_id: Optional[str] = None
+    auth_method: str = "device_token"
+    allow_user_override: bool = False
+
+    def has_any_scope(self, required_scopes: Iterable[str]) -> bool:
+        if "admin:all" in self.scopes:
+            return True
+        req = tuple(required_scopes)
+        if not req:
+            return True
+        return any(scope in self.scopes for scope in req)
 
 
 def verify_token(candidate: Optional[str], expected: str) -> bool:
@@ -49,6 +70,45 @@ def make_http_auth_dependency(get_expected_token: Callable[[], str]) -> Callable
         return token
 
     return require_bearer_token
+
+
+def make_scoped_auth_dependency(
+    get_auth_service: Callable[[], Any],
+    *,
+    required_scopes: tuple[str, ...] = ("chat:all",),
+    owner_only: bool = False,
+) -> Callable[..., Any]:
+    """Build a FastAPI dependency validating Bearer token + scopes (401/403) and setting request.state.auth."""
+
+    async def require_scoped_auth(
+        request: Request,
+        authorization: Optional[str] = Header(default=None),
+    ) -> AuthContext:
+        auth_svc = get_auth_service()
+        if auth_svc is None:
+            raise HTTPException(status_code=503, detail="Auth service not initialized")
+        token = extract_http_bearer(authorization)
+        ctx = auth_svc.authenticate_bearer(token)
+        if ctx is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or missing bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        if not ctx.has_any_scope(required_scopes):
+            raise HTTPException(
+                status_code=403,
+                detail="Insufficient token scope",
+            )
+        if owner_only and ctx.role != "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Owner role required",
+            )
+        request.state.auth = ctx
+        return ctx
+
+    return require_scoped_auth
 
 
 def extract_ws_handshake_token(

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from starlette.requests import HTTPConnection
 
+from kernel.auth import AuthContext
 from kernel.routes.audio import router as audio_router
+from kernel.routes.auth import protected_auth_router, public_auth_router
 from kernel.routes.chat import router as chat_router
 from kernel.routes.memory import router as memory_router
 from kernel.routes.perception import router as perception_router
@@ -24,12 +26,19 @@ def get_runtime(conn: HTTPConnection) -> Any:
     return runtime
 
 
+def get_auth_context(conn: HTTPConnection) -> Optional[AuthContext]:
+    return getattr(conn.state, "auth", None)
+
+
 __all__ = [
     "audio_router",
     "chat_router",
+    "get_auth_context",
     "get_runtime",
     "memory_router",
     "perception_router",
+    "protected_auth_router",
+    "public_auth_router",
     "reminders_router",
     "state_router",
     "usage_router",

@@ -229,3 +229,34 @@ class TtsRequest(BaseModel):
     format: str = "mp3"
     voice: Optional[str] = None
     provider: Optional[str] = None
+
+
+class AuthRegisterRequest(BaseModel):
+    username: str
+    password: str
+    invite_code: str
+    timezone: Optional[str] = None
+    device_name: str = "Web Client"
+
+
+class AuthLoginRequest(BaseModel):
+    username: str
+    password: str
+    device_name: str = "Web Client"
+
+
+class PairCreateRequest(BaseModel):
+    user_id: Optional[str] = None
+    scopes: list[str] = Field(default_factory=lambda: ["perception:write"])
+    ttl_seconds: int = 180
+
+
+class PairExchangeRequest(BaseModel):
+    code: str
+    device_name: str = "Desktop Probe"
+
+
+class InviteCreateRequest(BaseModel):
+    code: Optional[str] = None
+    max_uses: int = 1
+    expires_in_hours: Optional[float] = None
