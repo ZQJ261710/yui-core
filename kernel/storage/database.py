@@ -10,8 +10,8 @@ from typing import Union
 
 from kernel import time_utils
 
-SCHEMA_VERSION = 3
-SCHEMA_NAME = "v2_memory_persona_isolation"
+SCHEMA_VERSION = 4
+SCHEMA_NAME = "v2_continuous_emotion_3d"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -158,6 +158,12 @@ CREATE TABLE IF NOT EXISTS ai_emotion_state (
     annoyance REAL NOT NULL,
     loneliness REAL NOT NULL,
     affection REAL NOT NULL,
+    valence REAL NOT NULL DEFAULT 0.62,
+    energy_norm REAL NOT NULL DEFAULT 0.78,
+    trust REAL NOT NULL DEFAULT 0.65,
+    cold_streak INTEGER NOT NULL DEFAULT 0,
+    conflict_active INTEGER NOT NULL DEFAULT 0,
+    last_rule TEXT NOT NULL DEFAULT 'init',
     last_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, persona_id)
@@ -436,6 +442,67 @@ def _ensure_legacy_memory_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_emotion_3d_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add and backfill 3D continuous emotion columns on ai_emotion_state."""
+    rows = conn.execute("PRAGMA table_info(ai_emotion_state)").fetchall()
+    if not rows:
+        return
+    cols = {str(r[1]) for r in rows}
+    if "valence" not in cols:
+        conn.execute("ALTER TABLE ai_emotion_state ADD COLUMN valence REAL")
+    if "energy_norm" not in cols:
+        conn.execute("ALTER TABLE ai_emotion_state ADD COLUMN energy_norm REAL")
+    if "trust" not in cols:
+        conn.execute("ALTER TABLE ai_emotion_state ADD COLUMN trust REAL")
+    if "cold_streak" not in cols:
+        conn.execute(
+            "ALTER TABLE ai_emotion_state ADD COLUMN cold_streak INTEGER NOT NULL DEFAULT 0"
+        )
+    if "conflict_active" not in cols:
+        conn.execute(
+            "ALTER TABLE ai_emotion_state ADD COLUMN conflict_active INTEGER NOT NULL DEFAULT 0"
+        )
+    if "last_rule" not in cols:
+        conn.execute(
+            "ALTER TABLE ai_emotion_state ADD COLUMN last_rule TEXT NOT NULL DEFAULT ''"
+        )
+    conn.execute(
+        """
+        UPDATE ai_emotion_state
+        SET
+            valence = CASE
+                WHEN valence IS NULL THEN min(1.0, max(0.0, 0.5 + coalesce(mood_score, 24.0) / 200.0))
+                ELSE valence
+            END,
+            energy_norm = CASE
+                WHEN energy_norm IS NULL THEN min(1.0, max(0.0, coalesce(energy, 78.0) / 100.0))
+                ELSE energy_norm
+            END,
+            trust = CASE
+                WHEN trust IS NULL THEN min(1.0, max(0.0, coalesce(affection, 65.0) / 100.0))
+                ELSE trust
+            END,
+            cold_streak = coalesce(cold_streak, 0),
+            conflict_active = CASE
+                WHEN conflict_active IS NULL THEN CASE WHEN coalesce(annoyance, 0.0) >= 22.0 THEN 1 ELSE 0 END
+                ELSE conflict_active
+            END,
+            last_rule = CASE
+                WHEN last_rule IS NULL OR trim(last_rule) = '' THEN 'migrated_v3'
+                ELSE last_rule
+            END
+        WHERE
+            valence IS NULL
+            OR energy_norm IS NULL
+            OR trust IS NULL
+            OR cold_streak IS NULL
+            OR conflict_active IS NULL
+            OR last_rule IS NULL
+            OR trim(last_rule) = ''
+        """
+    )
+
+
 class KernelDatabase:
     """Manage SQLite WAL connections and schema initialization for yui_kernel.db."""
 
@@ -461,6 +528,7 @@ class KernelDatabase:
                 return
             with closing(self.connect()) as conn, conn:
                 _ensure_legacy_memory_columns(conn)
+                _ensure_emotion_3d_columns(conn)
                 conn.executescript(_SCHEMA_SQL)
                 conn.execute(
                     "DELETE FROM memory_fts WHERE rowid NOT IN (SELECT id FROM long_term_memories)"

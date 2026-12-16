@@ -454,14 +454,14 @@ class ChatServiceAndSchedulerTest(unittest.IsolatedAsyncioTestCase):
             tz_name="Europe/Madrid",
         )
 
-        # 1. Verify EmotionService overnight sleep protection (05:18 -> 12:58 stays 平静, NOT 低落/想你)
+        # 1. Verify EmotionService overnight sleep protection (05:18 -> 12:58 stays 平和/轻快, NOT 低落)
         chat._emotion.on_user_message(
             "owner", persona["id"], "我去睡啦，晚安", tz_name="Europe/Madrid", now=sleep_utc
         )
         wake_emo = chat._emotion.get_state(
             "owner", persona["id"], tz_name="Europe/Madrid", now=wake_utc
         )
-        self.assertEqual(wake_emo["emotion_label"], "平静")
+        self.assertEqual(wake_emo["emotion_label"], "平和")
         self.assertLess(wake_emo["loneliness"], 30.0)
         self.assertGreaterEqual(wake_emo["mood_score"], 15.0)
 

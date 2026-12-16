@@ -62,6 +62,7 @@ class ChatResponse(BaseModel):
     reply: str
     action: ActionEnum = ActionEnum.NEUTRAL
     emotion: dict[str, Any] = Field(default_factory=dict)
+    emotion_debug: dict[str, Any] = Field(default_factory=dict)
     voice_hint: dict[str, Any] = Field(default_factory=dict)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     pending_approvals: list[PendingApprovalItem] = Field(default_factory=list)

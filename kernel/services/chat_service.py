@@ -112,8 +112,18 @@ class ChatService:
         bucketed_history = slice_bucketed_history(
             history_rows, total_messages=total_history
         )
-        emotion_state = self._emotion.get_state(
-            user_id, persona_id, tz_name=tz_name, now=now_utc
+        desktop_offline_hours = (
+            self._desktop.get_recent_offline_hours(user_id, now=now_utc)
+            if self._desktop is not None
+            else None
+        )
+        emotion_state, emotion_debug = self._emotion.process_turn(
+            user_id,
+            persona_id,
+            user_text,
+            tz_name=tz_name,
+            now=now_utc,
+            desktop_offline_hours=desktop_offline_hours,
         )
 
         return {
@@ -128,6 +138,7 @@ class ChatService:
             "history_rows": history_rows,
             "bucketed_history": bucketed_history,
             "emotion_state": emotion_state,
+            "emotion_debug": emotion_debug,
         }
 
     def _build_dynamic_context(
@@ -228,8 +239,9 @@ class ChatService:
                 now_local=now_local,
                 tz_name=tz_name,
             ),
-            emotion_context=self._emotion.format_emotion_context_block(
-                emotion_state, now_local
+            emotion_context=str(
+                ctx_data["emotion_debug"].get("profile_text")
+                or self._emotion.format_emotion_context_block(emotion_state, now_local)
             ),
             empathy_context=EmotionService.format_user_empathy_block(user_mood),
             activity_context=format_activity_digest(
@@ -290,9 +302,6 @@ class ChatService:
         async def _post_chat_job() -> None:
             try:
                 now_utc = time_utils.now_utc()
-                self._emotion.on_user_message(
-                    user_id, persona_id, user_text, tz_name=tz_name, now=now_utc
-                )
                 mood = EmotionService.detect_user_mood(user_text)
                 self._bond.record_chat_interaction(
                     user_id,
@@ -398,6 +407,7 @@ class ChatService:
             reply=reply_text,
             action=action,
             emotion=ctx_data["emotion_state"],
+            emotion_debug=ctx_data["emotion_debug"],
             tool_trace=trace,
             message_id=assistant_msg.get("id"),
         )
@@ -516,6 +526,7 @@ class ChatService:
             reply=reply_text,
             action=action_enum,
             emotion=emotion_state,
+            emotion_debug=ctx_data["emotion_debug"],
             voice_hint=voice_hint,
             attachments=attachments,
             pending_approvals=approval_items,
@@ -613,6 +624,7 @@ class ChatService:
                 "reply": reply_text,
                 "action": action_val,
                 "emotion": emotion_state,
+                "emotion_debug": ctx_data["emotion_debug"],
                 "voice_hint": voice_hint,
                 "attachments": attachments,
                 "pending_approvals": list(done_data.get("pending_approvals") or []),

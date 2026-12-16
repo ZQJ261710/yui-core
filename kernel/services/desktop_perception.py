@@ -986,6 +986,34 @@ class DesktopPerceptionService:
                 return False
             return (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
 
+    def get_recent_offline_hours(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> Optional[float]:
+        """Return recent desktop offline/away gap in hours if stale-offline or newly returned."""
+        clean_user = (user_id or "").strip() or "owner"
+        now_utc = self._resolve_now_utc(now, None)
+        with self._lock:
+            state = self._states.get(clean_user)
+            if state is None:
+                return None
+            if (
+                state.last_heartbeat_at is not None
+                and (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
+            ):
+                sec = (now_utc - state.last_heartbeat_at).total_seconds()
+                return round(max(0.0, sec / 3600.0), 2)
+            tr = state.last_transition
+            if tr is not None:
+                tr_at = tr.get("at")
+                kind = tr.get("kind")
+                if (
+                    kind in {"returned_after_offline", "returned_after_away"}
+                    and isinstance(tr_at, datetime)
+                    and (now_utc - tr_at).total_seconds() <= self._return_summary_window_sec
+                ):
+                    return round(max(0.0, float(tr.get("seconds") or 0.0) / 3600.0), 2)
+        return None
+
     def format_context_block(
         self, user_id: str, *, now: Optional[datetime] = None
     ) -> str:

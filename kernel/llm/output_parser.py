@@ -34,11 +34,19 @@ _ACTION_TAG_RE = re.compile(
 
 _EMOTION_TO_ACTION: dict[str, ActionEnum] = {
     "正在生气": ActionEnum.ANGRY,
+    "生气": ActionEnum.ANGRY,
     "有点小脾气": ActionEnum.TSUNDERE,
+    "微愠": ActionEnum.TSUNDERE,
     "犯困迷糊": ActionEnum.SLEEPY,
+    "微困": ActionEnum.SLEEPY,
+    "安眠": ActionEnum.SLEEP,
     "有点想你": ActionEnum.SAD,
     "很开心": ActionEnum.HAPPY,
+    "轻快": ActionEnum.HAPPY,
     "有点低落": ActionEnum.SAD,
+    "低落": ActionEnum.SAD,
+    "平和": ActionEnum.NEUTRAL,
+    "平静": ActionEnum.NEUTRAL,
 }
 
 _MAX_ACTION_BUF = 32
