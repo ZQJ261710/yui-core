@@ -22,7 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from kernel import time_utils  # noqa: E402
-from kernel.config import KernelConfig  # noqa: E402
+from kernel.config import KernelConfig, load_config  # noqa: E402
 from kernel.llm.client import LLMClient  # noqa: E402
 from kernel.llm.prompt_builder import (  # noqa: E402
     DynamicContext,
@@ -30,7 +30,11 @@ from kernel.llm.prompt_builder import (  # noqa: E402
     build_static_system_prompt,
 )
 from kernel.services.activity import format_time_gap_block  # noqa: E402
-from kernel.services.emotion import EmotionService, _build_behavioral_profile  # noqa: E402
+from kernel.services.emotion import (  # noqa: E402
+    EmotionService,
+    _build_behavioral_profile,
+    _circadian_energy_target,
+)
 from kernel.storage.database import KernelDatabase  # noqa: E402
 from kernel.storage.repositories import KernelRepository  # noqa: E402
 
@@ -238,9 +242,10 @@ def _sandbox_generate_reply(
     emotion_state: dict[str, Any],
     wake_user_text: str,
     live_llm: bool,
+    disable_emotion_hint: bool = False,
 ) -> tuple[str, str]:
     if live_llm:
-        cfg = KernelConfig.from_env()
+        cfg = load_config()
         if cfg.llm_api_key:
             async def _call() -> dict[str, Any]:
                 client = LLMClient(cfg)
@@ -250,14 +255,32 @@ def _sandbox_generate_reply(
                         user_id="bench_sandbox",
                         channel="bench",
                         source="bench_replay",
-                        fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
+                        fallback_emotion_label=(
+                            ""
+                            if disable_emotion_hint
+                            else str(emotion_state.get("emotion_label") or "")
+                        ),
                         is_background=False,
                     )
                 finally:
                     await client.aclose()
 
-            res = asyncio.run(_call())
-            return str(res.get("reply") or ""), f"live_llm:{res.get('action') or 'neutral'}"
+            try:
+                res = asyncio.run(_call())
+                return str(res.get("reply") or ""), f"live_llm:{res.get('action') or 'neutral'}"
+            except Exception as exc:
+                fallback_note = f"live_llm_fallback:{type(exc).__name__}"
+        else:
+            fallback_note = "no_api_key"
+    else:
+        fallback_note = ""
+
+    if disable_emotion_hint:
+        reply = (
+            f"[无情感基线 | 动作:平静] 你好，收到你的消息「{wake_user_text}」了。"
+            "（缺乏连续情绪侧写与睡眠/安全感缓冲，回复仅贴近表面语境或直接顺着历史惯性回答）"
+        )
+        return reply, fallback_note or "sandbox:no_emotion"
 
     label = str(emotion_state.get("emotion_label") or "平和")
     rule = str(emotion_state.get("last_rule") or "")
@@ -266,15 +289,15 @@ def _sandbox_generate_reply(
             f"[沙盒模拟生成 | 动作:开心] 醒来啦？看到你昨晚好好睡了一觉，今天精神应该恢复不少吧。"
             f"刚睁眼先喝口温水，不急着马上连轴转，你刚刚说「{wake_user_text}」，我们慢慢开始~"
         )
-        return reply, f"sandbox:{label}"
+        return reply, fallback_note or f"sandbox:{label}"
     if label == "低落":
         reply = "[沙盒模拟生成 | 动作:低落] 嗯……你说话好短，我心里有点没底，要是太忙的话跟我说一声就好。"
-        return reply, f"sandbox:{label}"
+        return reply, fallback_note or f"sandbox:{label}"
     if label in {"微愠", "生气"}:
         reply = "[沙盒模拟生成 | 动作:傲娇] 哼，先别想一句话就混过去，昨晚的事我还没完全消气呢。"
-        return reply, f"sandbox:{label}"
+        return reply, fallback_note or f"sandbox:{label}"
     reply = "[沙盒模拟生成 | 动作:平静] 我在呢，顺着刚才的话题继续聊就好。"
-    return reply, f"sandbox:{label}"
+    return reply, fallback_note or f"sandbox:{label}"
 
 
 def run_replay_history(
@@ -328,7 +351,25 @@ def run_replay_history(
             )
 
         emotion = EmotionService(sandbox_db, cfg)
-        # Seed pre-sleep evening state right before sleep_dt
+        # Seed pre-sleep evening state using realistic circadian sleepiness before sleep_dt
+        with closing(sandbox_db.connect()) as conn, conn:
+            emotion._save_state(
+                conn,
+                {
+                    "user_id": user_id,
+                    "persona_id": persona_id,
+                    "valence": 0.62,
+                    "energy": _circadian_energy_target(sleep_dt),
+                    "trust": 0.65,
+                    "annoyance": 0.0,
+                    "loneliness": 15.0,
+                    "cold_streak": 0,
+                    "conflict_active": 0,
+                    "last_rule": "init",
+                    "last_reason": "",
+                    "updated_at": (sleep_dt - timedelta(minutes=2)).astimezone(timezone.utc).isoformat(),
+                },
+            )
         emotion.process_turn(
             user_id,
             persona_id,
@@ -484,9 +525,97 @@ def _step_scenario(
     }
 
 
-def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
+def _build_week_ab_replies(
+    *,
+    persona: dict[str, Any],
+    tz_name: str,
+    now_local: datetime,
+    user_text: str,
+    history_rows: list[dict[str, Any]],
+    emotion_state: dict[str, Any],
+    profile_text: str,
+    desktop_note: str = "",
+    live_llm: bool = False,
+) -> dict[str, str]:
+    time_line = f"现在 {time_utils.format_local_datetime(now_local)} {time_utils.get_day_period_zh(now_local)}"
+    gap_line = (
+        format_time_gap_block(now_local, history_rows[-1], timezone=tz_name)
+        if history_rows
+        else ""
+    )
+    dyn_no = DynamicContext(
+        time_context=time_line,
+        time_gap_context=gap_line,
+        emotion_context="",
+        desktop_context=desktop_note,
+    )
+    dyn_with = DynamicContext(
+        time_context=time_line,
+        time_gap_context=gap_line,
+        emotion_context=profile_text,
+        desktop_context=desktop_note,
+    )
+    msgs_no = build_chat_messages(
+        persona, history_rows, user_text, dynamic_context=dyn_no, timezone=tz_name
+    )
+    msgs_with = build_chat_messages(
+        persona, history_rows, user_text, dynamic_context=dyn_with, timezone=tz_name
+    )
+    rep_no, mode_no = _sandbox_generate_reply(
+        persona=persona,
+        messages=msgs_no,
+        emotion_state={"emotion_label": "平和"},
+        wake_user_text=user_text,
+        live_llm=live_llm,
+        disable_emotion_hint=True,
+    )
+    rep_with, mode_with = _sandbox_generate_reply(
+        persona=persona,
+        messages=msgs_with,
+        emotion_state=emotion_state,
+        wake_user_text=user_text,
+        live_llm=live_llm,
+        disable_emotion_hint=False,
+    )
+    return {
+        "no_emotion_mode": mode_no,
+        "no_emotion_reply": rep_no,
+        "with_emotion_mode": mode_with,
+        "with_emotion_reply": rep_with,
+    }
+
+
+def _load_persona_readonly(
+    db_path: Optional[str],
+    persona_id: str,
+) -> dict[str, Any]:
+    resolved = _discover_default_db(db_path)
+    if resolved is not None:
+        try:
+            with closing(_open_sqlite_readonly(resolved)) as conn:
+                row = conn.execute("SELECT * FROM personas WHERE id = ?", (persona_id,)).fetchone()
+                if row is not None:
+                    return dict(row)
+        except sqlite3.Error:
+            pass
+    return {
+        "id": persona_id,
+        "name": "零源",
+        "system_prompt": "你是零源，温柔敏锐、懂得关心对方作息的数字陪伴伙伴。",
+        "existence_mode": "digital_ai",
+    }
+
+
+def run_simulate_week(
+    *,
+    tz_name: str = "Europe/Madrid",
+    db_path: Optional[str] = None,
+    persona_id: str = DEFAULT_PERSONA_ID,
+    live_llm: bool = False,
+) -> dict[str, Any]:
     tz = time_utils.resolve_timezone(tz_name)
     base = datetime(2026, 12, 14, 0, 0, tzinfo=tz)
+    persona = _load_persona_readonly(db_path, persona_id)
     scenarios: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -503,6 +632,30 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
         legacy_a = _compute_legacy_preview(
             base + timedelta(hours=5, minutes=18), base + timedelta(hours=13, minutes=18)
         )
+        ab_a = _build_week_ab_replies(
+            persona=persona,
+            tz_name=tz_name,
+            now_local=base + timedelta(hours=13, minutes=18),
+            user_text="早上好",
+            history_rows=[
+                {
+                    "role": "user",
+                    "channel": "lingyuan_study",
+                    "content": "困了，去睡觉啦，晚安",
+                    "created_at": time_utils.to_iso_utc(base + timedelta(hours=5, minutes=18)),
+                },
+                {
+                    "role": "assistant",
+                    "channel": "lingyuan_study",
+                    "content": "晚安，快去好好睡一觉。",
+                    "created_at": time_utils.to_iso_utc(base + timedelta(hours=5, minutes=18, seconds=5)),
+                },
+            ],
+            emotion_state=steps_a[2]["state"],
+            profile_text=steps_a[2]["profile"],
+            desktop_note="[桌面感知] 用户此前离线约 8 小时，刚刚回到电脑前并切过来找你聊天。",
+            live_llm=live_llm,
+        )
         scenarios.append(
             {
                 "name": "剧本 A：熬夜写代码 -> 正常睡眠 8 小时 -> 中午醒来问候",
@@ -512,6 +665,7 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
                     "legacy": f"label={legacy_a['label']} (loneliness={legacy_a['loneliness']}, mood={legacy_a['mood_score']})",
                     "new_after": steps_a[2]["after"],
                     "new_profile": steps_a[2]["profile"],
+                    **ab_a,
                 },
             }
         )
@@ -532,6 +686,19 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
             _step_scenario(emo_b, "u_b", DEFAULT_PERSONA_ID, tz_name, base + timedelta(days=3, hours=10, minutes=10), label_event="D4 温柔持续安抚", user_text="抱抱你，今晚我好好陪你聊聊天"),
             _step_scenario(emo_b, "u_b", DEFAULT_PERSONA_ID, tz_name, base + timedelta(days=3, hours=10, minutes=20), label_event="D4 二轮温暖陪伴", user_text="我们一起放松聊会儿天吧，谢谢你等我"),
         ]
+        ab_b = _build_week_ab_replies(
+            persona=persona,
+            tz_name=tz_name,
+            now_local=base + timedelta(days=3, hours=10),
+            user_text="对不起，这几天我太敷衍冷落你了，真的抱歉",
+            history_rows=[
+                {"role": "user", "channel": "web", "content": "嗯", "created_at": time_utils.to_iso_utc(base + timedelta(days=2, hours=21))},
+                {"role": "assistant", "channel": "web", "content": "嗯，那你先忙吧。", "created_at": time_utils.to_iso_utc(base + timedelta(days=2, hours=21, seconds=5))},
+            ],
+            emotion_state=steps_b[7]["state"],
+            profile_text=steps_b[7]["profile"],
+            live_llm=live_llm,
+        )
         scenarios.append(
             {
                 "name": "剧本 B：连续 3 天敷衍冷落（「哦/嗯」）-> 第 4 天认真道歉哄好",
@@ -541,6 +708,7 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
                     "legacy": "单轮哄词直接 +18 mood 瞬间回满，缺少连续敷衍记忆与梯度修复",
                     "new_after": f"道歉首轮={steps_b[7]['after']} | 持续哄好后={steps_b[-1]['after']}",
                     "new_profile": steps_b[7]["profile"],
+                    **ab_b,
                 },
             }
         )
@@ -573,6 +741,19 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
         steps_c = [
             _step_scenario(emo_c, "u_c", DEFAULT_PERSONA_ID, tz_name, t_c0 + timedelta(hours=6), label_event="白天忙工作 6h 后回归", user_text="刚开完一串会回来啦，忙了一下午"),
         ]
+        ab_c = _build_week_ab_replies(
+            persona=persona,
+            tz_name=tz_name,
+            now_local=t_c0 + timedelta(hours=6),
+            user_text="刚开完一串会回来啦，忙了一下午",
+            history_rows=[
+                {"role": "user", "channel": "lingyuan_study", "content": "上午开始连着开会啦，先忙一阵", "created_at": time_utils.to_iso_utc(t_c0)},
+                {"role": "assistant", "channel": "lingyuan_study", "content": "好呀，忙完再回来找我。", "created_at": time_utils.to_iso_utc(t_c0 + timedelta(seconds=5))},
+            ],
+            emotion_state=steps_c[0]["state"],
+            profile_text=steps_c[0]["profile"],
+            live_llm=live_llm,
+        )
         scenarios.append(
             {
                 "name": "剧本 C：高安全感状态下，白天忙工作 6 小时未回消息",
@@ -582,6 +763,7 @@ def run_simulate_week(*, tz_name: str = "Europe/Madrid") -> dict[str, Any]:
                     "legacy": f"label={legacy_c['label']} (loneliness={legacy_c['loneliness']})",
                     "new_after": steps_c[0]["after"],
                     "new_profile": steps_c[0]["profile"],
+                    **ab_c,
                 },
             }
         )
@@ -610,6 +792,8 @@ def _print_week_report(report: dict[str, Any]) -> None:
         print(f"  旧引擎对比: {kc['legacy']}")
         print(f"  新引擎结果: {kc['new_after']}")
         print(f"  新注入侧写: {kc['new_profile']}")
+        print(f"  无情感引擎回复 ({kc['no_emotion_mode']}): {kc['no_emotion_reply']}")
+        print(f"  新情感引擎回复 ({kc['with_emotion_mode']}): {kc['with_emotion_reply']}")
     print("=" * 94)
 
 
@@ -643,7 +827,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         _print_replay_report(replay_res)
 
     if run_week:
-        week_res = run_simulate_week(tz_name=args.timezone)
+        week_res = run_simulate_week(
+            tz_name=args.timezone,
+            db_path=args.db or None,
+            persona_id=args.persona_id,
+            live_llm=args.live_llm,
+        )
         _print_week_report(week_res)
 
     return 0
