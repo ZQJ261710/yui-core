@@ -72,6 +72,7 @@ class KernelConfig:
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = "gpt-4o-mini"
     llm_timeout_sec: float = 45.0
+    llm_max_tokens: int = 2048
     aux_api_key: str = ""
     aux_base_url: str = ""
     aux_model: str = ""
@@ -194,6 +195,7 @@ def load_config(
         llm_base_url=llm_base_url,
         llm_model=llm_model,
         llm_timeout_sec=_parse_float(source.get("LLM_TIMEOUT_SEC"), 45.0, minimum=5.0),
+        llm_max_tokens=_parse_int(source.get("LLM_MAX_TOKENS"), 2048, minimum=16),
         aux_api_key=get("LLM_AUX_API_KEY") or llm_api_key,
         aux_base_url=get("LLM_AUX_BASE_URL") or llm_base_url,
         aux_model=get("LLM_AUX_MODEL"),

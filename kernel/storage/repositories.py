@@ -452,12 +452,20 @@ class KernelRepository:
         return self._chat_from_row(row)
 
     def get_recent_messages(
-        self, user_id: str, *, limit: int = 30, persona_id: Optional[str] = None
+        self,
+        user_id: str,
+        *,
+        limit: int = 30,
+        persona_id: Optional[str] = None,
+        after_id: int = 0,
     ) -> list[dict[str, Any]]:
         self.ensure_ready(user_id)
         safe_limit = max(1, min(500, int(limit)))
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
+        if int(after_id) > 0:
+            clauses.append("id > ?")
+            params.append(int(after_id))
         if persona_id:
             clauses.append("persona_id = ?")
             params.append(persona_id)
@@ -473,6 +481,21 @@ class KernelRepository:
                 params,
             ).fetchall()
         return [self._chat_from_row(r) for r in reversed(rows)]
+
+    def get_latest_message_id(self, user_id: str) -> int:
+        self.ensure_ready(user_id)
+        with closing(self._db.connect(user_id)) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM chat_messages WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        return int(row["max_id"]) if row else 0
+
+    def reset_context_window(self, user_id: str) -> int:
+        """Advance user's active conversation cutoff to the latest message id without deleting history."""
+        cutoff_id = self.get_latest_message_id(user_id)
+        self.update_profile(user_id, settings={"context_cutoff_id": cutoff_id})
+        return cutoff_id
 
     def get_messages_after(
         self, user_id: str, after_id: int, *, limit: int = 50
@@ -504,7 +527,9 @@ class KernelRepository:
         self.ensure_ready(user_id)
         with closing(self._db.connect(user_id)) as conn, conn:
             cur = conn.execute("DELETE FROM chat_messages WHERE user_id = ?", (user_id,))
-            return int(cur.rowcount or 0)
+            deleted = int(cur.rowcount or 0)
+        self.update_profile(user_id, settings={"context_cutoff_id": 0})
+        return deleted
 
     @staticmethod
     def _chat_from_row(row: sqlite3.Row) -> dict[str, Any]:

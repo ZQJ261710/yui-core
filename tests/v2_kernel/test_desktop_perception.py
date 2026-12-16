@@ -545,6 +545,48 @@ class TestDesktopPerceptionService(unittest.IsolatedAsyncioTestCase):
         self.assertIn("浏览网页", res_fast_self["summary"])
         self.assertIn("OpenAI Prompt Caching 指南", res_fast_self["summary"])
 
+    def test_same_browser_newest_tabs_revisit_and_empty_foreground_guard(self) -> None:
+        svc = DesktopPerceptionService(self.repo, self.config, ttl_sec=1800.0)
+        t0 = datetime(2026, 12, 16, 15, 0, tzinfo=timezone.utc)
+
+        # 1. Chrome visits Tab 1 -> Tab 2 -> Tab 3 -> yuankong.eu self-chat: keeps NEWEST 2 tabs (Tab 2 & Tab 3)
+        svc.ingest("owner", process_name="chrome.exe", window_title="Tab1 文档 - Google Chrome", now=t0)
+        svc.ingest("owner", process_name="chrome.exe", window_title="Tab2 GitHub - Google Chrome", now=t0 + timedelta(seconds=20))
+        svc.ingest("owner", process_name="chrome.exe", window_title="Tab3 DeepSeek - Google Chrome", now=t0 + timedelta(seconds=40))
+        res_self1 = svc.ingest("owner", process_name="chrome.exe", window_title="LING YUAN — 零源的书房 - Google Chrome", now=t0 + timedelta(seconds=42))
+        self.assertTrue(res_self1["snapshot"]["in_self_chat"])
+        self.assertIn("Tab2 GitHub", res_self1["summary"])
+        self.assertIn("Tab3 DeepSeek", res_self1["summary"])
+        self.assertNotIn("Tab1", res_self1["summary"])
+
+        # 2. Switch from self-chat out to Tab 4 briefly (2s) -> back to self-chat: starts fresh segment and surfaces Tab 4!
+        svc.ingest("owner", process_name="chrome.exe", window_title="Tab4 B站视频 - Google Chrome", now=t0 + timedelta(seconds=50))
+        res_self2 = svc.ingest("owner", process_name="chrome.exe", window_title="LING YUAN — 零源的书房 - Google Chrome", now=t0 + timedelta(seconds=52))
+        self.assertTrue(res_self2["snapshot"]["in_self_chat"])
+        self.assertIn("Tab4 B站视频", res_self2["summary"])
+        self.assertNotIn("Tab1", res_self2["summary"])
+
+        # 3. Empty foreground sample ("", "") does NOT overwrite an existing active app
+        svc_fg = DesktopPerceptionService(self.repo, self.config, ttl_sec=1800.0)
+        svc_fg.ingest("owner", process_name="chrome.exe", window_title="AI 视频剪辑 - Google Gemini - Google Chrome", now=t0)
+        res_blank = svc_fg.ingest("owner", process_name="", window_title="", now=t0 + timedelta(seconds=10))
+        self.assertEqual(res_blank["snapshot"]["app_name"], "Chrome")
+        self.assertIn("AI 视频剪辑", res_blank["summary"])
+
+        # 4. Probe skips uploading empty foreground ("", "")
+        probe = _load_probe_module()
+        sent: list[dict[str, Any]] = []
+        p_client = probe.DesktopProbeClient(
+            server_url="https://example.invalid",
+            token="tok",
+            sampler=lambda: ("", "", 1.0, 100, True),
+            sender=lambda u, p, t, to: (sent.append(p) or True, {"ok": True}),
+        )
+        skipped = p_client.step_once(now_mono=1.0)
+        self.assertFalse(skipped["sent"])
+        self.assertEqual(skipped["skipped"], "empty_foreground")
+        self.assertEqual(sent, [])
+
 
 class TestDesktopPerceptionHTTPAndProbe(unittest.TestCase):
     def setUp(self) -> None:

@@ -436,13 +436,15 @@ class DesktopPerceptionService:
         topic: str = "",
         now_utc: datetime,
         extend_prev: bool = True,
+        force_new_segment: bool = False,
     ) -> None:
         ts_iso = time_utils.to_iso_utc(now_utc)
         clean_topic = _clean_display_topic(topic, app_name)
         if state.timeline:
             tail = state.timeline[-1]
             if (
-                tail.get("status") == status
+                not force_new_segment
+                and tail.get("status") == status
                 and tail.get("app_name") == app_name
                 and tail.get("category") == category
             ):
@@ -477,6 +479,7 @@ class DesktopPerceptionService:
         now_utc: datetime,
         *,
         skip_tail: bool = False,
+        prefer_recent_topic: bool = False,
     ) -> Optional[dict[str, Any]]:
         raw_entries = list(state.timeline)
         if skip_tail and raw_entries:
@@ -488,25 +491,54 @@ class DesktopPerceptionService:
         matched_idx = -1
         latest_end: Optional[datetime] = None
 
+        # When switching into self-chat, preserve the immediately preceding browser/media tab
+        # even if the user only browsed it briefly (< min_substantive_sec).
+        if prefer_recent_topic:
+            last_entry = raw_entries[-1]
+            last_cat = str(last_entry.get("category") or "")
+            last_app = str(last_entry.get("app_name") or "").strip()
+            last_topics = last_entry.get("topics") or (
+                [last_entry["topic"]] if last_entry.get("topic") else []
+            )
+            has_clean_topic = any(
+                _clean_display_topic(str(t or ""), last_app) for t in last_topics
+            )
+            if (
+                last_entry.get("status") == "active"
+                and last_cat in _TOPIC_SUMMARY_CATEGORIES
+                and has_clean_topic
+            ):
+                start_dt = time_utils.parse_iso_utc(last_entry.get("started_at"))
+                end_dt = time_utils.parse_iso_utc(last_entry.get("last_seen_at"))
+                if (
+                    start_dt is not None
+                    and end_dt is not None
+                    and (now_utc - end_dt).total_seconds() <= self._recent_lookback_sec
+                ):
+                    target_cat = last_cat
+                    matched_idx = len(raw_entries) - 1
+                    latest_end = end_dt
+
         # Pass 1: newest active non-private activity meeting min_substantive_sec
-        for idx in range(len(raw_entries) - 1, -1, -1):
-            entry = raw_entries[idx]
-            cat = str(entry.get("category") or "")
-            if entry.get("status") != "active" or cat in {"away", "private", ""}:
-                continue
-            start_dt = time_utils.parse_iso_utc(entry.get("started_at"))
-            end_dt = time_utils.parse_iso_utc(entry.get("last_seen_at"))
-            if start_dt is None or end_dt is None:
-                continue
-            if (now_utc - end_dt).total_seconds() > self._recent_lookback_sec:
+        if not target_cat:
+            for idx in range(len(raw_entries) - 1, -1, -1):
+                entry = raw_entries[idx]
+                cat = str(entry.get("category") or "")
+                if entry.get("status") != "active" or cat in {"away", "private", ""}:
+                    continue
+                start_dt = time_utils.parse_iso_utc(entry.get("started_at"))
+                end_dt = time_utils.parse_iso_utc(entry.get("last_seen_at"))
+                if start_dt is None or end_dt is None:
+                    continue
+                if (now_utc - end_dt).total_seconds() > self._recent_lookback_sec:
+                    break
+                dur = max(0.0, (end_dt - start_dt).total_seconds())
+                if dur < self._min_substantive_sec:
+                    continue
+                target_cat = cat
+                matched_idx = idx
+                latest_end = end_dt
                 break
-            dur = max(0.0, (end_dt - start_dt).total_seconds())
-            if dur < self._min_substantive_sec:
-                continue
-            target_cat = cat
-            matched_idx = idx
-            latest_end = end_dt
-            break
 
         # Pass 2: if nothing reached min_substantive_sec (e.g. quick browser hop), use latest active window
         if not target_cat:
@@ -577,13 +609,14 @@ class DesktopPerceptionService:
 
         topics_ordered: list[str] = []
         seen_topics: set[str] = set()
-        for t in reversed(rev_topics):
+        for t in rev_topics:
             low_t = t.casefold()
             if low_t not in seen_topics:
                 seen_topics.add(low_t)
                 topics_ordered.append(t)
                 if len(topics_ordered) >= 2:
                     break
+        topics_ordered.reverse()
 
         return {
             "category": target_cat,
@@ -678,7 +711,7 @@ class DesktopPerceptionService:
                     )
                     return f"[桌面感知] 用户空闲/离开约 {away_dur} 后刚刚回到电脑前并切过来找你聊天。"
             prev = self._extract_recent_substantive_activity(
-                state, now_utc, skip_tail=False
+                state, now_utc, skip_tail=False, prefer_recent_topic=True
             )
             if prev:
                 detail = self._format_prev_detail(prev)
@@ -929,6 +962,18 @@ class DesktopPerceptionService:
                     extend_prev=not is_expired,
                 )
             elif (
+                not is_away
+                and not is_private
+                and not (process_name or "").strip()
+                and not (window_title or "").strip()
+                and not is_expired
+                and state.status == "active"
+                and state.app_name
+                and state.app_name != "桌面"
+            ):
+                # Empty foreground sample (e.g. lock/UAC/headless session): keep prior active context intact
+                signal = self._maybe_late_night_signal(state, now_utc, now_local)
+            elif (
                 not sanitized["redacted"]
                 and prev_status == "active"
                 and is_transient_utility_process(process_name)
@@ -999,6 +1044,7 @@ class DesktopPerceptionService:
                 if signal is None:
                     signal = self._maybe_late_night_signal(state, now_utc, now_local)
             else:
+                was_in_self_chat = bool(state.in_self_chat)
                 state.in_self_chat = False
                 state.self_chat_since = None
                 if prev_status in ("offline", "away"):
@@ -1092,6 +1138,7 @@ class DesktopPerceptionService:
                     topic=state.topic,
                     now_utc=now_utc,
                     extend_prev=not is_expired,
+                    force_new_segment=was_in_self_chat,
                 )
 
                 if signal is None:

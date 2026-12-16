@@ -389,6 +389,15 @@ class DesktopProbeClient:
         if sanitized is None:
             return {"sent": False, "skipped": "privacy_skip"}
 
+        if (
+            not force
+            and idle < self.dedup.idle_threshold_sec
+            and not sanitized["is_private"]
+            and not sanitized["process_name"]
+            and not sanitized["window_title"]
+        ):
+            return {"sent": False, "skipped": "empty_foreground"}
+
         if force:
             status = "away" if idle >= self.dedup.idle_threshold_sec else (
                 "private" if sanitized["is_private"] else "active"

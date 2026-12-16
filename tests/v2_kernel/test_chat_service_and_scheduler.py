@@ -65,6 +65,8 @@ class _FakeChatLLM:
                 "channel": channel,
                 "source": source,
                 "is_background": is_background,
+                "max_tokens": kwargs.get("max_tokens"),
+                "post_tool_max_tokens": kwargs.get("post_tool_max_tokens"),
             }
         )
         clean, action = parse_structured_output(self.reply)
@@ -99,6 +101,8 @@ class _FakeChatLLM:
                 "channel": channel,
                 "source": source,
                 "is_background": is_background,
+                "max_tokens": kwargs.get("max_tokens"),
+                "post_tool_max_tokens": kwargs.get("post_tool_max_tokens"),
             }
         )
         clean, action = parse_structured_output(self.reply)
@@ -557,6 +561,166 @@ class ChatServiceAndSchedulerTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(allowed_q)
         self.assertEqual(reason_q, "quiet_hours")
+
+    async def test_short_input_max_tokens_and_context_truncation(self) -> None:
+        from types import SimpleNamespace
+        from fastapi.testclient import TestClient
+        from kernel.app import create_app
+        from kernel.llm.client import LLMClient
+        from kernel.schemas import ImageAttachment
+
+        llm = _FakeChatLLM(reply="[动作:开心] 嗯。")
+        chat, _, _ = self._build_stack(llm)
+
+        # 1. Ultra-short messages cap max_tokens to 90 in both sync & stream paths
+        for short_msg in ("?", "？？？", "嗯", "😊"):
+            await chat.handle_chat(ChatRequest(user_id="owner", channel="lingyuan_study", message=short_msg))
+            self.assertEqual(llm.chat_calls[-1]["max_tokens"], 90)
+            self.assertEqual(llm.chat_calls[-1]["post_tool_max_tokens"], 2048)
+
+            stream_events = []
+            async for ev in chat.handle_chat_stream(
+                ChatRequest(user_id="owner", channel="lingyuan_study", message=short_msg)
+            ):
+                stream_events.append(ev)
+            self.assertEqual(stream_events[-1]["event"], "done")
+            self.assertEqual(llm.chat_calls[-1]["max_tokens"], 90)
+
+        # Normal message & image message keep full max_tokens=2048
+        await chat.handle_chat(
+            ChatRequest(user_id="owner", channel="lingyuan_study", message="帮我解释一下这个报错原因")
+        )
+        self.assertEqual(llm.chat_calls[-1]["max_tokens"], 2048)
+
+        await chat.handle_chat(
+            ChatRequest(
+                user_id="owner",
+                channel="lingyuan_study",
+                message="嗯",
+                images=[ImageAttachment(mime_type="image/png", data_b64="aGVsbG8=", filename="a.png")],
+            )
+        )
+        self.assertEqual(llm.chat_calls[-1]["max_tokens"], 2048)
+
+        # Configured limit smaller than 90 takes precedence
+        tight_cfg = KernelConfig(
+            core_token="tok",
+            db_path=self.db_path,
+            llm_api_key="dummy",
+            llm_max_tokens=64,
+        )
+        tight_chat, _, _ = self._build_stack(llm)
+        tight_chat._config = tight_cfg
+        await tight_chat.handle_chat(ChatRequest(user_id="owner", message="?"))
+        self.assertEqual(llm.chat_calls[-1]["max_tokens"], 64)
+        await self.tasks.wait_all(timeout=2.0)
+
+        # 2. LLMClient lifts max_tokens cap to post_tool_max_tokens once a tool executes
+        recorded_max_tokens: list[int] = []
+
+        class _FakeCompletions:
+            def __init__(self) -> None:
+                self._step = 0
+
+            async def create(self, **kwargs: Any) -> Any:
+                recorded_max_tokens.append(int(kwargs["max_tokens"]))
+                step = self._step
+                self._step += 1
+                if kwargs.get("stream"):
+                    async def _gen():
+                        if step == 0:
+                            yield SimpleNamespace(
+                                choices=[SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[SimpleNamespace(index=0, id="tc1", function=SimpleNamespace(name="dummy_tool", arguments="{}"))]))],
+                                usage=None,
+                            )
+                        else:
+                            yield SimpleNamespace(
+                                choices=[SimpleNamespace(delta=SimpleNamespace(content="[动作:开心] 查好啦，完整内容如下。", tool_calls=None))],
+                                usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                            )
+                    return _gen()
+                if step == 0:
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[SimpleNamespace(id="tc1", type="function", function=SimpleNamespace(name="dummy_tool", arguments="{}"))]))],
+                        usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                    )
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="[动作:开心] 查好啦，完整内容如下。", tool_calls=None))],
+                    usage={"prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10},
+                )
+
+        async def _dummy_exec(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": True, "value": 42}
+
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+        real_llm = LLMClient(self.config, repo=self.repo, primary_client=fake_client)
+        tool_def = [{"type": "function", "function": {"name": "dummy_tool", "parameters": {"type": "object", "properties": {}}}}]
+        res_tool = await real_llm.complete_with_tools(
+            [{"role": "user", "content": "?"}],
+            tools=tool_def,
+            tool_executor=_dummy_exec,
+            max_tokens=90,
+            post_tool_max_tokens=2048,
+        )
+        self.assertEqual(res_tool["reply"], "查好啦，完整内容如下。")
+        self.assertEqual(recorded_max_tokens, [90, 2048])
+
+        recorded_max_tokens.clear()
+        fake_stream_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+        stream_llm = LLMClient(self.config, repo=self.repo, primary_client=fake_stream_client)
+        async for _ in stream_llm.stream_with_tools(
+            [{"role": "user", "content": "?"}],
+            tools=tool_def,
+            tool_executor=_dummy_exec,
+            max_tokens=90,
+            post_tool_max_tokens=2048,
+        ):
+            pass
+        self.assertEqual(recorded_max_tokens, [90, 2048])
+
+        # 3. POST /v1/history/reset truncates active LLM context while preserving DB archive & long-term memory
+        e2e_cfg = KernelConfig(
+            core_token="reset-token",
+            db_path=Path(self._tmp.name) / "reset_e2e.db",
+            llm_api_key="dummy-key",
+            scheduler_enabled=False,
+            enabled_plugins=(),
+        )
+        e2e_llm = _FakeChatLLM(reply="[动作:开心] 明白。")
+        app = create_app(e2e_cfg, llm_client=e2e_llm, start_scheduler=False)
+        headers = {"Authorization": "Bearer reset-token"}
+        with TestClient(app) as client:
+            rt = app.state.runtime
+            rt.repo.create_memory("owner", persona_id=e2e_cfg.default_persona_id, category="fact", content="主人喜欢喝乌龙茶")
+            rt.repo.add_message(user_id="alice", persona_id=e2e_cfg.default_persona_id, channel="web", role="user", content="ALICE_ONLY_OLD_TURN")
+
+            r1 = client.post("/v1/chat", headers=headers, json={"user_id": "owner", "channel": "lingyuan_study", "message": "PRE_RESET_SECRET_TURN"})
+            self.assertEqual(r1.status_code, 200)
+            sys_prefix_before = e2e_llm.chat_calls[-1]["messages"][0]["content"]
+            archive_before = len(rt.repo.get_recent_messages("owner", limit=50))
+            self.assertGreaterEqual(archive_before, 2)
+
+            reset_resp = client.post("/v1/history/reset", headers=headers, json={"user_id": "owner"})
+            self.assertEqual(reset_resp.status_code, 200)
+            self.assertTrue(reset_resp.json()["truncated"])
+            self.assertGreater(reset_resp.json()["context_cutoff_id"], 0)
+
+            r2 = client.post("/v1/chat", headers=headers, json={"user_id": "owner", "channel": "lingyuan_study", "message": "新的一轮开始"})
+            self.assertEqual(r2.status_code, 200)
+            msgs_after = e2e_llm.chat_calls[-1]["messages"]
+            self.assertEqual(msgs_after[0]["content"], sys_prefix_before)
+            self.assertEqual(len(msgs_after), 2)
+            self.assertNotIn("PRE_RESET_SECRET_TURN", str(msgs_after))
+
+            # Archive, long-term memory, and other users remain intact
+            self.assertGreaterEqual(len(rt.repo.get_recent_messages("owner", limit=50)), archive_before + 2)
+            self.assertTrue(any("乌龙茶" in m["content"] for m in rt.repo.list_memories("owner")))
+            alice_msgs = rt.repo.get_recent_messages(
+                "alice",
+                limit=20,
+                after_id=int((rt.repo.get_or_create_profile("alice").get("settings") or {}).get("context_cutoff_id") or 0),
+            )
+            self.assertTrue(any(m["content"] == "ALICE_ONLY_OLD_TURN" for m in alice_msgs))
 
 
 if __name__ == "__main__":

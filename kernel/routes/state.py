@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 
 from kernel.schemas import PersonaCreateRequest, PersonaPatchRequest, StatePatchRequest
 
@@ -219,12 +219,41 @@ async def get_history(
     return {"ok": True, "user_id": clean_user, "messages": messages}
 
 
+@router.post("/history/reset")
+async def reset_history_context(
+    request: Request,
+    user_id: Optional[str] = Query(default=None),
+    body: Optional[dict[str, Any]] = Body(default=None),
+) -> dict[str, Any]:
+    rt = _runtime(request)
+    body_user = body.get("user_id") if isinstance(body, dict) else None
+    raw_user = str(body_user or user_id or "owner").strip() or "owner"
+    clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), raw_user)
+    cutoff_id = rt.repo.reset_context_window(clean_user)
+    return {
+        "ok": True,
+        "user_id": clean_user,
+        "context_cutoff_id": cutoff_id,
+        "truncated": True,
+    }
+
+
 @router.delete("/history")
 async def clear_history(
     request: Request,
     user_id: str = Query(default="owner"),
+    mode: str = Query(default="delete"),
 ) -> dict[str, Any]:
     rt = _runtime(request)
     clean_user = rt.auth.resolve_user_id(getattr(request.state, "auth", None), user_id)
+    if (mode or "delete").strip().lower() == "truncate":
+        cutoff_id = rt.repo.reset_context_window(clean_user)
+        return {
+            "ok": True,
+            "user_id": clean_user,
+            "cleared": True,
+            "truncated": True,
+            "context_cutoff_id": cutoff_id,
+        }
     rt.repo.clear_messages(clean_user)
     return {"ok": True, "user_id": clean_user, "cleared": True}

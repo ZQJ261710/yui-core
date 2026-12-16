@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import logging
+import re
 from typing import Any, AsyncIterator, Optional
 
 from kernel import time_utils
@@ -50,6 +51,37 @@ from kernel.tools.base import ToolContext
 from kernel.tools.registry import ToolRegistry, parse_confirmation_intent
 
 _LOGGER = logging.getLogger(__name__)
+
+_SHORT_INPUT_PUNCT_RE = re.compile(
+    r"[\s\.,!?;:'\"`~～·\-_—–…，。！？；：、（）()【】\[\]{}<>《》「」『』/\\|@#$%^&*+=]+"
+)
+SHORT_INPUT_MAX_EFFECTIVE_CHARS = 3
+SHORT_INPUT_MAX_TOKENS = 90
+DEFAULT_CHAT_MAX_TOKENS = 2048
+
+
+def compute_effective_input_len(text: str) -> int:
+    """Compute message length after stripping whitespace and common punctuation."""
+    cleaned = _SHORT_INPUT_PUNCT_RE.sub("", (text or "").strip())
+    return len(cleaned)
+
+
+def resolve_chat_max_tokens(
+    user_text: str,
+    *,
+    has_images: bool = False,
+    configured_max_tokens: Optional[int] = None,
+    short_max_tokens: int = SHORT_INPUT_MAX_TOKENS,
+) -> int:
+    """Dynamically tighten max_tokens for ultra-short inputs without restricting normal turns."""
+    base = (
+        max(16, int(configured_max_tokens))
+        if configured_max_tokens is not None and int(configured_max_tokens) > 0
+        else DEFAULT_CHAT_MAX_TOKENS
+    )
+    if not has_images and compute_effective_input_len(user_text) <= SHORT_INPUT_MAX_EFFECTIVE_CHARS:
+        return min(base, max(16, int(short_max_tokens)))
+    return base
 
 
 class ChatService:
@@ -115,8 +147,12 @@ class ChatService:
         self._repo.set_active(user_id, timestamp=time_utils.to_iso_utc(now_utc))
 
         user_text = (req.message or "").strip()
-        history_rows = self._repo.get_recent_messages(user_id, limit=60)
-        total_history = self._repo.count_messages_after(user_id, 0)
+        profile_settings = profile.get("settings") if isinstance(profile.get("settings"), dict) else {}
+        cutoff_id = max(0, int(profile_settings.get("context_cutoff_id") or 0))
+        history_rows = self._repo.get_recent_messages(
+            user_id, limit=60, after_id=cutoff_id
+        )
+        total_history = self._repo.count_messages_after(user_id, cutoff_id)
         bucketed_history = slice_bucketed_history(
             history_rows, total_messages=total_history
         )
@@ -167,6 +203,7 @@ class ChatService:
             "now_utc": now_utc,
             "now_local": now_local,
             "user_text": user_text,
+            "cutoff_id": cutoff_id,
             "history_rows": history_rows,
             "bucketed_history": bucketed_history,
             "emotion_state": emotion_state,
@@ -196,7 +233,10 @@ class ChatService:
         last_chat = find_last_conversation_message(history_rows, persona_id=persona_id)
         if last_chat is None:
             persona_msgs = self._repo.get_recent_messages(
-                user_id, limit=8, persona_id=persona_id
+                user_id,
+                limit=8,
+                persona_id=persona_id,
+                after_id=int(ctx_data.get("cutoff_id") or 0),
             )
             last_chat = find_last_conversation_message(persona_msgs, persona_id=persona_id)
 
@@ -491,6 +531,16 @@ class ChatService:
             async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return await self._tools.execute_tool(name, args, tool_ctx)
 
+            base_max_tokens = max(
+                16,
+                int(getattr(self._config, "llm_max_tokens", DEFAULT_CHAT_MAX_TOKENS) or DEFAULT_CHAT_MAX_TOKENS),
+            )
+            chat_max_tokens = resolve_chat_max_tokens(
+                ctx_data["user_text"],
+                has_images=bool(images),
+                configured_max_tokens=base_max_tokens,
+            )
+
             result = await self._llm.complete_with_tools(
                 messages,
                 tools=tool_schemas or None,
@@ -500,6 +550,8 @@ class ChatService:
                 source="chat",
                 fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
                 is_background=False,
+                max_tokens=chat_max_tokens,
+                post_tool_max_tokens=base_max_tokens,
             )
 
             reply_text = str(result.get("reply") or "").strip()
@@ -617,6 +669,16 @@ class ChatService:
             async def _exec_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 return await self._tools.execute_tool(name, args, tool_ctx)
 
+            base_max_tokens = max(
+                16,
+                int(getattr(self._config, "llm_max_tokens", DEFAULT_CHAT_MAX_TOKENS) or DEFAULT_CHAT_MAX_TOKENS),
+            )
+            chat_max_tokens = resolve_chat_max_tokens(
+                ctx_data["user_text"],
+                has_images=bool(images),
+                configured_max_tokens=base_max_tokens,
+            )
+
             async for chunk in self._llm.stream_with_tools(
                 messages,
                 tools=tool_schemas or None,
@@ -626,6 +688,8 @@ class ChatService:
                 source="chat",
                 fallback_emotion_label=str(emotion_state.get("emotion_label") or ""),
                 is_background=False,
+                max_tokens=chat_max_tokens,
+                post_tool_max_tokens=base_max_tokens,
             ):
                 ev_type = chunk.get("event")
                 if ev_type != "done":

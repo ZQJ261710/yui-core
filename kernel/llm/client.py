@@ -594,6 +594,7 @@ class LLMClient:
         is_background: bool = False,
         temperature: float = 0.8,
         max_tokens: int = 2048,
+        post_tool_max_tokens: Optional[int] = None,
         max_steps: int = 6,
         max_total_calls: int = 8,
         max_calls_per_step: int = 2,
@@ -624,6 +625,11 @@ class LLMClient:
         raw_text = ""
 
         for _ in range(max_steps if use_tools else 1):
+            step_max_tokens = (
+                post_tool_max_tokens
+                if (total_calls > 0 and post_tool_max_tokens is not None)
+                else max_tokens
+            )
             budget_ok = total_calls < max_total_calls and (
                 turn_start is None or (time.monotonic() - turn_start) < max_tool_budget_sec
             )
@@ -639,7 +645,7 @@ class LLMClient:
                             is_background=is_background,
                             allow_fallback=active_model is None,
                             temperature=temperature,
-                            max_tokens=max_tokens,
+                            max_tokens=step_max_tokens,
                             messages=work_msgs,
                             tools=tools,
                             tool_choice="auto",
@@ -661,7 +667,7 @@ class LLMClient:
                                 source=source,
                                 is_background=is_background,
                                 temperature=temperature,
-                                max_tokens=max_tokens,
+                                max_tokens=step_max_tokens,
                                 allow_fallback=active_model is None,
                             )
                         )
@@ -679,7 +685,7 @@ class LLMClient:
                         source=source,
                         is_background=is_background,
                         temperature=temperature,
-                        max_tokens=max_tokens,
+                        max_tokens=step_max_tokens,
                         allow_fallback=active_model is None,
                     )
                 )
@@ -741,12 +747,17 @@ class LLMClient:
                 source=source,
                 is_background=is_background,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=step_max_tokens,
                 allow_fallback=active_model is None,
                 usage_acc=usage_acc,
             )
             break
         else:
+            step_max_tokens = (
+                post_tool_max_tokens
+                if (total_calls > 0 and post_tool_max_tokens is not None)
+                else max_tokens
+            )
             resp, active_model, counts = await _call_with_vision_guard(
                 lambda: self._create_completion_no_tools(
                     client,
@@ -758,7 +769,7 @@ class LLMClient:
                     source=source,
                     is_background=is_background,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=step_max_tokens,
                     allow_fallback=active_model is None,
                 )
             )
@@ -774,7 +785,7 @@ class LLMClient:
                 source=source,
                 is_background=is_background,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=step_max_tokens,
                 allow_fallback=active_model is None,
                 usage_acc=usage_acc,
             )
@@ -804,6 +815,7 @@ class LLMClient:
         fallback_emotion_label: str = "",
         temperature: float = 0.8,
         max_tokens: int = 2048,
+        post_tool_max_tokens: Optional[int] = None,
         max_steps: int = 6,
         max_total_calls: int = 8,
         max_calls_per_step: int = 2,
@@ -861,12 +873,17 @@ class LLMClient:
             raise last_exc
 
         for _ in range(max_steps if use_tools else 1):
+            step_max_tokens = (
+                post_tool_max_tokens
+                if (total_calls > 0 and post_tool_max_tokens is not None)
+                else max_tokens
+            )
             budget_ok = total_calls < max_total_calls and (
                 turn_start is None or (time.monotonic() - turn_start) < max_tool_budget_sec
             )
             step_kwargs: dict[str, Any] = {
                 "temperature": temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": step_max_tokens,
                 "messages": work_msgs,
             }
             if use_tools and budget_ok:
@@ -1004,7 +1021,7 @@ class LLMClient:
                     source=source,
                     is_background=False,
                     temperature=temperature,
-                    max_tokens=max_tokens,
+                    max_tokens=step_max_tokens,
                     allow_fallback=active_model is None,
                     usage_acc=usage_acc,
                 )
@@ -1026,6 +1043,11 @@ class LLMClient:
                 yield {"event": "action", "data": {"action": final_action.value}}
             break
         else:
+            step_max_tokens = (
+                post_tool_max_tokens
+                if (total_calls > 0 and post_tool_max_tokens is not None)
+                else max_tokens
+            )
             # Step budget reached after tool calls -> final plain completion
             resp, active_model, counts = await self._create_completion_no_tools(
                 client,
@@ -1037,7 +1059,7 @@ class LLMClient:
                 source=source,
                 is_background=False,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=step_max_tokens,
                 allow_fallback=active_model is None,
             )
             _accumulate_usage(usage_acc, counts)
@@ -1052,7 +1074,7 @@ class LLMClient:
                 source=source,
                 is_background=False,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=step_max_tokens,
                 allow_fallback=active_model is None,
                 usage_acc=usage_acc,
             )
