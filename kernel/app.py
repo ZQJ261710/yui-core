@@ -19,6 +19,7 @@ from kernel.routes import (
     audio_router,
     chat_router,
     memory_router,
+    perception_router,
     reminders_router,
     state_router,
     usage_router,
@@ -31,6 +32,7 @@ from kernel.services import (
     BackgroundTaskManager,
     BondService,
     ChatService,
+    DesktopPerceptionService,
     EmotionService,
     HabitatService,
     InnerMindService,
@@ -69,6 +71,7 @@ class KernelRuntime:
     mutter: MutterAndVoiceService
     proactive: ProactiveService
     usage: UsageService
+    desktop: DesktopPerceptionService
     chat: ChatService
     scheduler: KernelScheduler
     audio: Any
@@ -105,6 +108,7 @@ def _build_runtime(
     )
     reminders = ReminderService(repo, llm, budget, bus, cfg)
     mutter = MutterAndVoiceService(bus)
+    desktop = DesktopPerceptionService(repo, cfg)
     proactive = ProactiveService(
         repo,
         llm,
@@ -117,6 +121,7 @@ def _build_runtime(
         life=life,
         bond=bond,
         inner_mind=inner_mind,
+        desktop=desktop,
     )
     usage = UsageService(repo, cfg, budget)
     chat = ChatService(
@@ -134,6 +139,7 @@ def _build_runtime(
         inner_mind=inner_mind,
         proactive=proactive,
         mutter=mutter,
+        desktop=desktop,
     )
     scheduler = KernelScheduler(
         repo,
@@ -148,6 +154,7 @@ def _build_runtime(
         memory=memory,
         emotion=emotion,
         mutter=mutter,
+        desktop=desktop,
     )
     audio = audio_service if audio_service is not None else AudioForwardService(cfg)
 
@@ -171,6 +178,7 @@ def _build_runtime(
         mutter=mutter,
         proactive=proactive,
         usage=usage,
+        desktop=desktop,
         chat=chat,
         scheduler=scheduler,
         audio=audio,
@@ -257,6 +265,7 @@ def create_app(
     application.include_router(chat_router, dependencies=protected)
     application.include_router(state_router, dependencies=protected)
     application.include_router(memory_router, dependencies=protected)
+    application.include_router(perception_router, dependencies=protected)
     application.include_router(reminders_router, dependencies=protected)
     application.include_router(usage_router, dependencies=protected)
     application.include_router(audio_router, dependencies=protected)

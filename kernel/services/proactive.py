@@ -30,6 +30,7 @@ from kernel.services.activity import (
 )
 from kernel.services.bond import BondService
 from kernel.services.budget import BackgroundBudgetGuard
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
@@ -91,6 +92,17 @@ def _describe_trigger_event(
         if away_sec > 0:
             return f"用户离开后重新回来了（离开了 {time_utils.format_duration_zh(away_sec)}）"
         return "用户刚刚回到了当前终端"
+    if event_type == "desktop_focus_ended":
+        mins = payload.get("focus_minutes")
+        cat = str(payload.get("focus_category") or "专注")
+        dur_hint = f"约 {mins} 分钟" if mins is not None else "一段较长时间"
+        return f"用户刚刚结束了一段{dur_hint}的桌面专注（{cat}）"
+    if event_type == "late_night_active":
+        hour = payload.get("local_hour")
+        mins = payload.get("active_minutes")
+        hour_hint = f"{hour} 点多" if hour is not None else "深夜"
+        dur_hint = f"，已持续活跃约 {mins} 分钟" if mins is not None else ""
+        return f"已经是深夜 {hour_hint}，用户还在电脑前{dur_hint}"
     if event_type == "window_heartbeat":
         proc = str(payload.get("process_name") or "")
         title = str(payload.get("window_title") or "")
@@ -116,6 +128,7 @@ class ProactiveService:
         life: LifeService,
         bond: BondService,
         inner_mind: InnerMindService,
+        desktop: Optional[DesktopPerceptionService] = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -128,6 +141,7 @@ class ProactiveService:
         self._life = life
         self._bond = bond
         self._inner_mind = inner_mind
+        self._desktop = desktop
         self._states: dict[str, UserProactiveState] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
@@ -180,7 +194,13 @@ class ProactiveService:
 
         if st.last_chime_at is not None:
             elapsed = (now_utc - st.last_chime_at).total_seconds()
-            if reason in ("focus_completed", "pomodoro_completed", "user_returned"):
+            if reason in (
+                "focus_completed",
+                "pomodoro_completed",
+                "user_returned",
+                "desktop_focus_ended",
+                "late_night_active",
+            ):
                 min_gap = min(cooldown, _EVENT_TRIGGER_COOLDOWN_SEC)
             else:
                 min_gap = cooldown
@@ -212,6 +232,8 @@ class ProactiveService:
             "task_updated": "study_milestone",
             "study_milestone": "study_milestone",
             "user_returned": "user_returned",
+            "desktop_focus_ended": "desktop_focus_ended",
+            "late_night_active": "late_night_active",
             "presence": "presence" if payload.get("present") is True or payload.get("status") == "ACTIVE" else "",
             "environment": "environment" if payload.get("notable") else "",
             "sensor_reading": "environment" if payload.get("notable") else "",
@@ -319,6 +341,15 @@ class ProactiveService:
                 str(payload.get("window_title") or payload.get("task_title") or ""),
                 payload,
             )
+            desktop_summary = (
+                self._desktop.format_context_block(user_id, now=now_utc)
+                if self._desktop is not None
+                else ""
+            )
+            if active_scene == "general" and self._desktop is not None:
+                desktop_scene = self._desktop.get_active_scene(user_id, now=now_utc)
+                if desktop_scene:
+                    active_scene = desktop_scene
             if active_scene != "general":
                 st.last_scene = active_scene
 
@@ -330,6 +361,7 @@ class ProactiveService:
                 persona,
                 recent_chat=history_rows[-6:],
                 presence=presence,
+                desktop_summary=desktop_summary,
                 is_background=True,
                 now=now_utc,
             )
@@ -397,6 +429,7 @@ class ProactiveService:
                 memory_context=self._memory.format_memory_context_block(
                     recalled_memories, tz_name=tz_name, now=now_utc
                 ),
+                desktop_context=desktop_summary,
                 bond_context=self._bond.format_bond_context_block(
                     user_id, persona_id, now=now_utc
                 ),

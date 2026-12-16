@@ -189,6 +189,7 @@ class LifeService:
         force: bool = False,
         recent_chat: Optional[list[dict[str, Any]]] = None,
         presence: Optional[dict[str, Any]] = None,
+        desktop_summary: str = "",
         interval_minutes: int = 60,
         is_background: bool = True,
         now: Optional[datetime] = None,
@@ -256,6 +257,8 @@ class LifeService:
                 parts.append("补充感知：对方此刻大概率在设备前。")
             elif presence and presence.get("status") == "AWAY":
                 parts.append("补充感知：对方此刻离开了设备。")
+            if desktop_summary:
+                parts.append(f"桌面状态参考：{desktop_summary}")
             parts.append("请输出此刻新的 JSON 状态：")
 
             sys_prompt = (

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Optional
 
 from kernel import time_utils
 from kernel.schemas import RiskLevel
@@ -13,6 +14,61 @@ from kernel.tools.registry import ToolRegistry
 
 _TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
 _REPEAT_RULES = ("none", "daily", "weekdays", "weekly")
+_VALID_MEMORY_CATEGORIES = frozenset(
+    {"preference", "event", "promise", "relationship", "fact"}
+)
+
+
+def _normalize_memory_tags(raw_tags: Any, raw_keywords: Any = None) -> list[str]:
+    source = raw_tags if raw_tags is not None else raw_keywords
+    if isinstance(source, list):
+        items = [str(x).strip() for x in source if str(x).strip()]
+    elif isinstance(source, str):
+        items = [x.strip() for x in re.split(r"[,，\s]+", source) if x.strip()]
+    else:
+        items = []
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for item in items:
+        low = item.lower()
+        if low not in seen:
+            seen.add(low)
+            deduped.append(item)
+    return deduped[:10]
+
+
+def _memory_tokens(text: str) -> set[str]:
+    if not text:
+        return set()
+    low = text.lower()
+    tokens: set[str] = set(re.findall(r"[a-z0-9_+#.-]{2,}", low))
+    for seg in re.findall(r"[\u4e00-\u9fff]+", low):
+        if len(seg) == 1:
+            tokens.add(seg)
+        else:
+            for i in range(len(seg) - 1):
+                tokens.add(seg[i : i + 2])
+            if len(seg) <= 3:
+                tokens.add(seg)
+    return tokens
+
+
+def _find_duplicate_memory(
+    new_text: str, existing_items: list[dict[str, Any]]
+) -> Optional[dict[str, Any]]:
+    norm_new = re.sub(r"\s+", "", new_text.lower())
+    new_tokens = _memory_tokens(new_text)
+    for item in existing_items:
+        old_content = str(item.get("content") or "")
+        norm_old = re.sub(r"\s+", "", old_content.lower())
+        if norm_new == norm_old:
+            return item
+        old_tokens = _memory_tokens(old_content)
+        if new_tokens and old_tokens:
+            jaccard = len(new_tokens & old_tokens) / max(1, len(new_tokens | old_tokens))
+            if jaccard >= 0.78:
+                return item
+    return None
 
 
 def _parse_due_at(
@@ -210,9 +266,195 @@ class CancelReminderTool(BaseTool):
         return {"ok": True, "reminder": row}
 
 
+class SaveMemoryTool(BaseTool):
+    """Save or deduplicate a long-term user memory into SQLite + FTS5."""
+
+    name = "yui_save_memory"
+    group = "memory"
+    risk = RiskLevel.SAFE
+    timeout_sec = 5.0
+    description = (
+        "保存一条值得长期记住的用户偏好、习惯、约定或事实。"
+        "若已有高度相似记忆会自动去重合并标签与重要性。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string", "description": "清晰简练的一句话长期记忆内容"},
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "可选标签或关键词列表，便于后续检索",
+            },
+            "category": {
+                "type": "string",
+                "enum": ["preference", "event", "promise", "relationship", "fact"],
+                "default": "fact",
+            },
+            "importance": {
+                "type": "number",
+                "description": "重要程度 0.1~1.0，默认 0.75",
+                "default": 0.75,
+            },
+            "pinned": {
+                "type": "boolean",
+                "description": "是否为核心常驻记忆，默认 false",
+                "default": False,
+            },
+        },
+        "required": ["content"],
+    }
+
+    def summarize(self, args: dict[str, Any]) -> str:
+        return f"保存记忆：{str(args.get('content') or '').strip()[:30]}"
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        clean = str(args.get("content") or "").strip()
+        if not clean:
+            return {"ok": False, "error": "content must not be empty"}
+
+        raw_cat = str(args.get("category") or "fact").strip().lower()
+        category = raw_cat if raw_cat in _VALID_MEMORY_CATEGORIES else "fact"
+
+        try:
+            imp_val = float(args.get("importance", 0.75))
+            if not math.isfinite(imp_val):
+                imp_val = 0.75
+        except (TypeError, ValueError, OverflowError):
+            imp_val = 0.75
+        importance = round(min(1.0, max(0.1, imp_val)), 2)
+
+        pinned = bool(args.get("pinned", False))
+        tags_list = _normalize_memory_tags(args.get("tags"), args.get("keywords"))
+        persona_id = (ctx.persona_id or "").strip() or ctx.config.default_persona_id
+
+        candidates = ctx.repo.search_memories_fts(
+            ctx.user_id,
+            clean,
+            persona_id=persona_id,
+            statuses=("active", "pinned"),
+            limit=8,
+        )
+        if not candidates:
+            candidates = [
+                m
+                for m in ctx.repo.list_memories(ctx.user_id, persona_id=persona_id)
+                if m.get("status") in ("active", "pinned")
+            ][:20]
+
+        dup = _find_duplicate_memory(clean, candidates)
+        if dup is not None:
+            existing_tags = _normalize_memory_tags(dup.get("keywords"))
+            merged_tags = _normalize_memory_tags(existing_tags + tags_list)
+            new_importance = round(max(float(dup.get("importance") or 0.6), importance), 2)
+            cur_status = str(dup.get("status") or "active")
+            new_status = "pinned" if (pinned or cur_status == "pinned") else cur_status
+            cur_strength = float(dup.get("strength") or 1.0)
+            new_strength = max(1.5, cur_strength) if new_status == "pinned" else cur_strength
+            updated = ctx.repo.update_memory(
+                ctx.user_id,
+                int(dup["id"]),
+                persona_id=persona_id,
+                keywords=",".join(merged_tags),
+                importance=new_importance,
+                status=new_status,
+                strength=new_strength,
+            )
+            return {
+                "ok": True,
+                "deduplicated": True,
+                "memory": updated or dup,
+            }
+
+        created = ctx.repo.create_memory(
+            ctx.user_id,
+            persona_id,
+            content=clean,
+            category=category,
+            keywords=",".join(tags_list),
+            importance=importance,
+            strength=1.5 if pinned else 1.0,
+            status="pinned" if pinned else "active",
+        )
+        return {"ok": True, "deduplicated": False, "memory": created}
+
+
+class SearchMemoryTool(BaseTool):
+    """Search user-isolated long-term memories using SQLite FTS5 trigram BM25."""
+
+    name = "yui_search_memory"
+    group = "memory"
+    risk = RiskLevel.SAFE
+    timeout_sec = 5.0
+    description = (
+        "按关键词或模糊描述检索当前用户的长期记忆（支持中文、英文及混合模糊检索）。"
+    )
+    parameters = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "要检索的关键词或主题描述"},
+            "limit": {
+                "type": "integer",
+                "description": "最多返回条数 (1~15)，默认 5",
+                "default": 5,
+            },
+            "include_archived": {
+                "type": "boolean",
+                "description": "是否包含已归档记忆，默认 false",
+                "default": False,
+            },
+        },
+        "required": ["query"],
+    }
+
+    def summarize(self, args: dict[str, Any]) -> str:
+        return f"检索记忆：{str(args.get('query') or '').strip()[:30]}"
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return {"ok": False, "error": "query must not be empty"}
+        try:
+            raw_limit = int(args.get("limit") or 5)
+        except (TypeError, ValueError):
+            raw_limit = 5
+        safe_limit = max(1, min(15, raw_limit))
+        include_archived = bool(args.get("include_archived", False))
+        statuses = (
+            ("active", "pinned", "archived")
+            if include_archived
+            else ("active", "pinned")
+        )
+        persona_id = (ctx.persona_id or "").strip() or ctx.config.default_persona_id
+
+        rows = ctx.repo.search_memories_fts(
+            ctx.user_id,
+            query,
+            persona_id=persona_id,
+            statuses=statuses,
+            limit=safe_limit,
+        )
+        formatted = [
+            {
+                "id": r["id"],
+                "category": r["category"],
+                "content": r["content"],
+                "keywords": r.get("keywords") or "",
+                "status": r["status"],
+                "importance": r["importance"],
+                "created_at": r["created_at"],
+                "match_source": r.get("match_source"),
+            }
+            for r in rows
+        ]
+        return {"ok": True, "count": len(formatted), "memories": formatted}
+
+
 def register_builtin_tools(registry: ToolRegistry) -> None:
     """Register kernel-native fixed tools into the registry."""
     registry.register(InvokeDeviceActionTool())
     registry.register(CreateReminderTool())
     registry.register(ListRemindersTool())
     registry.register(CancelReminderTool())
+    registry.register(SaveMemoryTool())
+    registry.register(SearchMemoryTool())

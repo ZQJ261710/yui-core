@@ -201,7 +201,7 @@ class MemoryService:
     def create_memory(
         self,
         user_id: str,
-        persona_id: str,
+        persona_id: str = "default",
         *,
         content: str,
         category: str = "fact",
@@ -213,10 +213,11 @@ class MemoryService:
         clean = (content or "").strip()
         if not clean:
             raise ValueError("记忆内容不能为空")
+        clean_pid = (persona_id or "").strip() or "default"
         st = _normalize_status(status)
         created = self._repo.create_memory(
             user_id,
-            persona_id,
+            clean_pid,
             content=clean,
             category=_normalize_category(category),
             source_excerpt=(source_excerpt or "").strip()[:120],
@@ -232,6 +233,7 @@ class MemoryService:
         user_id: str,
         memory_id: int,
         *,
+        persona_id: Optional[str] = None,
         content: Optional[str] = None,
         category: Optional[str] = None,
         keywords: Any = None,
@@ -239,7 +241,8 @@ class MemoryService:
         status: Optional[str] = None,
         source_excerpt: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        existing = self._repo.get_memory(user_id, memory_id)
+        clean_pid = (persona_id or "").strip() or None
+        existing = self._repo.get_memory(user_id, memory_id, persona_id=clean_pid)
         if existing is None:
             return None
         new_status = existing["status"] if status is None else _normalize_status(status)
@@ -255,6 +258,7 @@ class MemoryService:
         updated = self._repo.update_memory(
             user_id,
             memory_id,
+            persona_id=clean_pid,
             content=(content.strip() or existing["content"]) if content is not None else None,
             category=_normalize_category(category) if category is not None else None,
             keywords=_normalize_keywords(keywords) if keywords is not None else None,
@@ -270,8 +274,15 @@ class MemoryService:
         )
         return _enrich_row(updated, tz_name=self._user_tz(user_id)) if updated else None
 
-    def delete_memory(self, user_id: str, memory_id: int) -> bool:
-        return self._repo.delete_memory(user_id, memory_id)
+    def delete_memory(
+        self,
+        user_id: str,
+        memory_id: int,
+        *,
+        persona_id: Optional[str] = None,
+    ) -> bool:
+        clean_pid = (persona_id or "").strip() or None
+        return self._repo.delete_memory(user_id, memory_id, persona_id=clean_pid)
 
     def get_stats(
         self, user_id: str, persona_id: str, *, share_across_personas: bool = False
@@ -297,8 +308,8 @@ class MemoryService:
     def recall_memories(
         self,
         user_id: str,
-        persona_id: str,
-        query: str,
+        persona_id: str = "default",
+        query: str = "",
         *,
         top_k: int = 5,
         share_across_personas: bool = False,
@@ -308,20 +319,41 @@ class MemoryService:
     ) -> list[dict[str, Any]]:
         tz_name = self._user_tz(user_id)
         cur = now or time_utils.now_in_tz(tz_name)
-        candidates = [
-            m
-            for m in self.list_memories(
+        q_clean = (query or "").strip()
+        clean_pid = (persona_id or "").strip() or "default"
+        effective_pid = None if share_across_personas else clean_pid
+        candidate_limit = max(20, int(top_k) * 4)
+
+        candidate_map: dict[int, dict[str, Any]] = {}
+        if q_clean:
+            for row in self._repo.search_memories_fts(
                 user_id,
-                persona_id=persona_id,
-                share_across_personas=share_across_personas,
-                now=cur,
-            )
-            if m["status"] in ("active", "pinned")
-        ]
-        if not candidates:
+                q_clean,
+                persona_id=effective_pid,
+                statuses=("active", "pinned"),
+                limit=candidate_limit,
+            ):
+                candidate_map[int(row["id"])] = row
+        if include_core:
+            for row in self._repo.list_core_memories(
+                user_id,
+                persona_id=effective_pid,
+                limit=max(12, int(top_k) * 2),
+            ):
+                candidate_map.setdefault(int(row["id"]), row)
+
+        if not candidate_map and not include_core:
             return []
 
-        q_clean = (query or "").strip()
+        candidates = [
+            {
+                **_enrich_row(r, tz_name=tz_name, now=cur),
+                "fts_rank": r.get("fts_rank"),
+                "match_source": r.get("match_source"),
+            }
+            for r in candidate_map.values()
+        ]
+
         q_low = q_clean.lower()
         q_tokens = _extract_tokens(q_clean)
         scored: list[dict[str, Any]] = []
@@ -345,7 +377,26 @@ class MemoryService:
             else:
                 bigram_score = 0.0
 
-            relevance = min(1.0, 0.65 * kw_score + 0.55 * bigram_score)
+            match_source = mem.get("match_source")
+            fts_rank = mem.get("fts_rank")
+            if match_source == "fts5" and fts_rank is not None:
+                fts_score = max(
+                    0.35, min(1.0, abs(float(fts_rank)) / (abs(float(fts_rank)) + 1.5))
+                )
+            elif match_source == "like_fallback":
+                fts_score = 0.30
+            else:
+                fts_score = 0.0
+
+            if fts_score > 0:
+                floor = 0.25 if match_source == "fts5" else 0.20
+                relevance = min(
+                    1.0,
+                    max(floor, 0.55 * fts_score + 0.35 * kw_score + 0.30 * bigram_score),
+                )
+            else:
+                relevance = min(1.0, 0.65 * kw_score + 0.55 * bigram_score)
+
             vitality = float(mem["vitality"])
             importance = float(mem["importance"])
             weight = 0.5 * importance + 0.5 * min(1.0, vitality)
@@ -369,9 +420,21 @@ class MemoryService:
                 scored.append(item)
 
         if not scored and include_core:
-            for mem in candidates:
+            fallback_rows = [
+                m
+                for m in self.list_memories(
+                    user_id,
+                    persona_id=clean_pid,
+                    share_across_personas=share_across_personas,
+                    now=cur,
+                )
+                if m["status"] in ("active", "pinned")
+            ][:candidate_limit]
+            for mem in fallback_rows:
                 weight = 0.5 * float(mem["importance"]) + 0.5 * min(1.0, float(mem["vitality"]))
                 item = dict(mem)
+                item["fts_rank"] = None
+                item["match_source"] = None
                 item["relevance"] = 0.0
                 item["recall_score"] = round(
                     0.35 * weight + (0.15 if mem["status"] == "pinned" else 0.0), 4
@@ -392,6 +455,7 @@ class MemoryService:
                 self._repo.update_memory(
                     user_id,
                     item["id"],
+                    persona_id=effective_pid,
                     access_count=new_access,
                     strength=new_strength,
                     last_accessed_at=now_iso,
@@ -579,6 +643,7 @@ class MemoryService:
                 self.update_memory(
                     user_id,
                     mid,
+                    persona_id=None if share_across_personas else persona_id,
                     content=item.get("content"),
                     keywords=item.get("keywords"),
                     importance=item.get("importance"),
@@ -595,7 +660,12 @@ class MemoryService:
                 target = next((m for m in existing if m["id"] == mid), None)
                 if target and target["status"] == "pinned":
                     continue
-                self.update_memory(user_id, mid, status="archived")
+                self.update_memory(
+                    user_id,
+                    mid,
+                    persona_id=None if share_across_personas else persona_id,
+                    status="archived",
+                )
                 archived_cnt += 1
 
             self._repo.set_memory_meta(user_id, cursor_key, str(new_msgs[-1]["id"]))
@@ -631,6 +701,11 @@ class MemoryService:
             if age_days < min_age_days:
                 continue
             if compute_vitality(mem, tz_name=tz_name, now=cur) < archive_threshold:
-                self._repo.update_memory(user_id, mem["id"], status="archived")
+                self._repo.update_memory(
+                    user_id,
+                    mem["id"],
+                    persona_id=persona_id,
+                    status="archived",
+                )
                 archived_count += 1
         return {"archived_count": archived_count}

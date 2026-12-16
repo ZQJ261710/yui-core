@@ -1,0 +1,18 @@
+{
+  "server_url": "https://yuankong.eu",
+  "endpoint": "/v1/perception/desktop",
+  "token": "<YOUR_YUI_CORE_TOKEN>",
+  "user_id": "owner",
+  "persona_id": "default",
+  "device_id": "",
+  "device_name": "",
+  "poll_interval_sec": 5,
+  "heartbeat_interval_sec": 60,
+  "idle_threshold_sec": 180,
+  "request_timeout_sec": 10,
+  "privacy_mode": "mask",
+  "privacy_blocklist_extra": [
+    "keepassxc",
+    "招行网银"
+  ]
+}

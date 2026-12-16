@@ -34,7 +34,7 @@ async def list_memories(
         default_persona_id=rt.config.default_persona_id,
         default_timezone=rt.config.timezone,
     )
-    active_pid = persona_id or str(
+    active_pid = (persona_id or "").strip() or str(
         profile.get("active_persona_id") or rt.config.default_persona_id
     )
     items = rt.memory.list_memories(
@@ -84,9 +84,11 @@ async def update_memory(
 ) -> dict[str, Any]:
     rt = _runtime(request)
     clean_user = (req.user_id or "owner").strip() or "owner"
+    clean_pid = (req.persona_id or "").strip() or None
     updated = rt.memory.update_memory(
         clean_user,
         memory_id,
+        persona_id=clean_pid,
         content=req.content,
         category=req.category,
         keywords=req.keywords,
@@ -104,10 +106,12 @@ async def delete_memory(
     memory_id: int,
     request: Request,
     user_id: str = Query(default="owner"),
+    persona_id: Optional[str] = Query(default=None),
 ) -> dict[str, Any]:
     rt = _runtime(request)
     clean_user = (user_id or "owner").strip() or "owner"
-    deleted = rt.memory.delete_memory(clean_user, memory_id)
+    clean_pid = (persona_id or "").strip() or None
+    deleted = rt.memory.delete_memory(clean_user, memory_id, persona_id=clean_pid)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Memory #{memory_id} not found")
     return {"ok": True, "deleted": True, "memory_id": memory_id}

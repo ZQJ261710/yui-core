@@ -41,6 +41,11 @@ def _build_state_snapshot(rt: Any, user_id: str) -> dict[str, Any]:
         "habitat": rt.habitat.sense(clean_user),
         "inner_mind": rt.inner_mind.get_mind_snapshot(clean_user, persona_id),
         "proactive": rt.proactive.get_state_snapshot(clean_user),
+        "desktop_perception": (
+            rt.desktop.get_snapshot(clean_user)
+            if getattr(rt, "desktop", None) is not None
+            else None
+        ),
         "online_devices": rt.bus.devices.list_online_devices(clean_user),
         "online_ws": rt.bus.list_online_ws(clean_user),
         "tools": rt.tools.list_names(),

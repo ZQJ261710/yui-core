@@ -10,8 +10,8 @@ from typing import Union
 
 from kernel import time_utils
 
-SCHEMA_VERSION = 1
-SCHEMA_NAME = "v2_initial_schema"
+SCHEMA_VERSION = 3
+SCHEMA_NAME = "v2_memory_persona_isolation"
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_user_id
 CREATE TABLE IF NOT EXISTS long_term_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id TEXT NOT NULL DEFAULT 'owner',
-    persona_id TEXT NOT NULL,
+    persona_id TEXT NOT NULL DEFAULT 'default',
     category TEXT NOT NULL DEFAULT 'fact',
     content TEXT NOT NULL,
     source_excerpt TEXT NOT NULL DEFAULT '',
@@ -85,6 +85,53 @@ CREATE TABLE IF NOT EXISTS long_term_memories (
 );
 CREATE INDEX IF NOT EXISTS idx_ltm_user_persona_status
     ON long_term_memories (user_id, persona_id, status);
+CREATE INDEX IF NOT EXISTS idx_ltm_persona_status
+    ON long_term_memories (persona_id, status, id DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    content,
+    tags,
+    created_at UNINDEXED,
+    tokenize = 'trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_ltm_fts_insert
+AFTER INSERT ON long_term_memories
+BEGIN
+    DELETE FROM memory_fts WHERE rowid = NEW.id;
+    INSERT INTO memory_fts(rowid, content, tags, created_at)
+    VALUES (
+        NEW.id,
+        coalesce(NEW.content, ''),
+        trim(
+            coalesce(NEW.category, '') || ' ' || replace(coalesce(NEW.keywords, ''), ',', ' ') ||
+            CASE WHEN coalesce(NEW.source_excerpt, '') != '' THEN ' ' || NEW.source_excerpt ELSE '' END
+        ),
+        coalesce(NEW.created_at, '')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ltm_fts_update
+AFTER UPDATE OF content, category, keywords, source_excerpt, created_at ON long_term_memories
+BEGIN
+    DELETE FROM memory_fts WHERE rowid = OLD.id;
+    INSERT INTO memory_fts(rowid, content, tags, created_at)
+    VALUES (
+        NEW.id,
+        coalesce(NEW.content, ''),
+        trim(
+            coalesce(NEW.category, '') || ' ' || replace(coalesce(NEW.keywords, ''), ',', ' ') ||
+            CASE WHEN coalesce(NEW.source_excerpt, '') != '' THEN ' ' || NEW.source_excerpt ELSE '' END
+        ),
+        coalesce(NEW.created_at, '')
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_ltm_fts_delete
+AFTER DELETE ON long_term_memories
+BEGIN
+    DELETE FROM memory_fts WHERE rowid = OLD.id;
+END;
 
 CREATE TABLE IF NOT EXISTS short_term_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -349,6 +396,46 @@ CREATE INDEX IF NOT EXISTS idx_usage_user_date
 """
 
 
+def _ensure_legacy_memory_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently add missing isolation/metadata columns on legacy long_term_memories tables."""
+    rows = conn.execute("PRAGMA table_info(long_term_memories)").fetchall()
+    if not rows:
+        return
+    cols = {str(r[1]) for r in rows}
+    if "user_id" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN user_id TEXT NOT NULL DEFAULT 'owner'"
+        )
+    if "persona_id" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN persona_id TEXT NOT NULL DEFAULT 'default'"
+        )
+    if "category" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN category TEXT NOT NULL DEFAULT 'fact'"
+        )
+    if "source_excerpt" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN source_excerpt TEXT NOT NULL DEFAULT ''"
+        )
+    if "keywords" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN keywords TEXT NOT NULL DEFAULT ''"
+        )
+    if "status" not in cols:
+        conn.execute(
+            "ALTER TABLE long_term_memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+        )
+    conn.execute(
+        "UPDATE long_term_memories SET persona_id = 'default' "
+        "WHERE persona_id IS NULL OR trim(persona_id) = ''"
+    )
+    conn.execute(
+        "UPDATE long_term_memories SET user_id = 'owner' "
+        "WHERE user_id IS NULL OR trim(user_id) = ''"
+    )
+
+
 class KernelDatabase:
     """Manage SQLite WAL connections and schema initialization for yui_kernel.db."""
 
@@ -373,7 +460,26 @@ class KernelDatabase:
             if self._initialized and not force:
                 return
             with closing(self.connect()) as conn, conn:
+                _ensure_legacy_memory_columns(conn)
                 conn.executescript(_SCHEMA_SQL)
+                conn.execute(
+                    "DELETE FROM memory_fts WHERE rowid NOT IN (SELECT id FROM long_term_memories)"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO memory_fts(rowid, content, tags, created_at)
+                    SELECT
+                        m.id,
+                        coalesce(m.content, ''),
+                        trim(
+                            coalesce(m.category, '') || ' ' || replace(coalesce(m.keywords, ''), ',', ' ') ||
+                            CASE WHEN coalesce(m.source_excerpt, '') != '' THEN ' ' || m.source_excerpt ELSE '' END
+                        ),
+                        coalesce(m.created_at, '')
+                    FROM long_term_memories m
+                    WHERE m.id NOT IN (SELECT rowid FROM memory_fts)
+                    """
+                )
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)

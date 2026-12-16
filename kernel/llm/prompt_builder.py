@@ -161,6 +161,7 @@ class DynamicContext:
     bond_context: str = ""
     cyber_context: str = ""
     weather_context: str = ""
+    desktop_context: str = ""
     online_devices_context: str = ""
     activity_context: str = ""
     client_context: dict[str, Any] = field(default_factory=dict)
@@ -184,6 +185,7 @@ class DynamicContext:
 
         for block in (
             self.memory_context,
+            self.desktop_context,
             self.bond_context,
             self.empathy_context,
             self.cyber_context,

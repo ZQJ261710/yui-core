@@ -79,6 +79,22 @@ class EventRequest(BaseModel):
     timestamp: Optional[str] = None
 
 
+class DesktopPerceptionRequest(BaseModel):
+    user_id: str = "owner"
+    persona_id: str = "default"
+    device_id: str = ""
+    device_name: str = ""
+    platform: str = "Windows"
+    process_name: str = ""
+    window_title: str = ""
+    idle_seconds: float = 0.0
+    status: str = ""
+    is_private: bool = False
+    battery_pct: Optional[int] = None
+    charging: Optional[bool] = None
+    timestamp: Optional[str] = None
+
+
 class DeviceCapabilitySchema(BaseModel):
     name: str
     description: str = ""
@@ -158,6 +174,7 @@ class MemoryCreateRequest(BaseModel):
 
 class MemoryUpdateRequest(BaseModel):
     user_id: str = "owner"
+    persona_id: Optional[str] = None
     content: Optional[str] = None
     category: Optional[str] = None
     keywords: str | list[str] | None = None

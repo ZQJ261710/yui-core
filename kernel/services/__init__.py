@@ -11,6 +11,7 @@ from kernel.services.audio import AudioForwardService, AudioServiceError
 from kernel.services.bond import BondService, compute_bond_level
 from kernel.services.budget import BackgroundBudgetGuard
 from kernel.services.chat_service import ChatService
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
@@ -29,6 +30,7 @@ __all__ = [
     "BackgroundTaskManager",
     "BondService",
     "ChatService",
+    "DesktopPerceptionService",
     "EmotionService",
     "HabitatService",
     "InnerMindService",

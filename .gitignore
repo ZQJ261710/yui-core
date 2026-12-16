@@ -9,6 +9,7 @@ venv/
 .env.*
 !/.env.example
 !/.env.kernel.example
+clients/desktop_probe/config.json
 !/data/
 /data/**
 # Track model manifests, textures, and Cubism binaries used by the web page.

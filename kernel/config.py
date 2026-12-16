@@ -117,6 +117,7 @@ class KernelConfig:
     ws_heartbeat_interval_sec: float = 25.0
     ws_idle_timeout_sec: float = 75.0
     ws_auth_timeout_sec: float = 10.0
+    desktop_perception_ttl_sec: float = 480.0
     audio_max_upload_bytes: int = 10 * 1024 * 1024
     audio_max_tts_chars: int = 1200
     scheduler_enabled: bool = True
@@ -191,6 +192,9 @@ def load_config(
         ),
         ws_auth_timeout_sec=_parse_float(
             source.get("YUI_WS_AUTH_TIMEOUT_SEC"), 10.0, minimum=1.0
+        ),
+        desktop_perception_ttl_sec=_parse_float(
+            source.get("YUI_DESKTOP_PERCEPTION_TTL_SEC"), 480.0, minimum=30.0
         ),
         audio_max_upload_bytes=_parse_int(
             source.get("YUI_AUDIO_MAX_UPLOAD_MB"), 10, minimum=1

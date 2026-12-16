@@ -32,6 +32,7 @@ from kernel.services.activity import (
     format_activity_digest,
 )
 from kernel.services.bond import BondService
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
@@ -67,6 +68,7 @@ class ChatService:
         inner_mind: InnerMindService,
         proactive: ProactiveService,
         mutter: MutterAndVoiceService,
+        desktop: Optional[DesktopPerceptionService] = None,
     ) -> None:
         self._repo = repo
         self._llm = llm
@@ -82,6 +84,7 @@ class ChatService:
         self._inner_mind = inner_mind
         self._proactive = proactive
         self._mutter = mutter
+        self._desktop = desktop
 
     def _prepare_turn(self, req: ChatRequest) -> dict[str, Any]:
         user_id = (req.user_id or "owner").strip() or "owner"
@@ -149,14 +152,22 @@ class ChatService:
 
         user_mood = EmotionService.detect_user_mood(user_text)
         life_state = self._life.get_state(user_id, persona_id)
-        recalled = self._memory.recall_memories(
-            user_id,
-            persona_id,
-            user_text or "最近对话",
-            top_k=5,
-            include_core=False,
-            reinforce=True,
-            now=now_utc,
+        if ctx_data["profile"].get("memory_enabled", True):
+            recalled = self._memory.recall_memories(
+                user_id,
+                persona_id,
+                user_text or "最近对话",
+                top_k=5,
+                include_core=False,
+                reinforce=True,
+                now=now_utc,
+            )
+        else:
+            recalled = []
+        desktop_block = (
+            self._desktop.format_context_block(user_id, now=now_utc)
+            if self._desktop is not None
+            else ""
         )
         latest_event = fresh_events[-1] if fresh_events else None
         if latest_event is not None:
@@ -169,7 +180,12 @@ class ChatService:
         elif (req.channel or "").strip() == "lingyuan_study":
             active_scene = "studying"
         else:
-            active_scene = "general"
+            desktop_scene = (
+                self._desktop.get_active_scene(user_id, now=now_utc)
+                if self._desktop is not None
+                else None
+            )
+            active_scene = desktop_scene or "general"
         habitat_snap = self._habitat.sense(
             user_id,
             active_scene=active_scene,
@@ -206,6 +222,7 @@ class ChatService:
             memory_context=self._memory.format_memory_context_block(
                 recalled, tz_name=tz_name, now=now_utc
             ),
+            desktop_context=desktop_block,
             bond_context=self._bond.format_bond_context_block(
                 user_id, persona_id, now=now_utc
             ),

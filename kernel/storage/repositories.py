@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -11,12 +13,143 @@ from typing import Any, Optional
 from kernel import time_utils
 from kernel.storage.database import KernelDatabase
 
+_LOGGER = logging.getLogger(__name__)
 _TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
 _REPEAT_RULES = ("none", "daily", "weekdays", "weekly")
 _DEFAULT_PERSONA_PROMPT = (
     "你是 Yui，温柔、敏锐、懂事又略带俏皮的数字陪伴伙伴。"
     "用自然口语陪伴用户，记住他在意的小事，真诚回应他的情绪。"
 )
+_FTS_STOP_TRIGRAMS = frozenset(
+    {
+        "的时候",
+        "是不是",
+        "有没有",
+        "怎么样",
+        "为什么",
+        "什么的",
+        "可以吗",
+        "帮我查",
+        "告诉我",
+        "我觉得",
+        "不知道",
+    }
+)
+_LIKE_STOP_BIGRAMS = frozenset(
+    {
+        "什么",
+        "怎么",
+        "可以",
+        "没有",
+        "不是",
+        "这个",
+        "那个",
+        "一下",
+        "还是",
+        "因为",
+        "所以",
+        "如果",
+        "但是",
+        "就是",
+        "已经",
+        "或者",
+        "时候",
+    }
+)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _append_unique(
+    target: list[str],
+    seen: set[str],
+    value: str,
+    *,
+    limit: int,
+) -> None:
+    if not value or value in seen or len(target) >= limit:
+        return
+    seen.add(value)
+    target.append(value)
+
+
+def _clean_optional_persona(persona_id: Optional[str]) -> Optional[str]:
+    if persona_id is None:
+        return None
+    clean = str(persona_id).strip()
+    return clean or None
+
+
+def _clean_persona(persona_id: Optional[str]) -> str:
+    return _clean_optional_persona(persona_id) or "default"
+
+
+def _interleave_tail_head(items: list[str]) -> list[str]:
+    left = 0
+    right = len(items) - 1
+    ordered: list[str] = []
+    while left <= right:
+        ordered.append(items[right])
+        if left != right:
+            ordered.append(items[left])
+        left += 1
+        right -= 1
+    return ordered
+
+
+def build_fts5_trigram_query(
+    query: str, *, max_terms: int = 24
+) -> tuple[str, list[str], list[str]]:
+    """Build an escaped FTS5 trigram MATCH expression plus short-term LIKE fallbacks."""
+    q = (query or "").strip()
+    if not q:
+        return ("", [], [])
+
+    fts_terms: list[str] = []
+    fts_seen: set[str] = set()
+    explicit_short_terms: list[str] = []
+    short_seen: set[str] = set()
+    cjk_fallback_bigrams: list[str] = []
+    bigram_seen: set[str] = set()
+
+    for word in re.findall(r"[a-z0-9\u00c0-\u024f_+#]+", q.lower()):
+        if len(word) >= 3:
+            _append_unique(fts_terms, fts_seen, word, limit=max_terms)
+        elif len(word) == 2:
+            _append_unique(explicit_short_terms, short_seen, word, limit=10)
+
+    for seg in re.findall(r"[\u4e00-\u9fff]+", q):
+        seg_len = len(seg)
+        if 1 <= seg_len <= 2:
+            _append_unique(explicit_short_terms, short_seen, seg, limit=10)
+        elif seg_len == 3:
+            _append_unique(fts_terms, fts_seen, seg, limit=max_terms)
+        else:
+            if seg_len <= 6:
+                _append_unique(fts_terms, fts_seen, seg, limit=max_terms)
+            raw_tris = [
+                seg[i : i + 3]
+                for i in range(seg_len - 2)
+                if seg[i : i + 3] not in _FTS_STOP_TRIGRAMS
+            ]
+            for tri in _interleave_tail_head(raw_tris):
+                _append_unique(fts_terms, fts_seen, tri, limit=max_terms)
+            raw_bis = [
+                seg[i : i + 2]
+                for i in range(seg_len - 1)
+                if seg[i : i + 2] not in _LIKE_STOP_BIGRAMS
+            ]
+            for bi in _interleave_tail_head(raw_bis):
+                _append_unique(cjk_fallback_bigrams, bigram_seen, bi, limit=16)
+
+    fts_match_expr = (
+        " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in fts_terms)
+        if fts_terms
+        else ""
+    )
+    return (fts_match_expr, explicit_short_terms, cjk_fallback_bigrams)
 
 
 def _loads_json(raw: Any, default: Any) -> Any:
@@ -388,9 +521,10 @@ class KernelRepository:
         self.ensure_ready()
         clauses = ["user_id = ?"]
         params: list[Any] = [user_id]
-        if persona_id:
+        clean_pid = _clean_optional_persona(persona_id)
+        if clean_pid:
             clauses.append("persona_id = ?")
-            params.append(persona_id)
+            params.append(clean_pid)
         if status and status != "all":
             clauses.append("status = ?")
             params.append(status)
@@ -408,19 +542,31 @@ class KernelRepository:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_memory(self, user_id: str, memory_id: int) -> Optional[dict[str, Any]]:
+    def get_memory(
+        self,
+        user_id: str,
+        memory_id: int,
+        *,
+        persona_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
         self.ensure_ready()
+        clauses = ["user_id = ?", "id = ?"]
+        params: list[Any] = [user_id, int(memory_id)]
+        clean_pid = _clean_optional_persona(persona_id)
+        if clean_pid:
+            clauses.append("persona_id = ?")
+            params.append(clean_pid)
         with closing(self._db.connect()) as conn:
             row = conn.execute(
-                "SELECT * FROM long_term_memories WHERE user_id = ? AND id = ?",
-                (user_id, int(memory_id)),
+                f"SELECT * FROM long_term_memories WHERE {' AND '.join(clauses)}",
+                params,
             ).fetchone()
         return dict(row) if row is not None else None
 
     def create_memory(
         self,
         user_id: str,
-        persona_id: str,
+        persona_id: str = "default",
         *,
         content: str,
         category: str = "fact",
@@ -433,6 +579,7 @@ class KernelRepository:
     ) -> dict[str, Any]:
         self.ensure_ready()
         now = timestamp or time_utils.to_iso_utc()
+        clean_pid = _clean_persona(persona_id)
         with closing(self._db.connect()) as conn, conn:
             cur = conn.execute(
                 """
@@ -445,7 +592,7 @@ class KernelRepository:
                 """,
                 (
                     user_id,
-                    persona_id,
+                    clean_pid,
                     category,
                     content.strip(),
                     source_excerpt[:120],
@@ -464,9 +611,15 @@ class KernelRepository:
         return dict(row)
 
     def update_memory(
-        self, user_id: str, memory_id: int, **fields: Any
+        self,
+        user_id: str,
+        memory_id: int,
+        *,
+        persona_id: Optional[str] = None,
+        **fields: Any,
     ) -> Optional[dict[str, Any]]:
         self.ensure_ready()
+        clean_pid = _clean_optional_persona(persona_id)
         allowed = {
             "category",
             "content",
@@ -481,24 +634,196 @@ class KernelRepository:
         }
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
-            return self.get_memory(user_id, memory_id)
+            return self.get_memory(user_id, memory_id, persona_id=clean_pid)
         updates.setdefault("updated_at", time_utils.to_iso_utc())
         assignments = ", ".join(f"{col} = ?" for col in updates)
+        where_clauses = ["user_id = ?", "id = ?"]
+        params: list[Any] = [*updates.values(), user_id, int(memory_id)]
+        if clean_pid:
+            where_clauses.append("persona_id = ?")
+            params.append(clean_pid)
         with closing(self._db.connect()) as conn, conn:
             row = conn.execute(
-                f"UPDATE long_term_memories SET {assignments} WHERE user_id = ? AND id = ? RETURNING *",
-                (*updates.values(), user_id, int(memory_id)),
+                f"UPDATE long_term_memories SET {assignments} WHERE {' AND '.join(where_clauses)} RETURNING *",
+                params,
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def delete_memory(self, user_id: str, memory_id: int) -> bool:
+    def delete_memory(
+        self,
+        user_id: str,
+        memory_id: int,
+        *,
+        persona_id: Optional[str] = None,
+    ) -> bool:
         self.ensure_ready()
+        clauses = ["user_id = ?", "id = ?"]
+        params: list[Any] = [user_id, int(memory_id)]
+        clean_pid = _clean_optional_persona(persona_id)
+        if clean_pid:
+            clauses.append("persona_id = ?")
+            params.append(clean_pid)
         with closing(self._db.connect()) as conn, conn:
             cur = conn.execute(
-                "DELETE FROM long_term_memories WHERE user_id = ? AND id = ?",
-                (user_id, int(memory_id)),
+                f"DELETE FROM long_term_memories WHERE {' AND '.join(clauses)}",
+                params,
             )
             return cur.rowcount > 0
+
+    def search_memories_fts(
+        self,
+        user_id: str,
+        query: str,
+        *,
+        persona_id: Optional[str] = None,
+        statuses: tuple[str, ...] = ("active", "pinned"),
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Search user-isolated memories via SQLite FTS5 trigram BM25 with short-term fallback."""
+        self.ensure_ready()
+        safe_limit = max(1, min(100, int(limit)))
+        fts_expr, explicit_short, fallback_bigrams = build_fts5_trigram_query(query)
+        if not fts_expr and not explicit_short and not fallback_bigrams:
+            return []
+
+        m_clauses = ["m.user_id = ?"]
+        m_params: list[Any] = [user_id]
+        l_clauses = ["user_id = ?"]
+        l_params: list[Any] = [user_id]
+
+        clean_pid = _clean_optional_persona(persona_id)
+        if clean_pid:
+            m_clauses.append("m.persona_id = ?")
+            m_params.append(clean_pid)
+            l_clauses.append("persona_id = ?")
+            l_params.append(clean_pid)
+
+        clean_statuses = tuple(s for s in statuses if s)
+        if clean_statuses:
+            placeholders = ", ".join("?" for _ in clean_statuses)
+            m_clauses.append(f"m.status IN ({placeholders})")
+            m_params.extend(clean_statuses)
+            l_clauses.append(f"status IN ({placeholders})")
+            l_params.extend(clean_statuses)
+
+        results: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        with closing(self._db.connect()) as conn:
+            if fts_expr:
+                try:
+                    rows = conn.execute(
+                        f"""
+                        SELECT m.*, bm25(memory_fts, 1.0, 1.4, 0.0) AS fts_rank
+                        FROM memory_fts
+                        JOIN long_term_memories m ON m.id = memory_fts.rowid
+                        WHERE memory_fts MATCH ? AND {' AND '.join(m_clauses)}
+                        ORDER BY fts_rank ASC, m.importance DESC, m.id DESC
+                        LIMIT ?
+                        """,
+                        [fts_expr, *m_params, safe_limit],
+                    ).fetchall()
+                    for r in rows:
+                        item = dict(r)
+                        item["fts_rank"] = (
+                            float(item["fts_rank"]) if item.get("fts_rank") is not None else 0.0
+                        )
+                        item["match_source"] = "fts5"
+                        results.append(item)
+                        seen_ids.add(int(item["id"]))
+                except sqlite3.OperationalError as exc:
+                    _LOGGER.warning("FTS5 memory search failed for user %s: %s", user_id, exc)
+
+            like_terms = (
+                explicit_short
+                if explicit_short
+                else (fallback_bigrams if not results else [])
+            )
+            if like_terms and len(results) < safe_limit:
+                or_parts: list[str] = []
+                or_params: list[Any] = []
+                for term in like_terms:
+                    pat = f"%{_escape_like(term)}%"
+                    or_parts.append(
+                        "(content LIKE ? ESCAPE '\\' OR keywords LIKE ? ESCAPE '\\' OR source_excerpt LIKE ? ESCAPE '\\')"
+                    )
+                    or_params.extend([pat, pat, pat])
+                like_rows = conn.execute(
+                    f"""
+                    SELECT * FROM long_term_memories
+                    WHERE {' AND '.join(l_clauses)} AND ({' OR '.join(or_parts)})
+                    ORDER BY CASE status WHEN 'pinned' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, importance DESC, id DESC
+                    LIMIT ?
+                    """,
+                    [*l_params, *or_params, safe_limit + len(seen_ids)],
+                ).fetchall()
+                for r in like_rows:
+                    if len(results) >= safe_limit:
+                        break
+                    rid = int(r["id"])
+                    if rid in seen_ids:
+                        continue
+                    item = dict(r)
+                    item["fts_rank"] = None
+                    item["match_source"] = "like_fallback"
+                    results.append(item)
+                    seen_ids.add(rid)
+
+        return results[:safe_limit]
+
+    def list_core_memories(
+        self,
+        user_id: str,
+        *,
+        persona_id: Optional[str] = None,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        """Return pinned or high-importance promise/preference memories for core fallback."""
+        self.ensure_ready()
+        safe_limit = max(1, min(100, int(limit)))
+        clauses = [
+            "user_id = ?",
+            "(status = 'pinned' OR (status = 'active' AND category IN ('promise', 'preference') AND importance >= 0.7))",
+        ]
+        params: list[Any] = [user_id]
+        clean_pid = _clean_optional_persona(persona_id)
+        if clean_pid:
+            clauses.append("persona_id = ?")
+            params.append(clean_pid)
+        params.append(safe_limit)
+        with closing(self._db.connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM long_term_memories
+                WHERE {' AND '.join(clauses)}
+                ORDER BY CASE status WHEN 'pinned' THEN 0 ELSE 1 END, importance DESC, id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def rebuild_memory_fts(self) -> int:
+        """Rebuild the memory_fts index from long_term_memories and return indexed row count."""
+        self.ensure_ready()
+        with closing(self._db.connect()) as conn, conn:
+            conn.execute("DELETE FROM memory_fts")
+            conn.execute(
+                """
+                INSERT INTO memory_fts(rowid, content, tags, created_at)
+                SELECT
+                    m.id,
+                    coalesce(m.content, ''),
+                    trim(
+                        coalesce(m.category, '') || ' ' || replace(coalesce(m.keywords, ''), ',', ' ') ||
+                        CASE WHEN coalesce(m.source_excerpt, '') != '' THEN ' ' || m.source_excerpt ELSE '' END
+                    ),
+                    coalesce(m.created_at, '')
+                FROM long_term_memories m
+                """
+            )
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM memory_fts").fetchone()
+        return int(row["cnt"]) if row else 0
 
     def get_memory_meta(self, user_id: str, key: str, default: str = "") -> str:
         self.ensure_ready()

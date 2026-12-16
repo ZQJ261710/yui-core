@@ -11,6 +11,7 @@ from kernel import time_utils
 from kernel.bus import EventBus
 from kernel.config import KernelConfig
 from kernel.services.budget import BackgroundBudgetGuard
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.services.inner_mind import InnerMindService
 from kernel.services.life import LifeService
@@ -42,6 +43,7 @@ class KernelScheduler:
         memory: MemoryService,
         emotion: EmotionService,
         mutter: MutterAndVoiceService,
+        desktop: Optional[DesktopPerceptionService] = None,
     ) -> None:
         self._repo = repo
         self._config = config
@@ -55,6 +57,7 @@ class KernelScheduler:
         self._memory = memory
         self._emotion = emotion
         self._mutter = mutter
+        self._desktop = desktop
 
         self._user_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._loop_tasks: list[asyncio.Task[Any]] = []
@@ -177,12 +180,18 @@ class KernelScheduler:
             )
             history = self._repo.get_recent_messages(uid, limit=8)
             presence = self._repo.get_presence(uid)
+            desktop_summary = (
+                self._desktop.format_context_block(uid, now=now_local)
+                if self._desktop is not None
+                else ""
+            )
             await self._life.ensure_up_to_date(
                 uid,
                 persona,
                 force=force,
                 recent_chat=history,
                 presence=presence,
+                desktop_summary=desktop_summary,
                 is_background=True,
                 now=now_local,
             )

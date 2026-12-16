@@ -1,0 +1,622 @@
+"""In-memory, Prompt-Cache-safe desktop perception aggregation and semantic translator."""
+
+from __future__ import annotations
+
+import re
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from threading import RLock
+from typing import Any, Optional
+
+from kernel import time_utils
+from kernel.config import KernelConfig
+from kernel.services.activity import classify_scene, clean_window_activity
+from kernel.storage.repositories import KernelRepository
+
+SENSITIVE_DESKTOP_TERMS = (
+    "1password",
+    "bitwarden",
+    "keepass",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "vaultwarden",
+    "keychain",
+    "incognito",
+    "inprivate",
+    "private browsing",
+    "无痕",
+    "隐私窗口",
+    "网银",
+    "网上银行",
+    "online banking",
+    "收银台",
+    "验证码",
+    "authenticator",
+    "2fa",
+    "otp",
+    "password",
+    "密码",
+    "credit card",
+    "信用卡",
+    "支付宝付款",
+)
+
+_EXTENDED_APPS: dict[str, tuple[str, str]] = {
+    "windowsterminal": ("终端", "coding"),
+    "wt": ("终端", "coding"),
+    "pwsh": ("终端", "coding"),
+    "cmd": ("终端", "coding"),
+    "bash": ("终端", "coding"),
+    "zsh": ("终端", "coding"),
+    "iterm2": ("终端", "coding"),
+    "alacritty": ("终端", "coding"),
+    "kitty": ("终端", "coding"),
+    "idea": ("IntelliJ IDEA", "coding"),
+    "idea64": ("IntelliJ IDEA", "coding"),
+    "webstorm64": ("WebStorm", "coding"),
+    "winword": ("Word", "office"),
+    "excel": ("Excel", "office"),
+    "powerpnt": ("PowerPoint", "office"),
+    "wps": ("WPS", "office"),
+    "notion": ("Notion", "studying"),
+    "obsidian": ("Obsidian", "studying"),
+    "typora": ("Typora", "studying"),
+    "anki": ("Anki", "studying"),
+}
+
+_CATEGORY_LABELS: dict[str, str] = {
+    "coding": "代码开发/终端工作",
+    "studying": "学习整理",
+    "office": "文档处理",
+    "browsing": "浏览网页",
+    "video": "观看视频",
+    "chat": "聊天交流",
+    "game": "娱乐游戏",
+    "private": "隐私保护窗口",
+    "other": "使用电脑",
+}
+
+_FOCUS_CATEGORIES = frozenset({"coding", "studying", "office"})
+_NOISY_TITLE_SUFFIX_RE = re.compile(
+    r"\s*[-–—|·]\s*(?:Google Chrome|Microsoft\u200b?\s*Edge|Mozilla Firefox|Visual Studio Code)\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_sensitive_desktop_text(text: str) -> bool:
+    """Return True if process name or window title matches sensitive privacy keywords."""
+    low = (text or "").strip().casefold()
+    if not low:
+        return False
+    return any(term in low for term in SENSITIVE_DESKTOP_TERMS)
+
+
+def sanitize_desktop_fields(
+    process_name: str,
+    window_title: str,
+    *,
+    is_private: bool = False,
+) -> dict[str, Any]:
+    """Strip or redact sensitive titles and normalize non-private app/category metadata."""
+    raw_proc = (process_name or "").strip()
+    raw_title = " ".join((window_title or "").split())
+    if is_private or is_sensitive_desktop_text(raw_proc) or is_sensitive_desktop_text(raw_title):
+        return {
+            "redacted": True,
+            "app_name": "隐私保护窗口",
+            "category": "private",
+            "topic": "",
+            "scene": "general",
+        }
+
+    cleaned = clean_window_activity(raw_proc, raw_title)
+    stem = raw_proc.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].casefold()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+
+    app_name = cleaned.get("app") or "桌面"
+    category = cleaned.get("category") or "other"
+    if stem in _EXTENDED_APPS:
+        app_name, category = _EXTENDED_APPS[stem]
+    elif app_name.lower().endswith(".exe"):
+        app_name = app_name[:-4]
+
+    scene = classify_scene("window_heartbeat", raw_proc, raw_title)
+    if category == "other" and scene == "studying":
+        category = "studying"
+    elif category == "other" and scene == "coding":
+        category = "coding"
+
+    topic = cleaned.get("topic") or ""
+    topic = _NOISY_TITLE_SUFFIX_RE.sub("", topic).strip()
+    if len(topic) > 32:
+        topic = topic[:31].rstrip() + "…"
+
+    return {
+        "redacted": False,
+        "app_name": app_name,
+        "category": category,
+        "topic": topic,
+        "scene": scene,
+    }
+
+
+@dataclass
+class DesktopUserState:
+    user_id: str
+    persona_id: str = "default"
+    device_id: str = ""
+    device_name: str = ""
+    status: str = "active"  # active | away | private
+    app_name: str = ""
+    category: str = "other"
+    topic: str = ""
+    scene: str = "general"
+    idle_seconds: float = 0.0
+    battery_pct: Optional[int] = None
+    charging: Optional[bool] = None
+    redacted: bool = False
+    focus_category: str = ""
+    focus_started_at: Optional[datetime] = None
+    active_started_at: Optional[datetime] = None
+    away_started_at: Optional[datetime] = None
+    last_heartbeat_at: Optional[datetime] = None
+    last_transition: Optional[dict[str, Any]] = None
+    timeline: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=12))
+    last_signal_at: dict[str, datetime] = field(default_factory=dict)
+
+
+class DesktopPerceptionService:
+    """In-memory desktop presence aggregator with TTL expiry and restrained autonomy signals."""
+
+    def __init__(
+        self,
+        repo: KernelRepository,
+        config: KernelConfig,
+        *,
+        ttl_sec: Optional[float] = None,
+        away_return_min_sec: float = 900.0,
+        long_focus_min_sec: float = 2700.0,
+        late_night_active_min_sec: float = 1800.0,
+        signal_cooldown_sec: float = 3600.0,
+        late_night_cooldown_sec: float = 7200.0,
+    ) -> None:
+        self._repo = repo
+        self._config = config
+        self._ttl_sec = max(
+            30.0,
+            float(
+                ttl_sec
+                if ttl_sec is not None
+                else getattr(config, "desktop_perception_ttl_sec", 480.0)
+            ),
+        )
+        self._away_return_min_sec = max(60.0, float(away_return_min_sec))
+        self._long_focus_min_sec = max(60.0, float(long_focus_min_sec))
+        self._late_night_active_min_sec = max(60.0, float(late_night_active_min_sec))
+        self._signal_cooldown_sec = max(60.0, float(signal_cooldown_sec))
+        self._late_night_cooldown_sec = max(60.0, float(late_night_cooldown_sec))
+        self._states: dict[str, DesktopUserState] = {}
+        self._lock = RLock()
+
+    def _resolve_now_utc(
+        self, now: Optional[datetime], timestamp: Optional[str]
+    ) -> datetime:
+        if now is not None:
+            return now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now.astimezone(timezone.utc)
+        if timestamp:
+            parsed = time_utils.parse_iso_utc(timestamp)
+            if parsed is not None:
+                return parsed
+        return time_utils.now_utc()
+
+    def _user_tz(self, user_id: str) -> str:
+        profile = self._repo.get_or_create_profile(
+            user_id,
+            default_persona_id=self._config.default_persona_id,
+            default_timezone=self._config.timezone,
+        )
+        return str(profile.get("timezone") or self._config.timezone)
+
+    def _signal_ready(
+        self, state: DesktopUserState, kind: str, now_utc: datetime, cooldown: float
+    ) -> bool:
+        prev = state.last_signal_at.get(kind)
+        if prev is not None and (now_utc - prev).total_seconds() < cooldown:
+            return False
+        state.last_signal_at[kind] = now_utc
+        return True
+
+    def _append_timeline(
+        self,
+        state: DesktopUserState,
+        *,
+        status: str,
+        app_name: str,
+        category: str,
+        now_utc: datetime,
+    ) -> None:
+        ts_iso = time_utils.to_iso_utc(now_utc)
+        if state.timeline:
+            tail = state.timeline[-1]
+            if (
+                tail.get("status") == status
+                and tail.get("app_name") == app_name
+                and tail.get("category") == category
+            ):
+                tail["last_seen_at"] = ts_iso
+                return
+        state.timeline.append(
+            {
+                "status": status,
+                "app_name": app_name,
+                "category": category,
+                "started_at": ts_iso,
+                "last_seen_at": ts_iso,
+            }
+        )
+
+    def _format_summary(self, state: DesktopUserState, now_utc: datetime) -> str:
+        if state.status == "away":
+            away_sec = (
+                max(0.0, (now_utc - state.away_started_at).total_seconds())
+                if state.away_started_at is not None
+                else max(0.0, float(state.idle_seconds))
+            )
+            dur = time_utils.format_duration_zh(max(60.0, away_sec))
+            return f"[桌面感知] 用户已离开电脑约 {dur}（桌面探针在线，暂无键鼠操作）。"
+
+        if state.status == "private" or state.redacted:
+            return "[桌面感知] 用户正在电脑前（当前窗口已开启本地隐私脱敏）。"
+
+        cat_label = _CATEGORY_LABELS.get(state.category, "使用电脑")
+        app_label = state.app_name or "桌面"
+
+        transition = state.last_transition
+        if transition is not None:
+            tr_at = transition.get("at")
+            if isinstance(tr_at, datetime) and (now_utc - tr_at).total_seconds() <= 300.0:
+                kind = transition.get("kind")
+                if kind == "returned_after_away":
+                    away_dur = time_utils.format_duration_zh(float(transition.get("seconds") or 0.0))
+                    return (
+                        f"[桌面感知] 用户空闲/离开约 {away_dur} 后刚刚回到电脑前，"
+                        f"目前在{cat_label}（{app_label}）。"
+                    )
+                if kind == "long_focus_ended":
+                    prev_cat = _CATEGORY_LABELS.get(str(transition.get("category") or ""), "专注")
+                    focus_dur = time_utils.format_duration_zh(float(transition.get("seconds") or 0.0))
+                    return (
+                        f"[桌面感知] 用户刚刚结束了一段约 {focus_dur} 的{prev_cat}，"
+                        f"目前切换到{cat_label}（{app_label}）。"
+                    )
+
+        focus_sec = (
+            max(0.0, (now_utc - state.focus_started_at).total_seconds())
+            if state.focus_started_at is not None
+            else 0.0
+        )
+        if focus_sec >= 60.0:
+            focus_dur = time_utils.format_duration_zh(focus_sec)
+            return f"[桌面感知] 用户当前在{cat_label}（{app_label}），已连续专注约 {focus_dur}。"
+        return f"[桌面感知] 用户当前在{cat_label}（{app_label}）。"
+
+    def _snapshot_from_state(self, state: DesktopUserState, now_utc: datetime) -> dict[str, Any]:
+        focus_sec = (
+            max(0.0, (now_utc - state.focus_started_at).total_seconds())
+            if state.status != "away" and state.focus_started_at is not None
+            else 0.0
+        )
+        return {
+            "user_id": state.user_id,
+            "persona_id": state.persona_id,
+            "online": True,
+            "status": state.status,
+            "device_id": state.device_id,
+            "device_name": state.device_name,
+            "app_name": state.app_name,
+            "category": state.category,
+            "scene": state.scene,
+            "topic": state.topic,
+            "focus_minutes": int(focus_sec // 60),
+            "idle_seconds": int(max(0.0, state.idle_seconds)),
+            "battery_pct": state.battery_pct,
+            "charging": state.charging,
+            "redacted": state.redacted,
+            "summary": self._format_summary(state, now_utc),
+            "timeline": list(state.timeline),
+            "last_heartbeat_at": (
+                time_utils.to_iso_utc(state.last_heartbeat_at)
+                if state.last_heartbeat_at is not None
+                else ""
+            ),
+        }
+
+    def ingest(
+        self,
+        user_id: str,
+        *,
+        persona_id: str = "default",
+        device_id: str = "",
+        device_name: str = "",
+        platform: str = "Windows",
+        process_name: str = "",
+        window_title: str = "",
+        idle_seconds: float = 0.0,
+        status: str = "",
+        is_private: bool = False,
+        battery_pct: Optional[int] = None,
+        charging: Optional[bool] = None,
+        timestamp: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Record a desktop probe sample in memory, sanitize secrets, and emit restrained signals."""
+        clean_user = (user_id or "").strip() or "owner"
+        clean_persona = (persona_id or "").strip() or "default"
+        now_utc = self._resolve_now_utc(now, timestamp)
+        tz_name = self._user_tz(clean_user)
+        now_local = now_utc.astimezone(time_utils.resolve_timezone(tz_name))
+        safe_idle = max(0.0, float(idle_seconds or 0.0))
+        raw_status = (status or "").strip().lower()
+        is_away = raw_status == "away"
+
+        sanitized = sanitize_desktop_fields(
+            process_name, window_title, is_private=bool(is_private)
+        )
+        new_status = "away" if is_away else ("private" if sanitized["redacted"] else "active")
+        signal: Optional[dict[str, Any]] = None
+        presence_change: Optional[str] = None
+
+        with self._lock:
+            state = self._states.get(clean_user)
+            is_expired = (
+                state is None
+                or state.last_heartbeat_at is None
+                or (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
+            )
+            if state is None:
+                state = DesktopUserState(user_id=clean_user, persona_id=clean_persona)
+                self._states[clean_user] = state
+            elif is_expired:
+                state.status = "offline"
+                state.focus_category = ""
+                state.focus_started_at = None
+                state.active_started_at = None
+                state.away_started_at = None
+                state.last_transition = None
+
+            prev_status = state.status if not is_expired else "offline"
+            prev_focus_cat = state.focus_category
+            prev_focus_started = state.focus_started_at
+            prev_away_started = state.away_started_at
+
+            state.persona_id = clean_persona
+            if device_id:
+                state.device_id = device_id.strip()
+            if device_name:
+                state.device_name = device_name.strip()
+            state.idle_seconds = safe_idle
+            state.battery_pct = battery_pct
+            state.charging = charging
+            state.last_heartbeat_at = now_utc
+
+            if is_away:
+                if prev_status != "away":
+                    presence_change = "away"
+                    state.away_started_at = now_utc
+                    if (
+                        prev_focus_cat in _FOCUS_CATEGORIES
+                        and prev_focus_started is not None
+                    ):
+                        focused_sec = (now_utc - prev_focus_started).total_seconds()
+                        if focused_sec >= self._long_focus_min_sec:
+                            state.last_transition = {
+                                "kind": "long_focus_ended",
+                                "category": prev_focus_cat,
+                                "seconds": focused_sec,
+                                "at": now_utc,
+                            }
+                            if self._signal_ready(
+                                state, "long_focus_ended", now_utc, self._signal_cooldown_sec
+                            ):
+                                signal = {
+                                    "event_type": "desktop_focus_ended",
+                                    "reason": "long_focus_ended",
+                                    "payload": {
+                                        "focus_category": prev_focus_cat,
+                                        "focus_minutes": int(round(focused_sec / 60.0)),
+                                        "next_status": "away",
+                                    },
+                                }
+                state.status = "away"
+                state.app_name = ""
+                state.category = "away"
+                state.topic = ""
+                state.scene = "general"
+                state.redacted = False
+                state.focus_category = ""
+                state.focus_started_at = None
+                state.active_started_at = None
+                self._append_timeline(
+                    state, status="away", app_name="", category="away", now_utc=now_utc
+                )
+            else:
+                if prev_status in ("offline", "away"):
+                    presence_change = "active"
+                if state.active_started_at is None:
+                    state.active_started_at = now_utc
+
+                if prev_status == "away" and prev_away_started is not None:
+                    away_sec = max(
+                        0.0, (now_utc - prev_away_started).total_seconds()
+                    )
+                    state.away_started_at = None
+                    if away_sec >= self._away_return_min_sec:
+                        state.last_transition = {
+                            "kind": "returned_after_away",
+                            "category": sanitized["category"],
+                            "seconds": away_sec,
+                            "at": now_utc,
+                        }
+                        if self._signal_ready(
+                            state, "returned_after_away", now_utc, self._signal_cooldown_sec
+                        ):
+                            signal = {
+                                "event_type": "user_returned",
+                                "reason": "returned_after_away",
+                                "payload": {
+                                    "away_seconds": int(away_sec),
+                                    "app_name": sanitized["app_name"],
+                                    "category": sanitized["category"],
+                                },
+                            }
+                else:
+                    state.away_started_at = None
+
+                new_cat = str(sanitized["category"])
+                if (
+                    prev_focus_cat in _FOCUS_CATEGORIES
+                    and prev_focus_cat != new_cat
+                    and new_cat not in _FOCUS_CATEGORIES
+                    and prev_focus_started is not None
+                ):
+                    focused_sec = (now_utc - prev_focus_started).total_seconds()
+                    if focused_sec >= self._long_focus_min_sec:
+                        state.last_transition = {
+                            "kind": "long_focus_ended",
+                            "category": prev_focus_cat,
+                            "seconds": focused_sec,
+                            "at": now_utc,
+                        }
+                        if signal is None and self._signal_ready(
+                            state, "long_focus_ended", now_utc, self._signal_cooldown_sec
+                        ):
+                            signal = {
+                                "event_type": "desktop_focus_ended",
+                                "reason": "long_focus_ended",
+                                "payload": {
+                                    "focus_category": prev_focus_cat,
+                                    "focus_minutes": int(round(focused_sec / 60.0)),
+                                    "next_category": new_cat,
+                                },
+                            }
+
+                if new_cat in _FOCUS_CATEGORIES:
+                    if state.focus_category != new_cat or state.focus_started_at is None:
+                        state.focus_category = new_cat
+                        state.focus_started_at = now_utc
+                else:
+                    state.focus_category = ""
+                    state.focus_started_at = None
+
+                state.status = new_status
+                state.app_name = str(sanitized["app_name"])
+                state.category = new_cat
+                state.topic = str(sanitized["topic"])
+                state.scene = str(sanitized["scene"])
+                state.redacted = bool(sanitized["redacted"])
+                self._append_timeline(
+                    state,
+                    status=new_status,
+                    app_name=state.app_name,
+                    category=state.category,
+                    now_utc=now_utc,
+                )
+
+                active_sec = (now_utc - state.active_started_at).total_seconds()
+                if (
+                    signal is None
+                    and (0 <= now_local.hour < 5 or now_local.hour >= 23)
+                    and active_sec >= self._late_night_active_min_sec
+                    and self._signal_ready(
+                        state, "late_night_active", now_utc, self._late_night_cooldown_sec
+                    )
+                ):
+                    signal = {
+                        "event_type": "late_night_active",
+                        "reason": "late_night_active",
+                        "payload": {
+                            "local_hour": now_local.hour,
+                            "active_minutes": int(round(active_sec / 60.0)),
+                            "app_name": state.app_name,
+                            "category": state.category,
+                        },
+                    }
+
+            snapshot = self._snapshot_from_state(state, now_utc)
+
+        ts_iso = time_utils.to_iso_utc(now_utc)
+        if presence_change == "active":
+            self._repo.set_active(clean_user, timestamp=ts_iso)
+        elif presence_change == "away":
+            self._repo.set_away(clean_user, timestamp=ts_iso)
+
+        return {
+            "ok": True,
+            "user_id": clean_user,
+            "persona_id": clean_persona,
+            "online": True,
+            "redacted": bool(snapshot["redacted"]),
+            "snapshot": snapshot,
+            "summary": snapshot["summary"],
+            "signal": signal,
+        }
+
+    def get_snapshot(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> dict[str, Any]:
+        """Return the current desktop snapshot or offline state when expired."""
+        clean_user = (user_id or "").strip() or "owner"
+        now_utc = self._resolve_now_utc(now, None)
+        with self._lock:
+            state = self._states.get(clean_user)
+            if (
+                state is None
+                or state.last_heartbeat_at is None
+                or (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
+            ):
+                return {
+                    "user_id": clean_user,
+                    "persona_id": state.persona_id if state else "default",
+                    "online": False,
+                    "status": "offline",
+                    "device_id": state.device_id if state else "",
+                    "device_name": state.device_name if state else "",
+                    "app_name": "",
+                    "category": "",
+                    "scene": "general",
+                    "topic": "",
+                    "focus_minutes": 0,
+                    "idle_seconds": 0,
+                    "battery_pct": None,
+                    "charging": None,
+                    "redacted": False,
+                    "summary": "",
+                    "timeline": [],
+                    "last_heartbeat_at": (
+                        time_utils.to_iso_utc(state.last_heartbeat_at)
+                        if state and state.last_heartbeat_at
+                        else ""
+                    ),
+                }
+            return self._snapshot_from_state(state, now_utc)
+
+    def format_context_block(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> str:
+        """Render natural-language desktop context for trailing injection, or empty if offline."""
+        snap = self.get_snapshot(user_id, now=now)
+        if not snap.get("online"):
+            return ""
+        return str(snap.get("summary") or "")
+
+    def get_active_scene(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> Optional[str]:
+        snap = self.get_snapshot(user_id, now=now)
+        if not snap.get("online"):
+            return None
+        scene = str(snap.get("scene") or "")
+        return scene if scene and scene != "general" else None
