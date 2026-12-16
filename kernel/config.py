@@ -118,6 +118,7 @@ class KernelConfig:
     ws_idle_timeout_sec: float = 75.0
     ws_auth_timeout_sec: float = 10.0
     desktop_perception_ttl_sec: float = 480.0
+    desktop_self_chat_keywords: tuple[str, ...] = ("yuankong", "零源", "yui", "lingyuan")
     audio_max_upload_bytes: int = 10 * 1024 * 1024
     audio_max_tts_chars: int = 1200
     scheduler_enabled: bool = True
@@ -195,6 +196,10 @@ def load_config(
         ),
         desktop_perception_ttl_sec=_parse_float(
             source.get("YUI_DESKTOP_PERCEPTION_TTL_SEC"), 480.0, minimum=30.0
+        ),
+        desktop_self_chat_keywords=_parse_csv(
+            source.get("YUI_DESKTOP_SELF_CHAT_KEYWORDS"),
+            ("yuankong", "零源", "yui", "lingyuan"),
         ),
         audio_max_upload_bytes=_parse_int(
             source.get("YUI_AUDIO_MAX_UPLOAD_MB"), 10, minimum=1

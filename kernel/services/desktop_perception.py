@@ -7,12 +7,33 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from threading import RLock
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from kernel import time_utils
 from kernel.config import KernelConfig
 from kernel.services.activity import classify_scene, clean_window_activity
 from kernel.storage.repositories import KernelRepository
+
+DEFAULT_SELF_CHAT_KEYWORDS: tuple[str, ...] = (
+    "yuankong",
+    "零源",
+    "yui",
+    "lingyuan",
+)
+
+_TRANSIENT_NOISE_PROCS = frozenset(
+    {
+        "snippingtool",
+        "screenclippinghost",
+        "snipaste",
+        "sharex",
+        "searchhost",
+        "searchapp",
+        "startmenuexperiencehost",
+        "shellexperiencehost",
+        "taskswitching",
+    }
+)
 
 SENSITIVE_DESKTOP_TERMS = (
     "1password",
@@ -93,6 +114,35 @@ def is_sensitive_desktop_text(text: str) -> bool:
     return any(term in low for term in SENSITIVE_DESKTOP_TERMS)
 
 
+def is_transient_utility_process(process_name: str) -> bool:
+    """Return True for fleeting screenshot/launcher utilities that should not disrupt context."""
+    stem = (process_name or "").strip().rsplit("/", 1)[-1].rsplit("\\", 1)[-1].casefold()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    return stem in _TRANSIENT_NOISE_PROCS
+
+
+def is_self_chat_window(
+    window_title: str,
+    topic: str,
+    *,
+    category: str,
+    scene: str,
+    keywords: Sequence[str] = DEFAULT_SELF_CHAT_KEYWORDS,
+) -> bool:
+    """Detect user switching to the companion chat web/app window without catching IDEs or repos."""
+    if category in {"coding", "office", "game", "video", "private"} or scene == "coding":
+        return False
+    haystack = f"{window_title or ''} {topic or ''}".casefold().strip()
+    if not haystack:
+        return False
+    return any(
+        kw.strip().casefold() in haystack
+        for kw in keywords
+        if kw and kw.strip()
+    )
+
+
 def sanitize_desktop_fields(
     process_name: str,
     window_title: str,
@@ -158,13 +208,16 @@ class DesktopUserState:
     battery_pct: Optional[int] = None
     charging: Optional[bool] = None
     redacted: bool = False
+    in_self_chat: bool = False
+    self_chat_since: Optional[datetime] = None
+    current_activity_started_at: Optional[datetime] = None
     focus_category: str = ""
     focus_started_at: Optional[datetime] = None
     active_started_at: Optional[datetime] = None
     away_started_at: Optional[datetime] = None
     last_heartbeat_at: Optional[datetime] = None
     last_transition: Optional[dict[str, Any]] = None
-    timeline: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=12))
+    timeline: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=24))
     last_signal_at: dict[str, datetime] = field(default_factory=dict)
 
 
@@ -182,6 +235,10 @@ class DesktopPerceptionService:
         late_night_active_min_sec: float = 1800.0,
         signal_cooldown_sec: float = 3600.0,
         late_night_cooldown_sec: float = 7200.0,
+        self_chat_keywords: Optional[Sequence[str]] = None,
+        recent_lookback_sec: float = 900.0,
+        min_substantive_sec: float = 15.0,
+        brief_switch_sec: float = 60.0,
     ) -> None:
         self._repo = repo
         self._config = config
@@ -198,6 +255,17 @@ class DesktopPerceptionService:
         self._late_night_active_min_sec = max(60.0, float(late_night_active_min_sec))
         self._signal_cooldown_sec = max(60.0, float(signal_cooldown_sec))
         self._late_night_cooldown_sec = max(60.0, float(late_night_cooldown_sec))
+        raw_kws = (
+            self_chat_keywords
+            if self_chat_keywords is not None
+            else getattr(config, "desktop_self_chat_keywords", DEFAULT_SELF_CHAT_KEYWORDS)
+        )
+        self._self_chat_keywords = tuple(
+            str(k).strip().casefold() for k in raw_kws if str(k).strip()
+        )
+        self._recent_lookback_sec = max(60.0, float(recent_lookback_sec))
+        self._min_substantive_sec = max(1.0, float(min_substantive_sec))
+        self._brief_switch_sec = max(5.0, float(brief_switch_sec))
         self._states: dict[str, DesktopUserState] = {}
         self._lock = RLock()
 
@@ -229,6 +297,31 @@ class DesktopPerceptionService:
         state.last_signal_at[kind] = now_utc
         return True
 
+    def _maybe_late_night_signal(
+        self, state: DesktopUserState, now_utc: datetime, now_local: datetime
+    ) -> Optional[dict[str, Any]]:
+        if state.active_started_at is None:
+            return None
+        active_sec = (now_utc - state.active_started_at).total_seconds()
+        if (
+            (0 <= now_local.hour < 5 or now_local.hour >= 23)
+            and active_sec >= self._late_night_active_min_sec
+            and self._signal_ready(
+                state, "late_night_active", now_utc, self._late_night_cooldown_sec
+            )
+        ):
+            return {
+                "event_type": "late_night_active",
+                "reason": "late_night_active",
+                "payload": {
+                    "local_hour": now_local.hour,
+                    "active_minutes": int(round(active_sec / 60.0)),
+                    "app_name": state.app_name,
+                    "category": state.category,
+                },
+            }
+        return None
+
     def _append_timeline(
         self,
         state: DesktopUserState,
@@ -237,6 +330,7 @@ class DesktopPerceptionService:
         app_name: str,
         category: str,
         now_utc: datetime,
+        extend_prev: bool = True,
     ) -> None:
         ts_iso = time_utils.to_iso_utc(now_utc)
         if state.timeline:
@@ -248,6 +342,8 @@ class DesktopPerceptionService:
             ):
                 tail["last_seen_at"] = ts_iso
                 return
+            if extend_prev:
+                tail["last_seen_at"] = ts_iso
         state.timeline.append(
             {
                 "status": status,
@@ -257,6 +353,100 @@ class DesktopPerceptionService:
                 "last_seen_at": ts_iso,
             }
         )
+
+    def _extract_recent_substantive_activity(
+        self,
+        state: DesktopUserState,
+        now_utc: datetime,
+        *,
+        skip_tail: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        raw_entries = list(state.timeline)
+        if skip_tail and raw_entries:
+            raw_entries = raw_entries[:-1]
+        if not raw_entries:
+            return None
+
+        target_cat = ""
+        matched_idx = -1
+        latest_end: Optional[datetime] = None
+
+        for idx in range(len(raw_entries) - 1, -1, -1):
+            entry = raw_entries[idx]
+            cat = str(entry.get("category") or "")
+            if entry.get("status") != "active" or cat in {"away", "private", ""}:
+                continue
+            start_dt = time_utils.parse_iso_utc(entry.get("started_at"))
+            end_dt = time_utils.parse_iso_utc(entry.get("last_seen_at"))
+            if start_dt is None or end_dt is None:
+                continue
+            if (now_utc - end_dt).total_seconds() > self._recent_lookback_sec:
+                break
+            dur = max(0.0, (end_dt - start_dt).total_seconds())
+            if dur < self._min_substantive_sec:
+                continue
+            target_cat = cat
+            matched_idx = idx
+            latest_end = end_dt
+            break
+
+        if not target_cat or matched_idx < 0 or latest_end is None:
+            return None
+
+        total_sec = 0.0
+        rev_apps: list[str] = []
+        for idx in range(matched_idx, -1, -1):
+            entry = raw_entries[idx]
+            cat = str(entry.get("category") or "")
+            if entry.get("status") != "active" or cat in {"away", "private", ""}:
+                break
+            start_dt = time_utils.parse_iso_utc(entry.get("started_at"))
+            end_dt = time_utils.parse_iso_utc(entry.get("last_seen_at"))
+            if start_dt is None or end_dt is None:
+                break
+            if (now_utc - end_dt).total_seconds() > self._recent_lookback_sec:
+                break
+            dur = max(0.0, (end_dt - start_dt).total_seconds())
+            if cat == target_cat:
+                total_sec += dur
+                app_name = str(entry.get("app_name") or "").strip()
+                if app_name:
+                    rev_apps.append(app_name)
+            elif dur < self._min_substantive_sec:
+                continue
+            else:
+                break
+
+        if state.focus_category == target_cat and state.focus_started_at is not None:
+            focus_span = max(0.0, (latest_end - state.focus_started_at).total_seconds())
+            total_sec = max(total_sec, focus_span)
+
+        apps_ordered: list[str] = []
+        seen_apps: set[str] = set()
+        for app in reversed(rev_apps):
+            if app not in seen_apps:
+                seen_apps.add(app)
+                apps_ordered.append(app)
+                if len(apps_ordered) >= 3:
+                    break
+
+        return {
+            "category": target_cat,
+            "category_label": _CATEGORY_LABELS.get(target_cat, "使用电脑"),
+            "apps": apps_ordered,
+            "duration_sec": total_sec,
+        }
+
+    @staticmethod
+    def _format_prev_detail(prev: dict[str, Any]) -> str:
+        bits: list[str] = []
+        apps = prev.get("apps") or []
+        if apps:
+            bits.append("、".join(str(a) for a in apps[:3]))
+        dur_sec = float(prev.get("duration_sec") or 0.0)
+        if dur_sec >= 60.0:
+            bits.append(f"约 {time_utils.format_duration_zh(dur_sec)}")
+        return "，".join(bits)
 
     def _format_summary(self, state: DesktopUserState, now_utc: datetime) -> str:
         if state.status == "away":
@@ -270,6 +460,16 @@ class DesktopPerceptionService:
 
         if state.status == "private" or state.redacted:
             return "[桌面感知] 用户正在电脑前（当前窗口已开启本地隐私脱敏）。"
+
+        if state.in_self_chat:
+            prev = self._extract_recent_substantive_activity(
+                state, now_utc, skip_tail=False
+            )
+            if prev:
+                detail = self._format_prev_detail(prev)
+                suffix = f"（{detail}）" if detail else ""
+                return f"[桌面感知] 用户刚切过来找你聊天；此前一直在{prev['category_label']}{suffix}。"
+            return "[桌面感知] 用户刚切过来找你聊天。"
 
         cat_label = _CATEGORY_LABELS.get(state.category, "使用电脑")
         app_label = state.app_name or "桌面"
@@ -293,6 +493,23 @@ class DesktopPerceptionService:
                         f"目前切换到{cat_label}（{app_label}）。"
                     )
 
+        if (
+            state.category in {"browsing", "other"}
+            and state.current_activity_started_at is not None
+            and (now_utc - state.current_activity_started_at).total_seconds()
+            < self._brief_switch_sec
+        ):
+            prev = self._extract_recent_substantive_activity(
+                state, now_utc, skip_tail=True
+            )
+            if prev and prev["category"] != state.category:
+                detail = self._format_prev_detail(prev)
+                suffix = f"（{detail}）" if detail else ""
+                return (
+                    f"[桌面感知] 用户当前在{cat_label}（{app_label}）；"
+                    f"此前一直在{prev['category_label']}{suffix}。"
+                )
+
         focus_sec = (
             max(0.0, (now_utc - state.focus_started_at).total_seconds())
             if state.focus_started_at is not None
@@ -314,6 +531,7 @@ class DesktopPerceptionService:
             "persona_id": state.persona_id,
             "online": True,
             "status": state.status,
+            "in_self_chat": bool(state.in_self_chat),
             "device_id": state.device_id,
             "device_name": state.device_name,
             "app_name": state.app_name,
@@ -381,6 +599,9 @@ class DesktopPerceptionService:
                 self._states[clean_user] = state
             elif is_expired:
                 state.status = "offline"
+                state.in_self_chat = False
+                state.self_chat_since = None
+                state.current_activity_started_at = None
                 state.focus_category = ""
                 state.focus_started_at = None
                 state.active_started_at = None
@@ -403,6 +624,9 @@ class DesktopPerceptionService:
             state.last_heartbeat_at = now_utc
 
             if is_away:
+                state.in_self_chat = False
+                state.self_chat_since = None
+                state.current_activity_started_at = None
                 if prev_status != "away":
                     presence_change = "away"
                     state.away_started_at = now_utc
@@ -440,9 +664,86 @@ class DesktopPerceptionService:
                 state.focus_started_at = None
                 state.active_started_at = None
                 self._append_timeline(
-                    state, status="away", app_name="", category="away", now_utc=now_utc
+                    state,
+                    status="away",
+                    app_name="",
+                    category="away",
+                    now_utc=now_utc,
+                    extend_prev=not is_expired,
                 )
+            elif (
+                not sanitized["redacted"]
+                and prev_status == "active"
+                and is_transient_utility_process(process_name)
+            ):
+                if (
+                    not state.in_self_chat
+                    and state.timeline
+                    and state.timeline[-1].get("status") == "active"
+                ):
+                    state.timeline[-1]["last_seen_at"] = time_utils.to_iso_utc(now_utc)
+                signal = self._maybe_late_night_signal(state, now_utc, now_local)
+            elif (
+                not sanitized["redacted"]
+                and is_self_chat_window(
+                    window_title,
+                    str(sanitized["topic"]),
+                    category=str(sanitized["category"]),
+                    scene=str(sanitized["scene"]),
+                    keywords=self._self_chat_keywords,
+                )
+            ):
+                if prev_status in ("offline", "away"):
+                    presence_change = "active"
+                if state.active_started_at is None:
+                    state.active_started_at = now_utc
+
+                if prev_status == "away" and prev_away_started is not None:
+                    away_sec = max(
+                        0.0, (now_utc - prev_away_started).total_seconds()
+                    )
+                    state.away_started_at = None
+                    if away_sec >= self._away_return_min_sec:
+                        state.last_transition = {
+                            "kind": "returned_after_away",
+                            "category": state.category or "browsing",
+                            "seconds": away_sec,
+                            "at": now_utc,
+                        }
+                        if self._signal_ready(
+                            state, "returned_after_away", now_utc, self._signal_cooldown_sec
+                        ):
+                            signal = {
+                                "event_type": "user_returned",
+                                "reason": "returned_after_away",
+                                "payload": {
+                                    "away_seconds": int(away_sec),
+                                    "app_name": sanitized["app_name"],
+                                    "category": "self_chat",
+                                },
+                            }
+                else:
+                    state.away_started_at = None
+
+                if not state.in_self_chat:
+                    if (
+                        not is_expired
+                        and state.timeline
+                        and state.timeline[-1].get("status") == "active"
+                    ):
+                        state.timeline[-1]["last_seen_at"] = time_utils.to_iso_utc(
+                            now_utc
+                        )
+                    state.in_self_chat = True
+                    state.self_chat_since = now_utc
+
+                state.status = "active"
+                state.redacted = False
+                if signal is None:
+                    signal = self._maybe_late_night_signal(state, now_utc, now_local)
             else:
+                state.in_self_chat = False
+                state.self_chat_since = None
                 if prev_status in ("offline", "away"):
                     presence_change = "active"
                 if state.active_started_at is None:
@@ -476,6 +777,15 @@ class DesktopPerceptionService:
                     state.away_started_at = None
 
                 new_cat = str(sanitized["category"])
+                new_app = str(sanitized["app_name"])
+                if (
+                    is_expired
+                    or prev_status in ("offline", "away")
+                    or state.current_activity_started_at is None
+                    or (state.category, state.app_name) != (new_cat, new_app)
+                ):
+                    state.current_activity_started_at = now_utc
+
                 if (
                     prev_focus_cat in _FOCUS_CATEGORIES
                     and prev_focus_cat != new_cat
@@ -512,7 +822,7 @@ class DesktopPerceptionService:
                     state.focus_started_at = None
 
                 state.status = new_status
-                state.app_name = str(sanitized["app_name"])
+                state.app_name = new_app
                 state.category = new_cat
                 state.topic = str(sanitized["topic"])
                 state.scene = str(sanitized["scene"])
@@ -523,27 +833,11 @@ class DesktopPerceptionService:
                     app_name=state.app_name,
                     category=state.category,
                     now_utc=now_utc,
+                    extend_prev=not is_expired,
                 )
 
-                active_sec = (now_utc - state.active_started_at).total_seconds()
-                if (
-                    signal is None
-                    and (0 <= now_local.hour < 5 or now_local.hour >= 23)
-                    and active_sec >= self._late_night_active_min_sec
-                    and self._signal_ready(
-                        state, "late_night_active", now_utc, self._late_night_cooldown_sec
-                    )
-                ):
-                    signal = {
-                        "event_type": "late_night_active",
-                        "reason": "late_night_active",
-                        "payload": {
-                            "local_hour": now_local.hour,
-                            "active_minutes": int(round(active_sec / 60.0)),
-                            "app_name": state.app_name,
-                            "category": state.category,
-                        },
-                    }
+                if signal is None:
+                    signal = self._maybe_late_night_signal(state, now_utc, now_local)
 
             snapshot = self._snapshot_from_state(state, now_utc)
 
@@ -582,6 +876,7 @@ class DesktopPerceptionService:
                     "persona_id": state.persona_id if state else "default",
                     "online": False,
                     "status": "offline",
+                    "in_self_chat": False,
                     "device_id": state.device_id if state else "",
                     "device_name": state.device_name if state else "",
                     "app_name": "",

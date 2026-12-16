@@ -192,6 +192,81 @@ class TestDesktopPerceptionService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snap_expired["status"], "offline")
         self.assertEqual(svc.format_context_block("owner", now=expired_now), "")
 
+    def test_observer_effect_self_exclusion_noise_filtering_and_recent_summary(self) -> None:
+        svc = DesktopPerceptionService(self.repo, self.config, ttl_sec=1800.0)
+        t0 = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+
+        # 1. VS Code (15m) -> WindowsTerminal (10m) -> transient SnippingTool (5s) -> yuankong.eu chat
+        res_code = svc.ingest(
+            "owner",
+            process_name="code.exe",
+            window_title="desktop_perception.py - yui-core - Visual Studio Code",
+            now=t0,
+        )
+        self.assertFalse(res_code["snapshot"]["in_self_chat"])  # Coding on yui-core != self chat!
+
+        svc.ingest(
+            "owner",
+            process_name="WindowsTerminal.exe",
+            window_title="pwsh - python -m unittest",
+            now=t0 + timedelta(minutes=15),
+        )
+        res_snip = svc.ingest(
+            "owner",
+            process_name="SnippingTool.exe",
+            window_title="截图工具",
+            now=t0 + timedelta(minutes=25),
+        )
+        self.assertEqual(res_snip["snapshot"]["app_name"], "终端")
+
+        res_chat = svc.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t0 + timedelta(minutes=25, seconds=5),
+        )
+        self.assertTrue(res_chat["snapshot"]["in_self_chat"])
+        self.assertIsNone(res_chat["signal"])
+        self.assertGreaterEqual(res_chat["snapshot"]["focus_minutes"], 25)
+        self.assertTrue(
+            res_chat["summary"].startswith("[桌面感知] 用户刚切过来找你聊天；此前一直在代码开发/终端工作")
+        )
+        self.assertIn("VS Code", res_chat["summary"])
+        self.assertIn("终端", res_chat["summary"])
+        self.assertIn("25 分钟", res_chat["summary"])
+        self.assertNotIn("SnippingTool", res_chat["summary"])
+        self.assertNotIn("Chrome", res_chat["summary"])
+
+        # 2. Privacy check still overrides self-chat exclusion when window is incognito
+        res_priv = svc.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="零源 - yuankong.eu - 无痕",
+            now=t0 + timedelta(minutes=25, seconds=20),
+        )
+        self.assertTrue(res_priv["redacted"])
+        self.assertFalse(res_priv["snapshot"]["in_self_chat"])
+        self.assertNotIn("yuankong", res_priv["summary"].lower())
+
+        # 3. Brief switch to ordinary browser ignores a 5s Alt-Tab flash and surfaces prior coding work
+        svc2 = DesktopPerceptionService(self.repo, self.config, ttl_sec=1800.0)
+        b0 = datetime(2026, 12, 16, 11, 0, tzinfo=timezone.utc)
+        svc2.ingest("owner", process_name="code.exe", window_title="app.py - Visual Studio Code", now=b0)
+        svc2.ingest("owner", process_name="WindowsTerminal.exe", window_title="pwsh", now=b0 + timedelta(minutes=15))
+        svc2.ingest("owner", process_name="notepad.exe", window_title="临时便签.txt - 记事本", now=b0 + timedelta(minutes=25))
+        res_browser = svc2.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="Google - Google Chrome",
+            now=b0 + timedelta(minutes=25, seconds=5),
+        )
+        self.assertFalse(res_browser["snapshot"]["in_self_chat"])
+        self.assertIn("浏览网页（Chrome）", res_browser["summary"])
+        self.assertIn("此前一直在代码开发/终端工作", res_browser["summary"])
+        self.assertIn("VS Code", res_browser["summary"])
+        self.assertIn("终端", res_browser["summary"])
+        self.assertNotIn("notepad", res_browser["summary"].lower())
+
     async def test_restrained_autonomy_signals_cooldown_and_life_engine(self) -> None:
         llm = _FakeDesktopLLM()
         budget = BackgroundBudgetGuard(self.config, self.repo, self.bus)
@@ -351,7 +426,8 @@ class TestDesktopPerceptionHTTPAndProbe(unittest.TestCase):
             persona = self.app.state.runtime.repo.ensure_default_persona(self.cfg.default_persona_id)
             self.assertEqual(sys_before, build_static_system_prompt(persona))
 
-            # Report desktop coding heartbeat
+            # Report desktop coding heartbeat (3 minutes ago, within 480s TTL)
+            t_now = datetime.now(timezone.utc)
             rep = client.post(
                 "/v1/perception/desktop",
                 headers=self.headers,
@@ -363,6 +439,7 @@ class TestDesktopPerceptionHTTPAndProbe(unittest.TestCase):
                     "process_name": "code.exe",
                     "window_title": "kernel/app.py - yui-core - Visual Studio Code",
                     "idle_seconds": 3,
+                    "timestamp": (t_now - timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 },
             )
             self.assertEqual(rep.status_code, 200)
@@ -403,6 +480,42 @@ class TestDesktopPerceptionHTTPAndProbe(unittest.TestCase):
             persisted = client.get("/v1/history?user_id=owner", headers=self.headers).json()["messages"]
             for row in persisted:
                 self.assertNotIn("[桌面感知]", row["content"])
+
+            # Turn 3 AFTER switching to yuankong.eu chat page -> self-exclusion preserves prior VS Code work
+            rep_chat = client.post(
+                "/v1/perception/desktop",
+                headers=self.headers,
+                json={
+                    "user_id": "owner",
+                    "persona_id": "default",
+                    "device_id": "pc-win",
+                    "process_name": "chrome.exe",
+                    "window_title": "零源学习空间 - yuankong.eu - Google Chrome",
+                    "idle_seconds": 1,
+                    "timestamp": t_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            )
+            self.assertEqual(rep_chat.status_code, 200)
+            rep_chat_data = rep_chat.json()
+            self.assertTrue(rep_chat_data["snapshot"]["in_self_chat"])
+            self.assertIn("用户刚切过来找你聊天", rep_chat_data["summary"])
+            self.assertIn("VS Code", rep_chat_data["summary"])
+
+            query3 = "我刚才在忙什么来着？"
+            r3 = client.post(
+                "/v1/chat",
+                headers=self.headers,
+                json={"user_id": "owner", "channel": "lingyuan_study", "message": query3},
+            )
+            self.assertEqual(r3.status_code, 200)
+            msgs3 = self.llm.chat_calls[2]["messages"]
+            self.assertEqual(msgs3[0]["content"], sys_before)
+            for hist_msg in msgs3[1:-1]:
+                self.assertNotIn("[桌面感知]", str(hist_msg.get("content")))
+            tail3 = msgs3[-1]["content"]
+            self.assertIn("用户刚切过来找你聊天", tail3)
+            self.assertIn("VS Code", tail3)
+            self.assertLess(tail3.index("[桌面感知]"), tail3.index(query3))
 
     def test_standalone_desktop_probe_decoupling_privacy_dedup_and_backoff(self) -> None:
         probe_dir = PROJECT_ROOT / "clients" / "desktop_probe"
