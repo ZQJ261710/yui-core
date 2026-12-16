@@ -26,7 +26,9 @@ from kernel.services.activity import (
     classify_scene,
     clean_window_activity,
     filter_fresh_events,
+    find_last_conversation_message,
     format_activity_digest,
+    format_time_gap_block,
 )
 from kernel.services.bond import BondService
 from kernel.services.budget import BackgroundBudgetGuard
@@ -178,12 +180,16 @@ class ProactiveService:
             return True, "forced"
         st = self._state_for(user_id)
         presence = self._repo.get_presence(user_id)
-        if str(presence.get("status") or "UNKNOWN") == "AWAY" and reason == "periodic":
-            return False, "user_away"
-
-        # Late night quiet hours: only interrupt on explicit milestone/return events
-        if 1 <= now_local.hour < 7 and reason == "periodic":
-            return False, "quiet_hours"
+        if reason == "periodic":
+            if str(presence.get("status") or "UNKNOWN") == "AWAY":
+                return False, "user_away"
+            if self._desktop is not None and self._desktop.is_probe_stale_offline(
+                user_id, now=now_utc
+            ):
+                return False, "desktop_offline"
+            # Sleep/quiet hours: do not fire unsolicited periodic chimes during 23:00-08:00
+            if now_local.hour >= 23 or now_local.hour < 8:
+                return False, "quiet_hours"
 
         cooldown = max(
             60.0,
@@ -411,15 +417,25 @@ class ProactiveService:
                 )
 
             trigger_desc = _describe_trigger_event(event_type or reason, payload, st.last_scene)
+            last_chat = find_last_conversation_message(history_rows, persona_id=persona_id)
             dyn = DynamicContext(
                 time_context=build_time_awareness_block(
                     now_local,
                     presence,
-                    history_rows[-1] if history_rows else None,
+                    last_chat,
                     latest_stm,
                     timezone=tz_name,
                 ),
-                life_context=self._life.format_life_context_block(life_state),
+                time_gap_context=format_time_gap_block(
+                    now_local,
+                    last_chat,
+                    timezone=tz_name,
+                ),
+                life_context=self._life.format_life_context_block(
+                    life_state,
+                    now_local=now_local,
+                    tz_name=tz_name,
+                ),
                 emotion_context=self._emotion.format_emotion_context_block(
                     emotion_state, now_local
                 ),

@@ -29,7 +29,9 @@ from kernel.services.activity import (
     build_time_awareness_block,
     classify_scene,
     filter_fresh_events,
+    find_last_conversation_message,
     format_activity_digest,
+    format_time_gap_block,
 )
 from kernel.services.bond import BondService
 from kernel.services.desktop_perception import DesktopPerceptionService
@@ -148,7 +150,12 @@ class ChatService:
             user_id, cutoff_iso=ev_cutoff, limit=12
         )
         fresh_events = filter_fresh_events(recent_events, now=now_local, timezone=tz_name)
-        last_chat = history_rows[-1] if history_rows else None
+        last_chat = find_last_conversation_message(history_rows, persona_id=persona_id)
+        if last_chat is None:
+            persona_msgs = self._repo.get_recent_messages(
+                user_id, limit=8, persona_id=persona_id
+            )
+            last_chat = find_last_conversation_message(persona_msgs, persona_id=persona_id)
 
         user_mood = EmotionService.detect_user_mood(user_text)
         life_state = self._life.get_state(user_id, persona_id)
@@ -211,7 +218,16 @@ class ChatService:
                 latest_stm,
                 timezone=tz_name,
             ),
-            life_context=self._life.format_life_context_block(life_state),
+            time_gap_context=format_time_gap_block(
+                now_local,
+                last_chat,
+                timezone=tz_name,
+            ),
+            life_context=self._life.format_life_context_block(
+                life_state,
+                now_local=now_local,
+                tz_name=tz_name,
+            ),
             emotion_context=self._emotion.format_emotion_context_block(
                 emotion_state, now_local
             ),

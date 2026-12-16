@@ -6,7 +6,7 @@ import re
 import sqlite3
 import threading
 from contextlib import closing
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Any, Optional
 
 from kernel import time_utils
@@ -24,6 +24,13 @@ _LATE_NIGHT_START = time(0, 30)
 _LATE_NIGHT_END = time(5, 30)
 _MORNING_END = time(8, 30)
 _EVENING_START = time(22, 0)
+_SLEEP_CYCLE_START_MORNING_CUTOFF = time(6, 30)
+_SLEEP_REST_START = time(23, 0)
+_SLEEP_REST_END = time(9, 0)
+_MAX_SLEEP_CYCLE_HOURS = 12.0
+_DAY_LONELINESS_RATE = 4.0
+_NIGHT_LONELINESS_RATE = 0.3
+_SLEEP_CYCLE_LONELINESS_RATE = 0.5
 
 _OFFENSE = re.compile(
     r"滚|闭嘴|闭上嘴|烦死|好烦|老阿姨|笨蛋|傻逼|蠢|别吵|不需要你|敷衍|"
@@ -98,6 +105,37 @@ def _circadian_energy_target(now_local: datetime) -> float:
     if _MORNING_END <= clock < _EVENING_START:
         return 82.0
     return 58.0
+
+
+def _is_night_rest_clock(clock: time) -> bool:
+    return clock >= _SLEEP_REST_START or clock < _SLEEP_REST_END
+
+
+def _is_sleep_start_clock(clock: time) -> bool:
+    return clock >= _SLEEP_REST_START or clock < _SLEEP_CYCLE_START_MORNING_CUTOFF
+
+
+def _compute_loneliness_delta(start_local: datetime, end_local: datetime) -> float:
+    start_utc = start_local.astimezone(timezone.utc)
+    end_utc = end_local.astimezone(timezone.utc)
+    elapsed_hours = max(0.0, (end_utc - start_utc).total_seconds() / 3600.0)
+    if elapsed_hours <= 0.0:
+        return 0.0
+    if _is_sleep_start_clock(start_local.time()) and elapsed_hours <= _MAX_SLEEP_CYCLE_HOURS:
+        return elapsed_hours * _SLEEP_CYCLE_LONELINESS_RATE
+
+    tz = end_local.tzinfo or timezone.utc
+    cursor_utc = start_utc
+    remaining = min(elapsed_hours, 72.0)
+    delta = 0.0
+    while remaining > 1e-9:
+        step_hours = min(1.0, remaining)
+        step_local = cursor_utc.astimezone(tz)
+        rate = _NIGHT_LONELINESS_RATE if _is_night_rest_clock(step_local.time()) else _DAY_LONELINESS_RATE
+        delta += rate * step_hours
+        cursor_utc += timedelta(hours=step_hours)
+        remaining -= step_hours
+    return delta
 
 
 def _energy_label(energy: float) -> str:
@@ -210,9 +248,11 @@ class EmotionService:
         target = _circadian_energy_target(now_local)
         state["energy"] = target + (state["energy"] - target) * (0.37**elapsed)
         state["annoyance"] = max(0.0, state["annoyance"] - 16.0 * elapsed)
-        loneliness_rate = 8.0 if _MORNING_END <= now_local.time() < _EVENING_START else 1.0
-        if state["loneliness"] < 85.0:
-            state["loneliness"] = min(85.0, state["loneliness"] + loneliness_rate * elapsed)
+        updated_utc = time_utils.parse_iso_utc(str(state["updated_at"]))
+        start_local = updated_utc.astimezone(now_local.tzinfo or timezone.utc)
+        loneliness_delta = _compute_loneliness_delta(start_local, now_local)
+        if state["loneliness"] < 85.0 and loneliness_delta > 0.0:
+            state["loneliness"] = min(85.0, state["loneliness"] + loneliness_delta)
         state["mood_score"] = 15.0 + (state["mood_score"] - 15.0) * (0.88**elapsed)
         state["updated_at"] = now_local.astimezone(timezone.utc).isoformat()
         return state
@@ -315,10 +355,19 @@ class EmotionService:
                 user_id, persona_id, now_loc
             )
             state = self._apply_time_drift(state, now_loc)
-            state["loneliness"] += 12.0 * count
-            state["annoyance"] += 7.0 * count
-            state["mood_score"] -= 5.0 * count
-            state["last_reason"] = "刚才主动搭话没收到回复，有点被冷落"
+            if _is_night_rest_clock(now_loc.time()):
+                if state["loneliness"] < 50.0:
+                    state["loneliness"] = min(50.0, state["loneliness"] + 2.0)
+                state["last_reason"] = "夜深了，刚才轻声叫了你一下，等你醒来再回应"
+            else:
+                eff_count = min(2, int(count))
+                if state["loneliness"] < 75.0:
+                    state["loneliness"] = min(75.0, state["loneliness"] + 6.0 * eff_count)
+                if state["annoyance"] < 18.0:
+                    state["annoyance"] = min(18.0, state["annoyance"] + 3.0 * eff_count)
+                if state["mood_score"] > -10.0:
+                    state["mood_score"] = max(-10.0, state["mood_score"] - 3.0 * eff_count)
+                state["last_reason"] = "刚才主动搭话没收到回复，在安静等你"
             self._save_state(conn, state)
         return _with_labels(state)
 

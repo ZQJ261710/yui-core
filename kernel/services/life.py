@@ -297,9 +297,26 @@ class LifeService:
             return state, events
 
     @staticmethod
-    def format_life_context_block(state: Optional[dict[str, Any]]) -> str:
+    def format_life_context_block(
+        state: Optional[dict[str, Any]],
+        *,
+        now_local: Optional[datetime] = None,
+        tz_name: str = time_utils.DEFAULT_TIMEZONE,
+        max_age_sec: float = 10800.0,
+    ) -> str:
         if not state:
             return ""
+        if now_local is not None and state.get("updated_at"):
+            updated_dt = time_utils.parse_timestamp(state.get("updated_at"), tz_name)
+            if updated_dt is not None:
+                zone = time_utils.resolve_timezone(tz_name)
+                ref_now = (
+                    now_local.replace(tzinfo=zone)
+                    if now_local.tzinfo is None
+                    else now_local.astimezone(zone)
+                )
+                if (ref_now - updated_dt).total_seconds() > max(0.0, float(max_age_sec)):
+                    return ""
         line = f"你刚才：{state['activity']}（{state['mood']}）"
         if state.get("thought"):
             line += f"，心里在想「{state['thought']}」"

@@ -9,6 +9,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
+from unittest.mock import patch
 
 from kernel import time_utils
 from kernel.bus import EventBus
@@ -20,6 +21,7 @@ from kernel.schemas import ChatRequest, DeviceCapabilitySchema, EventRequest
 from kernel.services.bond import BondService
 from kernel.services.budget import BackgroundBudgetGuard
 from kernel.services.chat_service import ChatService
+from kernel.services.desktop_perception import DesktopPerceptionService
 from kernel.services.emotion import EmotionService
 from kernel.services.habitat import HabitatService
 from kernel.services.inner_mind import InnerMindService
@@ -396,6 +398,165 @@ class ChatServiceAndSchedulerTest(unittest.IsolatedAsyncioTestCase):
         archived = self.repo.list_memories("owner", persona_id=self.config.default_persona_id, status="archived")
         self.assertEqual(len(archived), 1)
         await sched.stop(timeout=2.0)
+
+    async def test_sleep_gap_time_awareness_stale_life_and_emotion_protection(self) -> None:
+        llm = _FakeChatLLM(reply="[动作:开心] 早安，昨晚睡得好吗？")
+        chat, _, refs = self._build_stack(llm)
+        madrid = time_utils.resolve_timezone("Europe/Madrid")
+        sleep_local = datetime(2026, 12, 16, 5, 18, tzinfo=madrid)
+        wake_local = datetime(2026, 12, 16, 12, 58, tzinfo=madrid)
+        sleep_utc = sleep_local.astimezone(timezone.utc)
+        wake_utc = wake_local.astimezone(timezone.utc)
+
+        persona = self.repo.ensure_default_persona(self.config.default_persona_id)
+        # Seed interactive exchange at 05:18, an unanswered proactive chime 1h ago, and another persona 5m ago
+        self.repo.add_message(
+            user_id="owner",
+            persona_id=persona["id"],
+            channel="lingyuan_study",
+            role="user",
+            content="我去睡啦，晚安",
+            created_at=time_utils.to_iso_utc(sleep_utc - timedelta(seconds=10)),
+        )
+        self.repo.add_message(
+            user_id="owner",
+            persona_id=persona["id"],
+            channel="lingyuan_study",
+            role="assistant",
+            content="晚安呀，好好睡。",
+            created_at=time_utils.to_iso_utc(sleep_utc),
+        )
+        self.repo.add_message(
+            user_id="owner",
+            persona_id=persona["id"],
+            channel="proactive",
+            role="assistant",
+            content="中午啦，醒了记得喝水。",
+            meta={"legacy_source": "proactive"},
+            created_at=time_utils.to_iso_utc(wake_utc - timedelta(hours=1)),
+        )
+        self.repo.add_message(
+            user_id="owner",
+            persona_id="persona_other",
+            channel="web",
+            role="user",
+            content="其他角色的消息",
+            created_at=time_utils.to_iso_utc(wake_utc - timedelta(minutes=5)),
+        )
+
+        # Seed a stale ai_life_state (>3h old at 05:03) that must NOT bleed into 12:58 chat
+        chat._life._save_update(
+            "owner",
+            persona["id"],
+            sleep_local - timedelta(minutes=15),
+            {"activity": "在等消息", "mood": "困倦又惦记", "thought": "", "diary_note": ""},
+            [],
+            tz_name="Europe/Madrid",
+        )
+
+        # 1. Verify EmotionService overnight sleep protection (05:18 -> 12:58 stays 平静, NOT 低落/想你)
+        chat._emotion.on_user_message(
+            "owner", persona["id"], "我去睡啦，晚安", tz_name="Europe/Madrid", now=sleep_utc
+        )
+        wake_emo = chat._emotion.get_state(
+            "owner", persona["id"], tz_name="Europe/Madrid", now=wake_utc
+        )
+        self.assertEqual(wake_emo["emotion_label"], "平静")
+        self.assertLess(wake_emo["loneliness"], 30.0)
+        self.assertGreaterEqual(wake_emo["mood_score"], 15.0)
+
+        # Verify unanswered proactive calls during night or daytime never trigger 有点低落 / 有点小脾气
+        chat._emotion.on_proactive_unanswered(
+            "owner",
+            persona["id"],
+            count=3,
+            tz_name="Europe/Madrid",
+            now=datetime(2026, 12, 16, 3, 0, tzinfo=madrid).astimezone(timezone.utc),
+        )
+        after_night = chat._emotion.get_state(
+            "owner",
+            persona["id"],
+            tz_name="Europe/Madrid",
+            now=datetime(2026, 12, 16, 3, 1, tzinfo=madrid).astimezone(timezone.utc),
+        )
+        self.assertEqual(after_night["annoyance"], 0.0)
+        for idx in range(1, 6):
+            res_day = chat._emotion.on_proactive_unanswered(
+                "owner",
+                persona["id"],
+                count=idx,
+                tz_name="Europe/Madrid",
+                now=wake_utc + timedelta(minutes=idx),
+            )
+            self.assertGreater(res_day["mood_score"], -20.0)
+            self.assertLess(res_day["annoyance"], 22.0)
+
+        # 2. Verify ChatService injects [时间间隔] in dynamic tail, keeps static system prompt byte-identical, and excludes stale life state
+        with patch("kernel.services.chat_service.time_utils.now_utc", return_value=wake_utc):
+            await chat.handle_chat(
+                ChatRequest(user_id="owner", channel="lingyuan_study", message="早上好")
+            )
+        await self.tasks.wait_all(timeout=2.0)
+
+        msgs1 = llm.chat_calls[0]["messages"]
+        self.assertEqual(msgs1[0]["content"], build_static_system_prompt(persona))
+        self.assertNotIn("[时间间隔]", msgs1[0]["content"])
+        tail1 = msgs1[-1]["content"]
+        self.assertIn("[时间间隔] 距离上次对话已过去约 7 小时 40 分钟。", tail1)
+        self.assertLess(tail1.index("[时间间隔]"), tail1.index("早上好"))
+        self.assertNotIn("困倦又惦记", tail1)
+
+        # Persisted chat_messages must never store transient [时间间隔]
+        for row in self.repo.get_recent_messages("owner", limit=20):
+            self.assertNotIn("[时间间隔]", row["content"])
+
+        # Follow-up 5 minutes later should NOT inject [时间间隔], and fresh life state IS shown
+        chat._life._save_update(
+            "owner",
+            persona["id"],
+            wake_local - timedelta(minutes=2),
+            {"activity": "在窗边晒太阳", "mood": "精神不错", "thought": "", "diary_note": ""},
+            [],
+            tz_name="Europe/Madrid",
+        )
+        with patch(
+            "kernel.services.chat_service.time_utils.now_utc",
+            return_value=wake_utc + timedelta(minutes=5),
+        ):
+            await chat.handle_chat(
+                ChatRequest(user_id="owner", channel="lingyuan_study", message="吃早饭了吗")
+            )
+        await self.tasks.wait_all(timeout=2.0)
+        tail2 = llm.chat_calls[1]["messages"][-1]["content"]
+        self.assertNotIn("[时间间隔]", tail2)
+        self.assertIn("精神不错", tail2)
+
+        # 3. Verify ProactiveService pauses periodic chimes when desktop probe is TTL-offline or in quiet hours
+        desktop = DesktopPerceptionService(self.repo, self.config, ttl_sec=300.0)
+        refs["proactive"]._desktop = desktop
+        desktop.ingest("owner", process_name="code.exe", window_title="app.py", now=sleep_utc)
+        self.repo.set_active("owner", timestamp=time_utils.to_iso_utc(sleep_utc))
+        allowed_off, reason_off = refs["proactive"]._can_chime_now(
+            "owner",
+            now_utc=wake_utc,
+            now_local=wake_local,
+            reason="periodic",
+            force=False,
+        )
+        self.assertFalse(allowed_off)
+        self.assertEqual(reason_off, "desktop_offline")
+
+        refs["proactive"]._desktop = None
+        morning_quiet = datetime(2026, 12, 16, 7, 30, tzinfo=madrid)
+        allowed_q, reason_q = refs["proactive"]._can_chime_now(
+            "owner",
+            now_utc=morning_quiet.astimezone(timezone.utc),
+            now_local=morning_quiet,
+            reason="periodic",
+            force=False,
+        )
+        self.assertFalse(allowed_q)
+        self.assertEqual(reason_q, "quiet_hours")
 
 
 if __name__ == "__main__":

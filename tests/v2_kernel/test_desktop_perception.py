@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator
 
 from fastapi.testclient import TestClient
 
+from kernel import time_utils
 from kernel.app import create_app
 from kernel.bus import EventBus
 from kernel.config import PROJECT_ROOT, KernelConfig
@@ -384,6 +385,96 @@ class TestDesktopPerceptionService(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(sig_night["signal"])
         self.assertEqual(sig_night["signal"]["event_type"], "late_night_active")
+
+    def test_offline_ttl_recovery_preserves_duration_across_self_chat_and_normal_app(self) -> None:
+        # 1. Active coding -> 7h30m offline (> TTL) -> wake straight into yuankong.eu self-chat
+        svc = DesktopPerceptionService(
+            self.repo,
+            self.config,
+            ttl_sec=480.0,
+            offline_return_min_sec=1800.0,
+            return_summary_window_sec=600.0,
+        )
+        t_sleep = datetime(2026, 12, 16, 4, 18, tzinfo=timezone.utc)
+        svc.ingest(
+            "owner",
+            process_name="code.exe",
+            window_title="main.py - Visual Studio Code",
+            now=t_sleep,
+        )
+
+        snap_off = svc.get_snapshot("owner", now=t_sleep + timedelta(hours=7, minutes=20))
+        self.assertFalse(snap_off["online"])
+        self.assertEqual(snap_off["status"], "offline")
+        self.assertGreaterEqual(snap_off["offline_seconds"], 7 * 3600)
+
+        t_wake = t_sleep + timedelta(hours=7, minutes=30)
+        wake_chat = svc.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t_wake,
+        )
+        self.assertTrue(wake_chat["online"])
+        self.assertTrue(wake_chat["snapshot"]["in_self_chat"])
+        self.assertIn("此前离线约 7 小时 30 分钟", wake_chat["summary"])
+        self.assertIn("刚刚回到电脑前并切过来找你聊天", wake_chat["summary"])
+
+        # Still preserved within the 10-minute return window
+        wake_5m = svc.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t_wake + timedelta(minutes=5),
+        )
+        self.assertIn("此前离线约 7 小时 30 分钟", wake_5m["summary"])
+
+        # Decays cleanly after the 10-minute return window
+        wake_11m = svc.ingest(
+            "owner",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t_wake + timedelta(minutes=11),
+        )
+        self.assertNotIn("此前离线约", wake_11m["summary"])
+        self.assertIn("用户刚切过来找你聊天", wake_11m["summary"])
+
+        # 2. Wake into normal app includes app name + offline duration
+        svc2 = DesktopPerceptionService(
+            self.repo,
+            self.config,
+            ttl_sec=480.0,
+            offline_return_min_sec=1800.0,
+            return_summary_window_sec=600.0,
+        )
+        svc2.ingest("owner", process_name="code.exe", window_title="a.py - VS Code", now=t_sleep)
+        wake_app = svc2.ingest(
+            "owner",
+            process_name="code.exe",
+            window_title="notes.py - Visual Studio Code",
+            now=t_wake,
+        )
+        self.assertIn("此前离线约 7 小时 30 分钟", wake_app["summary"])
+        self.assertIn("VS Code", wake_app["summary"])
+
+        # 3. DB AWAY restart fallback when process memory was reset overnight
+        self.repo.set_away("guest", timestamp=time_utils.to_iso_utc(t_sleep))
+        svc_restart = DesktopPerceptionService(
+            self.repo,
+            self.config,
+            ttl_sec=480.0,
+            offline_return_min_sec=1800.0,
+            return_summary_window_sec=600.0,
+        )
+        wake_restart = svc_restart.ingest(
+            "guest",
+            process_name="chrome.exe",
+            window_title="零源学习空间 - yuankong.eu - Google Chrome",
+            now=t_wake,
+        )
+        self.assertIsNone(wake_restart["signal"])
+        self.assertIn("此前离线约 7 小时 30 分钟", wake_restart["summary"])
+        self.assertIn("刚刚回到电脑前", wake_restart["summary"])
 
 
 class TestDesktopPerceptionHTTPAndProbe(unittest.TestCase):

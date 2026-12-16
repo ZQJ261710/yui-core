@@ -12,6 +12,8 @@ from kernel import time_utils
 DEFAULT_DESKTOP_EVENT_TTL_SEC = 1800.0
 DEFAULT_EVENT_TTL_SEC = 10800.0
 DEFAULT_STM_TTL_SEC = 21600.0
+_BACKGROUND_ASSISTANT_CHANNELS = frozenset({"proactive", "reminder", "system"})
+_BACKGROUND_LEGACY_SOURCES = frozenset({"proactive", "reminder", "screen_watch"})
 
 _SCENE_PROCESSES = {
     "coding": {
@@ -346,3 +348,57 @@ def build_time_awareness_block(
                 parts.append(f"{prefix}{latest_stm['content']}")
 
     return "；".join(parts)
+
+
+def find_last_conversation_message(
+    history: list[dict[str, Any]],
+    *,
+    persona_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Return the latest interactive conversation row for persona_id, ignoring unilateral chimes."""
+    target_persona = (persona_id or "").strip()
+    for item in reversed(history or ()):
+        if not isinstance(item, dict):
+            continue
+        row_persona = str(item.get("persona_id") or "").strip()
+        if target_persona and row_persona and row_persona != target_persona:
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role not in {"user", "assistant"}:
+            continue
+        if role == "assistant":
+            channel = str(item.get("channel") or item.get("source") or "").strip().lower()
+            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            legacy_source = str(meta.get("legacy_source") or "").strip().lower()
+            if (
+                channel in _BACKGROUND_ASSISTANT_CHANNELS
+                or legacy_source in _BACKGROUND_LEGACY_SOURCES
+            ):
+                continue
+        return item
+    return None
+
+
+def format_time_gap_block(
+    now_local: datetime,
+    last_chat_msg: Optional[dict[str, Any]],
+    *,
+    timezone: str = time_utils.DEFAULT_TIMEZONE,
+    min_gap_sec: float = 1800.0,
+) -> str:
+    """Format a standalone tail notice when significant time has passed since the last conversation."""
+    if not last_chat_msg or not last_chat_msg.get("created_at"):
+        return ""
+    last_dt = time_utils.parse_timestamp(last_chat_msg.get("created_at"), timezone)
+    if last_dt is None:
+        return ""
+    zone = time_utils.resolve_timezone(timezone)
+    ref_now = (
+        now_local.replace(tzinfo=zone)
+        if now_local.tzinfo is None
+        else now_local.astimezone(zone)
+    )
+    elapsed = (ref_now - last_dt).total_seconds()
+    if elapsed < max(0.0, float(min_gap_sec)):
+        return ""
+    return f"[时间间隔] 距离上次对话已过去约 {time_utils.format_duration_zh(elapsed)}。"

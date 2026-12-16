@@ -231,6 +231,8 @@ class DesktopPerceptionService:
         *,
         ttl_sec: Optional[float] = None,
         away_return_min_sec: float = 900.0,
+        offline_return_min_sec: float = 1800.0,
+        return_summary_window_sec: float = 600.0,
         long_focus_min_sec: float = 2700.0,
         late_night_active_min_sec: float = 1800.0,
         signal_cooldown_sec: float = 3600.0,
@@ -251,6 +253,8 @@ class DesktopPerceptionService:
             ),
         )
         self._away_return_min_sec = max(60.0, float(away_return_min_sec))
+        self._offline_return_min_sec = max(60.0, float(offline_return_min_sec))
+        self._return_summary_window_sec = max(60.0, float(return_summary_window_sec))
         self._long_focus_min_sec = max(60.0, float(long_focus_min_sec))
         self._late_night_active_min_sec = max(60.0, float(late_night_active_min_sec))
         self._signal_cooldown_sec = max(60.0, float(signal_cooldown_sec))
@@ -461,7 +465,34 @@ class DesktopPerceptionService:
         if state.status == "private" or state.redacted:
             return "[桌面感知] 用户正在电脑前（当前窗口已开启本地隐私脱敏）。"
 
+        transition = state.last_transition
+        active_transition: Optional[dict[str, Any]] = None
+        if transition is not None:
+            tr_at = transition.get("at")
+            if isinstance(tr_at, datetime):
+                tr_age = (now_utc - tr_at).total_seconds()
+                kind = transition.get("kind")
+                window_sec = (
+                    self._return_summary_window_sec
+                    if kind in {"returned_after_offline", "returned_after_away"}
+                    else 300.0
+                )
+                if tr_age <= window_sec:
+                    active_transition = transition
+
         if state.in_self_chat:
+            if active_transition is not None:
+                kind = active_transition.get("kind")
+                if kind == "returned_after_offline":
+                    off_dur = time_utils.format_duration_zh(
+                        float(active_transition.get("seconds") or 0.0)
+                    )
+                    return f"[桌面感知] 用户此前离线约 {off_dur}，刚刚回到电脑前并切过来找你聊天。"
+                if kind == "returned_after_away":
+                    away_dur = time_utils.format_duration_zh(
+                        float(active_transition.get("seconds") or 0.0)
+                    )
+                    return f"[桌面感知] 用户空闲/离开约 {away_dur} 后刚刚回到电脑前并切过来找你聊天。"
             prev = self._extract_recent_substantive_activity(
                 state, now_utc, skip_tail=False
             )
@@ -474,24 +505,35 @@ class DesktopPerceptionService:
         cat_label = _CATEGORY_LABELS.get(state.category, "使用电脑")
         app_label = state.app_name or "桌面"
 
-        transition = state.last_transition
-        if transition is not None:
-            tr_at = transition.get("at")
-            if isinstance(tr_at, datetime) and (now_utc - tr_at).total_seconds() <= 300.0:
-                kind = transition.get("kind")
-                if kind == "returned_after_away":
-                    away_dur = time_utils.format_duration_zh(float(transition.get("seconds") or 0.0))
+        if active_transition is not None:
+            kind = active_transition.get("kind")
+            if kind == "returned_after_offline":
+                off_dur = time_utils.format_duration_zh(
+                    float(active_transition.get("seconds") or 0.0)
+                )
+                if app_label and app_label != "桌面":
                     return (
-                        f"[桌面感知] 用户空闲/离开约 {away_dur} 后刚刚回到电脑前，"
+                        f"[桌面感知] 用户此前离线约 {off_dur}，刚刚回到电脑前，"
                         f"目前在{cat_label}（{app_label}）。"
                     )
-                if kind == "long_focus_ended":
-                    prev_cat = _CATEGORY_LABELS.get(str(transition.get("category") or ""), "专注")
-                    focus_dur = time_utils.format_duration_zh(float(transition.get("seconds") or 0.0))
-                    return (
-                        f"[桌面感知] 用户刚刚结束了一段约 {focus_dur} 的{prev_cat}，"
-                        f"目前切换到{cat_label}（{app_label}）。"
-                    )
+                return f"[桌面感知] 用户此前离线约 {off_dur}，刚刚回到电脑前。"
+            if kind == "returned_after_away":
+                away_dur = time_utils.format_duration_zh(
+                    float(active_transition.get("seconds") or 0.0)
+                )
+                return (
+                    f"[桌面感知] 用户空闲/离开约 {away_dur} 后刚刚回到电脑前，"
+                    f"目前在{cat_label}（{app_label}）。"
+                )
+            if kind == "long_focus_ended":
+                prev_cat = _CATEGORY_LABELS.get(str(active_transition.get("category") or ""), "专注")
+                focus_dur = time_utils.format_duration_zh(
+                    float(active_transition.get("seconds") or 0.0)
+                )
+                return (
+                    f"[桌面感知] 用户刚刚结束了一段约 {focus_dur} 的{prev_cat}，"
+                    f"目前切换到{cat_label}（{app_label}）。"
+                )
 
         if (
             state.category in {"browsing", "other"}
@@ -589,11 +631,33 @@ class DesktopPerceptionService:
 
         with self._lock:
             state = self._states.get(clean_user)
+            had_state = state is not None
+            prev_last_heartbeat = state.last_heartbeat_at if state is not None else None
+            prev_expired_status = state.status if state is not None else "offline"
+            prev_expired_away_started = state.away_started_at if state is not None else None
             is_expired = (
                 state is None
                 or state.last_heartbeat_at is None
                 or (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
             )
+            offline_return_sec = 0.0
+            if is_expired and not is_away:
+                if prev_last_heartbeat is not None:
+                    offline_ref = (
+                        prev_expired_away_started
+                        if prev_expired_status == "away" and prev_expired_away_started is not None
+                        else prev_last_heartbeat
+                    )
+                    offline_return_sec = max(0.0, (now_utc - offline_ref).total_seconds())
+                elif not had_state:
+                    presence = self._repo.get_presence(clean_user)
+                    if presence.get("status") == "AWAY" and presence.get("last_left_at"):
+                        left_dt = time_utils.parse_timestamp(presence.get("last_left_at"), tz_name)
+                        if left_dt is not None:
+                            gap_sec = (now_utc - left_dt.astimezone(timezone.utc)).total_seconds()
+                            if 0.0 < gap_sec <= 7 * 86400.0:
+                                offline_return_sec = gap_sec
+
             if state is None:
                 state = DesktopUserState(user_id=clean_user, persona_id=clean_persona)
                 self._states[clean_user] = state
@@ -607,6 +671,13 @@ class DesktopPerceptionService:
                 state.active_started_at = None
                 state.away_started_at = None
                 state.last_transition = None
+
+            if is_expired and not is_away and offline_return_sec >= self._offline_return_min_sec:
+                state.last_transition = {
+                    "kind": "returned_after_offline",
+                    "seconds": offline_return_sec,
+                    "at": now_utc,
+                }
 
             prev_status = state.status if not is_expired else "offline"
             prev_focus_cat = state.focus_category
@@ -890,6 +961,11 @@ class DesktopPerceptionService:
                     "redacted": False,
                     "summary": "",
                     "timeline": [],
+                    "offline_seconds": (
+                        int(max(0.0, (now_utc - state.last_heartbeat_at).total_seconds()))
+                        if state and state.last_heartbeat_at
+                        else 0
+                    ),
                     "last_heartbeat_at": (
                         time_utils.to_iso_utc(state.last_heartbeat_at)
                         if state and state.last_heartbeat_at
@@ -897,6 +973,18 @@ class DesktopPerceptionService:
                     ),
                 }
             return self._snapshot_from_state(state, now_utc)
+
+    def is_probe_stale_offline(
+        self, user_id: str, *, now: Optional[datetime] = None
+    ) -> bool:
+        """Return True if a known desktop probe has exceeded its TTL and is currently offline."""
+        clean_user = (user_id or "").strip() or "owner"
+        now_utc = self._resolve_now_utc(now, None)
+        with self._lock:
+            state = self._states.get(clean_user)
+            if state is None or state.last_heartbeat_at is None:
+                return False
+            return (now_utc - state.last_heartbeat_at).total_seconds() > self._ttl_sec
 
     def format_context_block(
         self, user_id: str, *, now: Optional[datetime] = None

@@ -154,6 +154,7 @@ class DynamicContext:
     """Transient per-request context appended to the tail user turn (never stored in chat history)."""
 
     time_context: str = ""
+    time_gap_context: str = ""
     emotion_context: str = ""
     empathy_context: str = ""
     life_context: str = ""
@@ -184,6 +185,7 @@ class DynamicContext:
             sections.append(f"（参考背景：{' | '.join(header_bits)}）")
 
         for block in (
+            self.time_gap_context,
             self.memory_context,
             self.desktop_context,
             self.bond_context,
