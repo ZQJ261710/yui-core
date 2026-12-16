@@ -300,7 +300,10 @@ def post_perception(
 ) -> tuple[bool, Optional[dict[str, Any]]]:
     """POST JSON payload to cloud kernel using stdlib urllib with silent error containment."""
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Yui-Desktop-Probe/2.0",
+    }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
