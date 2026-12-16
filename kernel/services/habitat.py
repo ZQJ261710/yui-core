@@ -40,7 +40,7 @@ def _pick_cyber_room(
         return "desk_corner", "电脑桌角陪你忙", "warm_focus"
     if any(marker in weather_summary for marker in ("雨", "雪", "雷")):
         return "rain_window", "听雨小窗台", "cozy_rain"
-    if active_scene in {"gaming", "video", "browsing", "voice"} or hour >= 19:
+    if active_scene in {"gaming", "video", "music", "browsing", "voice"} or hour >= 19:
         return "headset_side", "守在耳机旁", "close_warmth"
     return "sunny_desk", "暖灯小窗", "calm_presence"
 

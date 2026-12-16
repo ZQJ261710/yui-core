@@ -56,11 +56,14 @@ class TestBusAndDeviceRPC(unittest.IsolatedAsyncioTestCase):
             platform="Windows",
         )
 
-        # Prompt context renders only owner's devices, isolated from alice
+        # Prompt context renders a compact passive index isolated to owner
         owner_ctx = bus.devices.format_online_capabilities_context("owner")
+        self.assertIn("被动索引", owner_ctx)
+        self.assertIn("日常闲聊严禁主动推销", owner_ctx)
         self.assertIn("Jerry PC (pc_jerry)", owner_ctx)
-        self.assertIn("open_app [safe]", owner_ctx)
+        self.assertIn("open_app [safe](target)", owner_ctx)
         self.assertIn("shutdown [confirm]", owner_ctx)
+        self.assertNotIn("Launch a desktop application", owner_ctx)
         self.assertEqual(bus.devices.format_online_capabilities_context("alice"), "")
 
         async def mock_pc_client() -> None:

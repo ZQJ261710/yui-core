@@ -6,7 +6,7 @@
   "persona_id": "default",
   "device_id": "",
   "device_name": "",
-  "poll_interval_sec": 5,
+  "poll_interval_sec": 2,
   "heartbeat_interval_sec": 60,
   "idle_threshold_sec": 180,
   "request_timeout_sec": 10,

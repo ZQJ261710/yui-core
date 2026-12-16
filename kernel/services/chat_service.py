@@ -219,8 +219,15 @@ class ChatService:
             if self._desktop is not None
             else ""
         )
+        desktop_scene = (
+            self._desktop.get_active_scene(user_id, now=now_utc)
+            if self._desktop is not None
+            else None
+        )
         latest_event = fresh_events[-1] if fresh_events else None
-        if latest_event is not None:
+        if desktop_scene:
+            active_scene = desktop_scene
+        elif latest_event is not None:
             active_scene = classify_scene(
                 str(latest_event.get("event_type") or ""),
                 str(latest_event.get("process_name") or ""),
@@ -230,12 +237,7 @@ class ChatService:
         elif (req.channel or "").strip() == "lingyuan_study":
             active_scene = "studying"
         else:
-            desktop_scene = (
-                self._desktop.get_active_scene(user_id, now=now_utc)
-                if self._desktop is not None
-                else None
-            )
-            active_scene = desktop_scene or "general"
+            active_scene = "general"
         habitat_snap = self._habitat.sense(
             user_id,
             active_scene=active_scene,

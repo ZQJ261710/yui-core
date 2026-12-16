@@ -197,28 +197,35 @@ class DeviceCapabilityRegistry:
             return rec.capabilities.get((capability_name or "").strip())
 
     def format_online_capabilities_context(self, user_id: str) -> str:
-        """Render online devices and dynamic capabilities for trailing prompt injection ONLY."""
+        """Render a compact passive device capability index for trailing injection ONLY."""
         devices = self.list_online_devices(user_id)
         if not devices:
             return ""
-        lines = ["[当前在线设备与动态能力]"]
+        lines = [
+            "[当前在线设备与动态能力]（被动索引：仅当用户明确提出对应操作需求时调用 invoke_device_action；日常闲聊严禁主动推销、提及或暗示这些功能）"
+        ]
         for dev in devices:
-            meta_parts = [p for p in (dev.get("device_type"), dev.get("platform")) if p]
             label = f"{dev['device_name']} ({dev['device_id']})"
-            if meta_parts:
-                label += f" [{'/'.join(meta_parts)}]"
             caps = dev.get("capabilities") or []
             if not caps:
                 lines.append(f"- {label}: 在线（无注册能力）")
                 continue
-            lines.append(f"- {label}:")
+            cap_bits: list[str] = []
             for cap in caps:
                 params = cap.get("parameters") or {}
                 props = params.get("properties") if isinstance(params, dict) else {}
-                arg_keys = sorted(props.keys()) if isinstance(props, dict) else []
-                args_hint = f" args=({', '.join(arg_keys)})" if arg_keys else ""
-                desc = f" — {cap['description']}" if cap.get("description") else ""
-                lines.append(f"  * {cap['name']} [{cap['risk']}]{args_hint}{desc}")
+                arg_specs: list[str] = []
+                if isinstance(props, dict):
+                    for k in sorted(props.keys()):
+                        prop = props.get(k)
+                        enum_vals = prop.get("enum") if isinstance(prop, dict) else None
+                        if isinstance(enum_vals, list) and enum_vals:
+                            arg_specs.append(f"{k}={'|'.join(str(v) for v in enum_vals[:8])}")
+                        else:
+                            arg_specs.append(str(k))
+                args_hint = f"({', '.join(arg_specs)})" if arg_specs else ""
+                cap_bits.append(f"{cap['name']} [{cap['risk']}]{args_hint}")
+            lines.append(f"- {label}: {'; '.join(cap_bits)}")
         return "\n".join(lines)
 
     async def invoke_device_action(

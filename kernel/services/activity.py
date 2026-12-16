@@ -52,6 +52,7 @@ _SCENE_PROCESSES = {
         "steam",
     },
     "video": {"vlc", "potplayer", "potplayermini64", "mpv", "wmplayer", "bilibili"},
+    "music": {"cloudmusic", "qqmusic", "spotify", "kugou", "kuwo", "foobar2000", "applemusic"},
     "chat": {"discord", "wechat", "weixin", "telegram", "whatsapp", "teams", "slack", "qq"},
     "browsing": {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "safari"},
 }
@@ -78,7 +79,11 @@ _APPS = {
     "weixin": ("微信", "chat"),
     "qq": ("QQ", "chat"),
     "telegram": ("Telegram", "chat"),
-    "spotify": ("Spotify", "other"),
+    "cloudmusic": ("网易云音乐", "music"),
+    "qqmusic": ("QQ音乐", "music"),
+    "kugou": ("酷狗音乐", "music"),
+    "kuwo": ("酷我音乐", "music"),
+    "spotify": ("Spotify", "music"),
     "bilibili": ("B站", "video"),
     "vlc": ("VLC", "video"),
     "mpv": ("mpv", "video"),
@@ -91,6 +96,7 @@ _TITLE_SEPARATOR = r"\s+[-–—|·]\s+|\s*｜\s*"
 _ACTIONS = {
     "coding": "处理",
     "video": "看",
+    "music": "听",
     "chat": "查看",
     "game": "玩",
     "browsing": "浏览",

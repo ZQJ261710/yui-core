@@ -337,7 +337,7 @@ class DesktopProbeClient:
         persona_id: str = "default",
         device_id: str = "",
         device_name: str = "",
-        poll_interval_sec: float = 5.0,
+        poll_interval_sec: float = 2.0,
         heartbeat_interval_sec: float = 60.0,
         idle_threshold_sec: float = 180.0,
         request_timeout_sec: float = 10.0,
@@ -469,7 +469,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--token", help="YUI_CORE_TOKEN Bearer 鉴权令牌")
     parser.add_argument("--user-id", help="用户 ID，默认 owner")
     parser.add_argument("--persona-id", help="角色 ID，默认 default")
-    parser.add_argument("--interval", type=float, help="轮询间隔（秒），默认 5")
+    parser.add_argument("--interval", type=float, help="轮询间隔（秒），默认 2")
     parser.add_argument("--heartbeat", type=float, help="静态保活心跳间隔（秒），默认 60")
     parser.add_argument("--idle-sec", type=float, help="闲置离座判定阈值（秒），默认 180")
     parser.add_argument("--privacy-mode", choices=["mask", "skip"], help="隐私窗口处理模式")
@@ -507,7 +507,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         persona_id=args.persona_id or os.getenv("YUI_PERSONA_ID") or str(cfg.get("persona_id") or "default"),
         device_id=str(cfg.get("device_id") or ""),
         device_name=str(cfg.get("device_name") or ""),
-        poll_interval_sec=args.interval or float(cfg.get("poll_interval_sec") or 5.0),
+        poll_interval_sec=args.interval or float(cfg.get("poll_interval_sec") or 2.0),
         heartbeat_interval_sec=args.heartbeat or float(cfg.get("heartbeat_interval_sec") or 60.0),
         idle_threshold_sec=args.idle_sec or float(cfg.get("idle_threshold_sec") or 180.0),
         request_timeout_sec=float(cfg.get("request_timeout_sec") or 10.0),
